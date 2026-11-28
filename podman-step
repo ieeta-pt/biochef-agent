@@ -6,6 +6,8 @@
 # --network=none is here and not a setting: a step reaches nothing, whatever the
 # deployment says. Nothing of the agent's environment is passed in, and only this
 # workspace is mounted, so a step sees neither credentials nor another run. The
+# one variable set is LC_ALL, to the tool locale (runner.TOOL_LOCALE), a fixed
+# value, so that a native tool's output does not depend on the host (#131). The
 # root filesystem is read-only, and the number of processes and the memory, with
 # no swap past it, are limited.
 #
@@ -50,6 +52,7 @@ esac
 
 exec podman run --rm --init --pull=missing \
     --network=none \
+    --env LC_ALL=C.UTF-8 \
     --userns=keep-id \
     --cap-drop=all \
     --security-opt=no-new-privileges \

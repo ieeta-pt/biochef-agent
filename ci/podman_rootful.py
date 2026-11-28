@@ -31,7 +31,7 @@ from runner import (PodmanRunner, _read_step_conf, PODMAN_STEP_CONF,  # noqa: E4
 SNAKEFILE = r'''
 rule all:
     input: "who.txt", "ro.txt", "limits.txt", "network.txt",
-           "neighbour.txt", "env.txt", "exec.txt"
+           "neighbour.txt", "env.txt", "exec.txt", "locale.txt"
 
 rule who:
     output: "who.txt"
@@ -71,6 +71,10 @@ rule env:
 rule exec:
     output: "exec.txt"
     shell: "./tool > {output}"
+
+rule locale:
+    output: "locale.txt"
+    shell: "echo \"${{LC_ALL:-unset}} $(echo é | wc -m)\" > {output}"
 '''
 
 
@@ -146,6 +150,9 @@ def main():
         failures.append("a step could read another run's directory")
     if read("env.txt") != ["absent"]:
         failures.append("a step inherited the agent's environment")
+    # In C.UTF-8, "é" and a newline are two characters (three bytes in C).
+    if read("locale.txt") != ["C.UTF-8", "2"]:
+        failures.append(f"a step ran in the wrong locale: {read('locale.txt')}")
     if read("exec.txt") != ["executed-from-workspace"]:
         failures.append(f"a file in the workspace did not execute: {read('exec.txt')}")
 
