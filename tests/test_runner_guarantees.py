@@ -413,6 +413,18 @@ def test_the_choice_is_audited_when_the_api_starts(api, monkeypatch):
     assert "node.runner.isolation_not_required" in events
 
 
+def test_the_check_runs_when_the_api_starts(api, monkeypatch):
+    """The lifespan is what makes it a check at start: a failing one stops it."""
+    from fastapi.testclient import TestClient
+    main, trail = api
+    monkeypatch.setattr(main, "RUNNER", Scripted("1 1\n"))
+    with pytest.raises(main.NetworkCheckFailed):
+        with TestClient(main.app):
+            pass
+    events = [json.loads(line)["event"] for line in trail.read_text().splitlines()]
+    assert "node.runner.network_check" in events
+
+
 def test_the_upgrade_note_quotes_the_message_the_agent_gives(monkeypatch):
     """UPGRADING.md tells an operator what they will see; it must be what they see."""
     import re

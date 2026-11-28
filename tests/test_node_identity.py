@@ -252,7 +252,9 @@ def test_a_nonce_for_another_members_keys_is_refused():
     SIGNING_KEY["x"] + "=",                      # padded
     SIGNING_KEY["x"][:-1] + "t",                 # same bytes, other last character
     SIGNING_KEY["x"].replace("_", "/"),          # base64, not base64url
-], ids=["leading-zero-dropped", "padded", "non-canonical", "not-url-safe"])
+    base64.urlsafe_b64encode(bytes(33)).rstrip(b"=").decode(),  # 33 bytes, not 32
+], ids=["leading-zero-dropped", "padded", "non-canonical", "not-url-safe",
+        "33-bytes"])
 def test_a_coordinate_not_in_its_one_form_is_refused(coordinate):
     assert refused(LOGIN.token(), signing_key=_with(x=coordinate)) == \
         identity.MALFORMED_KEYS

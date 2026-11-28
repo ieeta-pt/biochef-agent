@@ -32,6 +32,11 @@ from typing import List, NamedTuple
 from steplogs import TailBuffer
 
 
+TOOL_LOCALE = "C.UTF-8"
+"""The locale every tool step runs in, so native output matches the wasm builds
+whatever locale the Agent host has."""
+
+
 def _kill_group(pgid):
     """End a process group, tolerating one that has already gone."""
     try:
@@ -107,9 +112,12 @@ class Runner:
     umask = -1
     """The umask the command starts with; -1 keeps the agent's."""
 
-    def environment(self):
-        """The command's environment, or None for the agent's own."""
-        return None
+    def environment(self) -> dict:
+        """The command's environment: the agent's own, with the locale fixed to
+        TOOL_LOCALE, so a native tool's output does not depend on the host (#131)."""
+        env = dict(os.environ)
+        env["LC_ALL"] = TOOL_LOCALE
+        return env
 
     def before_run(self, ws) -> None:
         """Anything the workspace needs before the command starts."""
@@ -465,13 +473,20 @@ class ApptainerRunner(Runner):
         name, first on PATH, is what it runs, whichever binary it points to.
         SingularityCE says "singularity-ce version", which snakemake accepts.
         The directory is the agent's own, made once, 0700.
+
+        --cleanenv drops LC_ALL, so the tool locale goes in as APPTAINERENV_LC_ALL,
+        and as SINGULARITYENV_LC_ALL for SingularityCE. Apptainer is silent when
+        both are set to the same value.
         """
         if self._bin_dir is None:
             made = tempfile.mkdtemp(prefix="biochef-bin-")
             os.symlink(self.binary, os.path.join(made, "apptainer"))
             self._bin_dir = made
-        return {**os.environ,
-                "PATH": self._bin_dir + os.pathsep + os.environ.get("PATH", "")}
+        env = super().environment()
+        env["PATH"] = self._bin_dir + os.pathsep + os.environ.get("PATH", "")
+        env["APPTAINERENV_LC_ALL"] = TOOL_LOCALE
+        env["SINGULARITYENV_LC_ALL"] = TOOL_LOCALE
+        return env
 
     @property
     def guarantees(self) -> dict:
