@@ -1,5 +1,6 @@
 """One test per check of section 6.3, plus repeats, with real keys and signatures."""
 
+import base64
 import json
 import time
 from datetime import timedelta
@@ -136,6 +137,12 @@ def test_1_a_member_the_version_does_not_list(engine):
     assert run(engine, member_id="m-99").failed_check is Code.BAD_SIGNATURE
 
 
+def _a_zero_byte_before_s(sig):
+    """65 bytes that give the same r and s when split at 32: one encoding too many."""
+    raw = base64.urlsafe_b64decode(sig + "=" * (-len(sig) % 4))
+    return base64.urlsafe_b64encode(raw[:32] + b"\0" + raw[32:]).rstrip(b"=").decode()
+
+
 def tampered(engine, change):
     raw = json.loads(signed_request(MEMBER, RECIPIENT, now=NOW))
     change(raw)
@@ -156,7 +163,8 @@ def test_1_a_changed_request(engine):
     lambda raw: raw["signature"].update(sig="!!!"),
     lambda raw: raw["signature"].update(sig="QUJD"),
     lambda raw: raw.pop("signature"),
-], ids=["alg", "rubbish", "short", "absent"])
+    lambda raw: raw["signature"].update(sig=_a_zero_byte_before_s(raw["signature"]["sig"])),
+], ids=["alg", "rubbish", "short", "absent", "65-bytes"])
 def test_1_a_signature_that_is_not_one(engine, change):
     assert tampered(engine, change).failed_check is Code.BAD_SIGNATURE
 
@@ -628,6 +636,25 @@ def test_the_first_failure_stops_the_rest(engine):
     """Wrong node and expired: the earlier check is the one reported."""
     result = run(engine, node="node-b", not_after=NOW - timedelta(hours=1))
     assert result.failed_check is Code.WRONG_NODE
+
+
+@pytest.mark.parametrize("fields, code", [
+    (dict(signer=Member(), node="node-b"), Code.BAD_SIGNATURE),
+    (dict(node="node-b", study_digest="sha256:other"), Code.WRONG_NODE),
+    (dict(study_digest="sha256:other", digest="sha256:other"),
+     Code.STUDY_NOT_APPROVED),
+    (dict(digest="sha256:other", datasets=("EGAD3",)), Code.WORKFLOW_NOT_APPROVED),
+    (dict(datasets=("EGAD3",), not_after=NOW - timedelta(seconds=1)),
+     Code.DATASET_NOT_IN_STUDY),
+    (dict(workflow={"nodes": [], "edges": []}, visas=REQUIRED), Code.HASH_MISMATCH),
+    (dict(datasets=("EGAD1", "EGAD2"), visas=REQUIRED), Code.VISA_MISSING),
+], ids=["1-before-2", "2-before-3", "3-before-4", "4-before-5", "5-before-6",
+        "9-before-10", "10-before-11"])
+def test_each_check_comes_before_the_next(engine, fields, code):
+    """Section 6.3's order, one neighbouring pair at a time: a request that fails
+    both is refused by the earlier one. 6 before 7 is in the repeat tests, and 8
+    hands 9 the payload it reads."""
+    assert run(engine, **fields).failed_check is code
 
 
 def test_every_verdict_writes_an_audit_event(engine, tmp_path):
