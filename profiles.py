@@ -39,11 +39,12 @@ PROFILES = {
         "REGISTRY_INSECURE": "true",
     },
     # Reachable by other people. Authentication on, tools in containers, and a
-    # run's directory removed when it finishes.
+    # run's directory removed when it finishes. BIOCHEF_APPTAINER_ARGS is left
+    # to its own default, --contain --cleanenv: setting it here would replace
+    # that default rather than add to it, and drop --cleanenv.
     SERVER: {
         "BIOCHEF_AUTH": "bearer",
         "BIOCHEF_RUNNER": "apptainer",
-        "BIOCHEF_APPTAINER_ARGS": "--contain",
         "BIOCHEF_KEEP_WORKSPACE": "false",
         "REGISTRY_INSECURE": "false",
     },
@@ -57,7 +58,6 @@ PROFILES = {
     TRE: {
         "BIOCHEF_AUTH": "bearer",
         "BIOCHEF_RUNNER": "apptainer",
-        "BIOCHEF_APPTAINER_ARGS": "--contain",
         "BIOCHEF_KEEP_WORKSPACE": "false",
         "REGISTRY_INSECURE": "false",
     },

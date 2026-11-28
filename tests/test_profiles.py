@@ -82,7 +82,7 @@ def test_tre_is_never_weaker_than_server():
     tre = profiles.PROFILES[profiles.TRE]
     for key, value in server.items():
         assert key in tre, f"tre drops {key}, which server sets"
-        assert tre[key] == value or key in ("BIOCHEF_APPTAINER_ARGS",), (
+        assert tre[key] == value, (
             f"tre sets {key}={tre[key]!r} where server sets {value!r}; if that "
             f"is deliberate, tre must be the stricter of the two"
         )
@@ -209,7 +209,17 @@ def test_server_and_tre_both_authenticate_and_containerise():
         settings = profiles.PROFILES[name]
         assert settings["BIOCHEF_AUTH"] == "bearer"
         assert settings["BIOCHEF_RUNNER"] == "apptainer"
-        assert "--contain" in settings["BIOCHEF_APPTAINER_ARGS"]
+
+
+@pytest.mark.parametrize("name", [profiles.SERVER, profiles.TRE])
+def test_a_hardened_profile_keeps_the_container_flags_default(name):
+    """The default is --contain --cleanenv. A profile value would replace it,
+    so "--contain" alone dropped --cleanenv: every step inherited the Agent's
+    environment, registry credentials included, under the profiles meant to be
+    the safer ones."""
+    environ = {"BIOCHEF_PROFILE": name}
+    profiles.apply(environ)
+    assert "BIOCHEF_APPTAINER_ARGS" not in environ
 
 
 def test_tre_states_its_egress_allowlist_and_disclaims_enforcing_it():

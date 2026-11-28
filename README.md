@@ -417,8 +417,8 @@ two that decide how exposed a run is both default to the unguarded option.
 | profile | for | authentication | tools run |
 |---|---|---|---|
 | `dev` | a laptop | none | on the host |
-| `server` | somewhere other people can reach | bearer token | in a container, `--contain` |
-| `tre` | a trusted research environment | bearer token | in a container, `--contain` |
+| `server` | somewhere other people can reach | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default |
+| `tre` | a trusted research environment | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default |
 
 A profile sets **defaults**. Anything already in the environment — including
 anything in `.env` — wins, because a configuration system that silently discards
@@ -429,7 +429,6 @@ actually took effect and names every setting the profile did not get to decide:
 
 ```
 Profile 'tre':
-  BIOCHEF_APPTAINER_ARGS=--contain
   BIOCHEF_KEEP_WORKSPACE=false
   BIOCHEF_RUNNER=apptainer
   REGISTRY_INSECURE=false
