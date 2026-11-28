@@ -166,6 +166,18 @@ def test_cookies_are_secure_behind_the_proxy_only(dev):
     assert settings.load().secure_cookies is True
 
 
+@pytest.mark.parametrize("value", ["0", "-5"])
+def test_the_poll_interval_is_at_least_one_second(dev, value):
+    dev.setenv("BIOCHEF_COORDINATOR_POLL_SECONDS", value)
+    with pytest.raises(SettingsError, match="BIOCHEF_COORDINATOR_POLL_SECONDS must be at least 1"):
+        settings.load()
+
+
+def test_a_poll_interval_of_one_second_loads(dev):
+    dev.setenv("BIOCHEF_COORDINATOR_POLL_SECONDS", "1")
+    assert settings.load().poll_seconds == 1
+
+
 @pytest.mark.parametrize("value", [None, "", "both"])
 def test_there_is_no_default_egress_mode(dev, value):
     if value is None:
