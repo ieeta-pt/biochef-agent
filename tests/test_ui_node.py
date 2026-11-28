@@ -91,10 +91,12 @@ def test_a_silent_coordinator_goes_offline_in_bad_colours(engine):
     assert "Offline since" in text and "text-bad" in text
 
 
-def test_three_poll_intervals_is_the_limit(engine):
+@pytest.mark.parametrize("seconds, shown", [(85, "Online"), (95, "Offline since")])
+def test_three_poll_intervals_is_the_limit(engine, seconds, shown):
+    """Polls every 30 seconds: online up to 90 seconds after the last success."""
     with db.writing(engine) as session:
-        repo.record_poll(session, ok=True, now=repo.utcnow() - timedelta(seconds=80))
-    assert "Online" in web(engine).get("/ui/node").text
+        repo.record_poll(session, ok=True, now=repo.utcnow() - timedelta(seconds=seconds))
+    assert shown in web(engine).get("/ui/node").text
 
 
 def test_a_node_that_never_polled_says_so(tmp_path, trail):
@@ -105,9 +107,10 @@ def test_a_node_that_never_polled_says_so(tmp_path, trail):
     assert "Nothing in the audit trail yet." in text
 
 
-def decide(session, user="j.silva", subject_id=7, action=Action.REFUSE, at=NOW):
+def decide(session, user="j.silva", subject_id=7, action=Action.REFUSE, at=NOW,
+           subject_type=SubjectType.WORKFLOW_VERSION):
     return decisions.decide(session, KEYS, node="n",
-                            subject_type=SubjectType.WORKFLOW_VERSION,
+                            subject_type=subject_type,
                             subject_id=subject_id, action=action, user=user, at=at)
 
 
@@ -211,16 +214,22 @@ def test_an_undone_decision_is_accounted_for(bare, trail):
     assert orphans(bare) == []
 
 
-def test_an_id_reused_after_a_rollback_does_not_hide_the_event(bare, trail):
+@pytest.mark.parametrize("change", [
+    dict(subject_id=2), dict(subject_type=SubjectType.STUDY_VERSION),
+    dict(action=Action.APPROVE), dict(user="a.costa")],
+    ids=["subject", "subject-type", "action", "user"])
+def test_an_id_reused_after_a_rollback_does_not_hide_the_event(bare, trail, change):
+    """Each of subject, its type, action and user tells the two apart (section 8.7)."""
     with pytest.raises(RuntimeError):
         with db.writing(bare) as session:
             first = decide(session, subject_id=1).id
             raise RuntimeError("the commit failed")
     with db.writing(bare) as session:
-        second = decide(session, subject_id=2).id
+        second = decide(session, **{"subject_id": 1, **change}).id
     assert first == second
     found = orphans(bare)
-    assert [event["subject_id"] for event in found] == ["1"]
+    assert [(e["subject_id"], e["action"], e["user"]) for e in found] == [
+        ("1", "refuse", "j.silva")]
 
 
 def test_an_undo_matches_the_latest_event_with_that_id(bare, trail):

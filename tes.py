@@ -342,6 +342,9 @@ def task_prefix(name: str) -> str:
 # only what the step created or changed to /out, and writes a manifest of exactly
 # what is there. The manifest is what the agent checks the arrival against.
 # find -exec sha256sum, sort and comm are in busybox as well as GNU coreutils.
+# Those run in C, so the manifest's order does not depend on the image. The step
+# itself runs in the tool locale, runner.TOOL_LOCALE, as under every runner, so a
+# native tool's output does not depend on where it ran (#131).
 WRAPPER = r'''set -euo pipefail
 export LC_ALL=C
 T=$(mktemp -d)
@@ -350,7 +353,7 @@ cp -a /in/. "$T/work/"
 cd "$T/work"
 find . -type f -exec sha256sum {} + | sort > "$T/before"
 rc=0
-bash -c "$1" || rc=$?
+LC_ALL=C.UTF-8 bash -c "$1" || rc=$?
 if [ "$rc" -ne 0 ]; then exit "$rc"; fi
 find . -type f -exec sha256sum {} + | sort > "$T/after"
 mkdir -p /out

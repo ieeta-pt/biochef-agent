@@ -124,8 +124,9 @@ def test_the_rule_accepts_singularity(monkeypatch, singularity):
 
 
 def test_other_runners_get_the_agents_environment():
-    from runner import SubprocessRunner
-    assert SubprocessRunner().environment() is None
+    """With only the tool locale added (#131); PATH is the apptainer runners' own."""
+    from runner import TOOL_LOCALE, SubprocessRunner
+    assert SubprocessRunner().environment() == {**os.environ, "LC_ALL": TOOL_LOCALE}
 
 
 def test_the_upgrade_note_quotes_the_message_the_agent_gives(monkeypatch):

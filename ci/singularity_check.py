@@ -29,6 +29,9 @@ def main():
         print("FAIL: run this as a user that is not root", file=sys.stderr)
         return 2
     os.environ["BIOCHEF_PARITY_ENV_PROBE"] = "test-value"
+    # A host locale other than the tools' one, which the runners must replace.
+    os.environ["LANG"] = "en_US.UTF-8"
+    os.environ.pop("LC_ALL", None)
     root = tempfile.mkdtemp(prefix="biochef-singularity-")
     sentinel = os.path.join(root, "another-run-secret.txt")
     with open(sentinel, "w") as f:
@@ -46,7 +49,7 @@ def main():
             return 1
         outcomes[label] = {name: _read(ws, name).strip() for name in (
             "result.txt", "where.txt", "neighbour.txt", "exec.txt",
-            "env_inheritance.txt", "network.txt")}
+            "env_inheritance.txt", "network.txt", "locale.txt")}
 
     host, box = outcomes["host"], outcomes["singularity"]
     failures = []
@@ -69,6 +72,12 @@ def main():
     if box_reach != b"unreachable" or int(box_up) != 0:
         failures.append(f"a singularity step had the network ({box['network.txt']!r})")
 
+    # In C.UTF-8, "é" and a newline are two characters (three bytes in C).
+    for label, outcome in (("host", host), ("singularity", box)):
+        if outcome["locale.txt"] != b"C.UTF-8 2":
+            failures.append(f"{label}: a step ran in the wrong locale "
+                            f"({outcome['locale.txt']!r}, expected b'C.UTF-8 2')")
+
     probe = ("1.1.1.1", 53)
     for label, runner, wanted in (("singularity", boxed, True),
                                   ("host", SubprocessRunner(), False)):
@@ -84,7 +93,8 @@ def main():
         return 1
     print("OK: SingularityCE, as a user that is not root, gave the same result off the "
           "host, hid another run's data and the agent's environment, executed a file "
-          "from the workspace and had no network; the network check passed through it "
+          "from the workspace, ran in the tool locale and had no network; the network "
+          "check passed through it "
           "and failed on the host")
     return 0
 
