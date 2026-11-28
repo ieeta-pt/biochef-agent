@@ -93,7 +93,8 @@ rule all:
         "exec.txt",
         "env_inheritance.txt",
         "network.txt",
-        "confined.txt"
+        "confined.txt",
+        "locale.txt"
 
 rule confined:
     output:
@@ -148,6 +149,12 @@ rule env_inheritance:
     shell:
         "if printenv BIOCHEF_PARITY_ENV_PROBE >/dev/null; then echo inherited; "
         "else echo absent; fi > {output.o_0}"
+
+rule locale:
+    output:
+        o_0="locale.txt"
+    shell:
+        "printf '%s %s\\\\n' \\"${{LC_ALL:-unset}}\\" \\"$(echo é | wc -m)\\" > {output.o_0}"
 '''
 
 
@@ -204,6 +211,9 @@ def main():
         return 2
 
     os.environ["BIOCHEF_PARITY_ENV_PROBE"] = "test-value"
+    # A host locale other than the tools' one, which the runners must replace.
+    os.environ["LANG"] = "en_US.UTF-8"
+    os.environ.pop("LC_ALL", None)
 
     root = tempfile.mkdtemp(prefix="biochef-parity-")
     cache = os.path.join(root, "apptainer-cache")
@@ -244,17 +254,18 @@ def main():
                            _read(ws, "neighbour.txt"), _read(ws, "exec.txt"),
                            _read(ws, "env_inheritance.txt"),
                            _read(ws, "work.stdout"), _read(ws, "work.stderr"),
-                           _read(ws, "network.txt"), _read(ws, "confined.txt"))
+                           _read(ws, "network.txt"), _read(ws, "confined.txt"),
+                           _read(ws, "locale.txt"))
         print(f"    ran on: {outcomes[label][1].decode().strip()!r}   "
               f"other runs' data: {outcomes[label][2].decode().strip()!r}",
               flush=True)
 
     (plain_result, plain_where, plain_neighbour, plain_exec,
      plain_env_result, plain_log_out, plain_log_err,
-     plain_network, plain_confined) = outcomes["subprocess"]
+     plain_network, plain_confined, plain_locale) = outcomes["subprocess"]
     (boxed_result, boxed_where, boxed_neighbour, boxed_exec,
      boxed_env_result, boxed_log_out, boxed_log_err,
-     boxed_network, boxed_confined) = outcomes["apptainer"]
+     boxed_network, boxed_confined, boxed_locale) = outcomes["apptainer"]
 
     failures = []
     if plain_result != boxed_result:
@@ -326,12 +337,20 @@ def main():
             f"see only loopback"
         )
 
+    # In C.UTF-8, "é" and a newline are two characters (three bytes in C).
+    for label, got in (("subprocess", plain_locale), ("apptainer", boxed_locale)):
+        if got.strip() != b"C.UTF-8 2":
+            failures.append(
+                f"{label}: a step ran in the wrong locale ({got.strip()!r}, "
+                f"expected b'C.UTF-8 2')"
+            )
+
     # The same promises from the second container runner, under both SELinux
     # settings. The workflow is the same, so a difference here is a difference
     # between the runners.
     for label in ("podman", "podman-keep"):
         (pod_result, pod_where, pod_neighbour, pod_exec, pod_env, pod_log_out,
-         pod_log_err, pod_network, pod_confined) = outcomes[label]
+         pod_log_err, pod_network, pod_confined, pod_locale) = outcomes[label]
         if pod_result != plain_result:
             failures.append(f"{label}: outputs differ: {pod_result[:200]!r}")
         if pod_where.strip() == plain_where.strip():
