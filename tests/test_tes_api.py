@@ -625,6 +625,44 @@ def test_braces_and_quotes_in_a_command_reach_the_tool_unchanged(api):
     assert (api.outbox / "out.txt").read_text() == "{a} {{b}} 'q' no"
 
 
+def test_text_beyond_the_basic_plane_reaches_the_tool_unchanged(api):
+    created = api.client.post("/v1/tasks", headers=alice(), json=task(
+        api, ["sh", "-c", "printf '%s' \"$1\" > out.txt", "x", "\U0001f600 é"],
+        outputs=[{"url": url(api.outbox / "out.txt"), "path": "/work/out.txt"}]))
+    assert wait(api, created.json()["id"])["state"] == "COMPLETE"
+    assert (api.outbox / "out.txt").read_text(encoding="utf-8") == "\U0001f600 é"
+
+
+def test_a_fifo_is_refused_without_waiting_for_a_writer(tmp_path):
+    """A FIFO named as an input: opening it to read would wait for a writer for
+    ever, in a thread that a cancel cannot reach, holding the task's slot."""
+    import threading
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    outcome = []
+
+    def copy():
+        try:
+            tasks._copy_file(str(fifo), str(tmp_path / "copy"), tasks.Budget(10))
+        except Refused as refused:
+            outcome.append(refused.status)
+
+    worker = threading.Thread(target=copy, daemon=True)
+    worker.start()
+    worker.join(5)
+    assert outcome == [403]
+
+
+def test_a_file_swapped_for_a_link_after_the_check_is_not_followed(tmp_path):
+    """O_NOFOLLOW: the last component is opened as it is, never through a link."""
+    (tmp_path / "secret").write_text("not for the task")
+    os.symlink(tmp_path / "secret", tmp_path / "link")
+    with pytest.raises(OSError):
+        tasks._copy_file(str(tmp_path / "link"), str(tmp_path / "copy"),
+                         tasks.Budget(100))
+    assert not (tmp_path / "copy").exists()
+
+
 def test_inline_content_and_directories_work(api):
     source = api.exchange / "bundle"
     (source / "sub").mkdir(parents=True)

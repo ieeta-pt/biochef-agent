@@ -189,7 +189,9 @@ def snakefile(preamble: str, plan: Plan, workspace: str) -> str:
 
     Arguments that start with /work name the workspace, which is where the command
     runs, so they are written as its path. The text is a Python literal, and its
-    braces are doubled because Snakemake formats a shell string.
+    braces are doubled because Snakemake formats a shell string. ascii() and not
+    json.dumps: JSON writes a character beyond U+FFFF as two surrogate escapes,
+    which Python reads back as two lone surrogates, and the step then fails.
     """
     def local(argument):
         if argument == WORKDIR or argument.startswith(WORKDIR + "/"):
@@ -197,7 +199,7 @@ def snakefile(preamble: str, plan: Plan, workspace: str) -> str:
         return argument
 
     text = shlex.join(local(a) for a in plan.command) + "\ntouch .biochef-done\n"
-    literal = json.dumps(text.replace("{", "{{").replace("}", "}}"))
+    literal = ascii(text.replace("{", "{{").replace("}", "}}"))
     return (f"{preamble}\nrule all:\n    input: \".biochef-done\"\n\n"
             f"rule task:\n    output: \".biochef-done\"\n    shell: {literal}\n")
 
@@ -221,7 +223,10 @@ class Budget:
 
 
 def _copy_file(source, destination, budget, mode=0o600):
-    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    # O_NONBLOCK so that a FIFO opens at once and is refused below, rather than
+    # waiting for a writer while it holds the task's slot. Reads of a regular file
+    # ignore it.
+    descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as origin:
         info = os.fstat(origin.fileno())
         if not stat.S_ISREG(info.st_mode):
