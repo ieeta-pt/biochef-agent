@@ -367,6 +367,9 @@ def main():
                             f"(stdout={pod_log_out!r}, stderr={pod_log_err!r})")
         if pod_env.strip() != b"absent":
             failures.append(f"{label}: a step inherited the test environment variable")
+        if pod_locale.strip() != b"C.UTF-8 2":
+            failures.append(f"{label}: a step ran in the wrong locale "
+                            f"({pod_locale.strip()!r}, expected b'C.UTF-8 2')")
         pod_reach, pod_interfaces = pod_network.split()
         if pod_reach != b"unreachable" or int(pod_interfaces) != 0:
             failures.append(f"{label}: a step had the network ({pod_network!r})")

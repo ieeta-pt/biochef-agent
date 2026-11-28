@@ -13,7 +13,9 @@
 # A workspace must be a directory directly under RUN_ROOT, named by no symlink,
 # owned by the user sudo was called by, and in group STEP_GID. Whatever a step
 # does, it runs with no network, no capabilities, no new privileges, a read-only
-# root filesystem and the limits below, and sees only that workspace.
+# root filesystem and the limits below, and sees only that workspace. Its one
+# variable is LC_ALL, the agent's tool locale (runner.TOOL_LOCALE), as a fixed
+# value here, so that a native tool's output does not depend on the host (#131).
 #
 # Install it owned by root and writable only by root, for example as
 # /usr/local/libexec/biochef-agent/podman-step-root, and allow the agent's user
@@ -103,6 +105,7 @@ case "${1:-}" in
         # writable by the group the agent is in, and by nobody else.
         exec podman run --rm --init --pull=missing \
             --network=none \
+            --env LC_ALL=C.UTF-8 \
             --user "${conf[STEP_UID]}:${conf[STEP_GID]}" \
             --cap-drop=all \
             --security-opt=no-new-privileges \
