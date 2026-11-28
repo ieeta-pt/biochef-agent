@@ -410,19 +410,22 @@ not enforce filesystem permissions or prevent changes between those operations.
 
 ## Profiles
 
-Thirty-six settings is more than anyone configures correctly from scratch, and the
-two that decide how exposed a run is both default to the unguarded option.
+There are more settings here than anyone configures correctly from scratch, and
+the two that decide how exposed a run is both default to the unguarded option.
 `BIOCHEF_PROFILE` names a starting point:
 
-| profile | for | authentication | tools run |
-|---|---|---|---|
-| `dev` | a laptop | none | on the host |
-| `server` | somewhere other people can reach | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default |
-| `tre` | a trusted research environment | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default |
+| profile | for | authentication | tools run | tool signatures |
+|---|---|---|---|---|
+| `dev` | a laptop | none | on the host | not checked (the default) |
+| `server` | somewhere other people can reach | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default | `strict` |
+| `tre` | a trusted research environment | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default | `strict` |
 
 A profile sets **defaults**. Anything already in the environment — including
 anything in `.env` — wins, because a configuration system that silently discards
 what an operator explicitly set is worse than one that makes them set more.
+
+A profile covers the agent's API process only. The data manager's page
+(`python -m ui`) reads its own settings and ignores `BIOCHEF_PROFILE`.
 
 That means a profile can be undone by a stray variable, so startup prints what
 actually took effect and names every setting the profile did not get to decide:
@@ -431,12 +434,14 @@ actually took effect and names every setting the profile did not get to decide:
 Profile 'tre':
   BIOCHEF_KEEP_WORKSPACE=false
   BIOCHEF_RUNNER=apptainer
+  BIOCHEF_SIGNING_MODE=strict
   REGISTRY_INSECURE=false
   BIOCHEF_AUTH=none   (profile asks for bearer; the environment already set this and wins)
   which means:
     - this service will answer anybody who can reach it
-  egress is expected to be restricted to:
-    - the OCI registry named by REGISTRY_URL, for pulling tool bundles
+  egress is expected to be restricted to, from the settings that took effect:
+    - the OCI registry registry.biochef.app, for tool bundles and the signed catalog
+    - Sigstore, which cosign and slsa-verifier may reach for its trust root and transparency log when they check a keyless signature
   which this service states and does NOT enforce.
 ```
 
@@ -451,11 +456,23 @@ what the profile asked for — so the example above says the service is open eve
 though it says `tre` two lines earlier, which is exactly the situation worth
 seeing.
 
+`strict` signing fails closed: without cosign, slsa-verifier or a policy that
+loads, every tool is refused. So startup says what is missing before the first
+run finds out:
+
+```
+  BIOCHEF_SIGNING_MODE=strict is missing what it needs, so every tool will be refused:
+    - cosign cannot be found (BIOCHEF_COSIGN)
+    - slsa-verifier cannot be found (BIOCHEF_SLSA_VERIFIER)
+    - BIOCHEF_SIGNING_POLICY is not set, and verification cannot be done without the identities to verify against
+```
+
 ### `server` and `tre` are currently identical
 
-Not an oversight. With the settings this service has today there is nothing
-further to tighten for a TRE; what distinguishes it is the egress expectation
-below, which nothing here enforces. A test asserts `tre` is never *weaker* than
+Not an oversight. Both run only bundles with a signature the policy accepts, and
+with the settings this service has today there is nothing further to tighten for
+a TRE; what distinguishes it is the egress statement below, which nothing here
+enforces. A test asserts `tre` is never *weaker* than
 `server`, because the tempting way to differentiate them later is to relax
 something in `server`.
 
@@ -464,11 +481,21 @@ default nobody chose.
 
 ### What `tre` does not do
 
-`tre` states an egress allowlist — outbound traffic is expected to reach only
-the OCI registry named by `REGISTRY_URL` — and **does not enforce it**.
-Enforcement at this stage is an external proxy, a systemd unit or a network
-policy. The profile exists so whatever does enforce it has a written list to be
-checked against; a Python dictionary does not constrain outbound traffic, and
+`tre` states the egress it expects and **does not enforce it**. The list is read
+from the settings that took effect and names only what this build contacts:
+
+- the registry named by `REGISTRY_URL`, for tool bundles and the signed catalog;
+- with `BIOCHEF_AUTH=passport`, the passport issuer (and `BIOCHEF_PASSPORT_JWKS_URL`
+  or `BIOCHEF_PASSPORT_USERINFO_URL` if set) and each issuer in
+  `BIOCHEF_PASSPORT_VISA_ISSUERS`;
+- while signatures are checked (`strict` or `warn`), Sigstore: as cosign is called
+  today, checking a keyless signature may reach its trust root and transparency
+  log, so a TRE that blocks Sigstore has every tool refused under `strict`.
+
+The coordinator joins the list when the agent has a client for it. Enforcement
+at this stage is an external proxy, a systemd unit or a network policy. The
+profile exists so whatever does enforce it has a written list to be checked
+against; a Python dictionary does not constrain outbound traffic, and
 documentation implying otherwise would be the dangerous kind.
 
 ## The settings that decide isolation
