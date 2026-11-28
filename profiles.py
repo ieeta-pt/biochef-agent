@@ -69,13 +69,43 @@ PROFILES = {
     },
 }
 
-# Stated, not enforced. Whatever does enforce it -- an egress proxy, a systemd
-# unit, a network policy -- needs a list to be checked against, and a list that
-# lives only in somebody's head is not one. The Aggregator joins this when
-# workstream G exists.
-TRE_EGRESS_ALLOWLIST = (
-    "the OCI registry named by REGISTRY_URL, for pulling tool bundles",
-)
+DEFAULT_REGISTRY = "registry.biochef.app"
+"""REGISTRY_URL's default in convert.py; a test keeps the two the same."""
+
+
+def egress(environ=None):
+    """Where this build connects, from the settings that took effect.
+
+    Stated, not enforced. Whatever does enforce it -- an egress proxy, a systemd
+    unit, a network policy -- needs a list to be checked against, and a list that
+    lives only in somebody's head is not one. It names only what this code
+    contacts, read from the effective settings, because an operator copies it
+    into a firewall: a name too many opens a hole for nothing, and one too few
+    refuses every tool. The coordinator joins it when the agent has a client for
+    it.
+    """
+    environ = os.environ if environ is None else environ
+
+    def setting(name):
+        return (environ.get(name) or "").strip()
+
+    found = [f"the OCI registry {setting('REGISTRY_URL') or DEFAULT_REGISTRY}, for "
+             f"tool bundles and the signed catalog"]
+    if setting("BIOCHEF_AUTH").lower() == "passport":
+        issuer = setting("BIOCHEF_PASSPORT_ISSUER") or "(BIOCHEF_PASSPORT_ISSUER not set)"
+        found.append(f"the passport issuer {issuer}, for its discovery document, "
+                     f"keys and userinfo")
+        for name in ("BIOCHEF_PASSPORT_JWKS_URL", "BIOCHEF_PASSPORT_USERINFO_URL"):
+            if setting(name):
+                found.append(f"{setting(name)}, as {name}")
+        for visa_issuer in setting("BIOCHEF_PASSPORT_VISA_ISSUERS").split(","):
+            if visa_issuer.strip():
+                found.append(f"the visa issuer {visa_issuer.strip()}, for its "
+                             f"discovery document and keys")
+    if setting("BIOCHEF_SIGNING_MODE").lower() in (signing.STRICT, signing.WARN):
+        found.append("Sigstore, which cosign and slsa-verifier may reach for its trust "
+                     "root and transparency log when they check a keyless signature")
+    return found
 
 
 class ProfileError(Exception):
@@ -232,8 +262,9 @@ def describe(result):
     lines += _signing_lines(result.environ)
 
     if result.name == TRE:
-        lines.append("  egress is expected to be restricted to:")
-        for entry in TRE_EGRESS_ALLOWLIST:
+        lines.append("  egress is expected to be restricted to, from the settings "
+                     "that took effect:")
+        for entry in egress(result.environ):
             lines.append(f"    - {entry}")
         lines.append("  which this service states and does NOT enforce.")
     return "\n".join(lines)

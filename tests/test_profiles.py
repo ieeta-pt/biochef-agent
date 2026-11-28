@@ -319,11 +319,62 @@ def test_tre_states_its_egress_allowlist_and_disclaims_enforcing_it():
     """
     text = profiles.describe(profiles.apply({"BIOCHEF_PROFILE": "tre"}))
     assert "egress" in text
-    assert "REGISTRY_URL" in text
+    assert "the OCI registry registry.biochef.app" in text
     assert "does NOT enforce" in text
 
     other = profiles.describe(profiles.apply({"BIOCHEF_PROFILE": "server"}))
     assert "egress" not in other, "only tre makes a claim about egress"
+
+
+def _egress(**settings):
+    environ = {"BIOCHEF_PROFILE": "tre", **settings}
+    profiles.apply(environ)
+    return profiles.egress(environ)
+
+
+def test_the_egress_names_the_registry_that_is_configured():
+    assert _egress(REGISTRY_URL="registry.tre.example")[0] == (
+        "the OCI registry registry.tre.example, for tool bundles and the signed catalog")
+
+
+def test_the_default_registry_is_the_one_convert_uses():
+    source = (REPO_ROOT / "convert.py").read_text()
+    assert f'os.getenv("REGISTRY_URL", "{profiles.DEFAULT_REGISTRY}")' in source
+
+
+def test_bearer_auth_reaches_no_identity_provider():
+    assert not any("issuer" in entry for entry in _egress())
+
+
+def test_passport_auth_names_every_issuer_it_fetches_from():
+    found = _egress(BIOCHEF_AUTH="passport",
+                    BIOCHEF_PASSPORT_ISSUER="https://login.example/oidc/",
+                    BIOCHEF_PASSPORT_JWKS_URL="https://keys.example/jwks",
+                    BIOCHEF_PASSPORT_VISA_ISSUERS="https://rems.example/, https://dac.example/")
+    text = "\n".join(found)
+    assert "the passport issuer https://login.example/oidc/" in text
+    assert "https://keys.example/jwks, as BIOCHEF_PASSPORT_JWKS_URL" in text
+    assert "the visa issuer https://rems.example/" in text
+    assert "the visa issuer https://dac.example/" in text
+    assert "BIOCHEF_PASSPORT_USERINFO_URL" not in text, "only what is set"
+
+
+@pytest.mark.parametrize("mode, reaches", [("strict", True), ("warn", True),
+                                           ("off", False)])
+def test_sigstore_is_named_only_when_signatures_are_checked(mode, reaches):
+    found = _egress(BIOCHEF_SIGNING_MODE=mode)
+    assert any(entry.startswith("Sigstore") for entry in found) is reaches
+
+
+def test_the_tre_profile_names_sigstore_because_it_is_strict():
+    assert any(entry.startswith("Sigstore") for entry in _egress())
+
+
+def test_the_report_states_the_egress_of_the_settings_that_took_effect():
+    text = profiles.describe(profiles.apply({"BIOCHEF_PROFILE": "tre",
+                                             "REGISTRY_URL": "registry.tre.example"}))
+    assert "the OCI registry registry.tre.example" in text
+    assert "Sigstore" in text, "strict came from the profile, and the list knows it"
 
 
 def test_describe_says_when_nothing_was_selected():
