@@ -991,7 +991,7 @@ class TesRunner(Runner):
         names = dict(zip(tes.ATTRIBUTES, ("url", "image", "auth", "token_file", "ca",
                                           "staging", "helper", "user",
                                           "password_file")))
-        return {**os.environ,
+        return {**super().environment(),
                 **{name: values[field] or "" for name, field in names.items()}}
 
     def snakefile_preamble(self) -> str:

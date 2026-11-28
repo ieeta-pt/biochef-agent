@@ -48,7 +48,8 @@ rule where:
         "( . /etc/os-release; echo os=$ID-$VERSION_ID ) > where.txt; "
         "echo user=$(id -u) >> where.txt; "
         "if [ -e {neighbour} ]; then echo neighbour=visible; else echo neighbour=hidden; fi >> where.txt; "
-        "if env | grep -q {secret}; then echo env=inherited; else echo env=clean; fi >> where.txt"
+        "if env | grep -q {secret}; then echo env=inherited; else echo env=clean; fi >> where.txt; "
+        "echo locale=${{LC_ALL:-unset}},$(printf é | wc -m) >> where.txt"
 
 rule upper:
     input: "where.txt"
@@ -154,6 +155,8 @@ def main():
                                   f"the host ({host_os})")
     check(where["neighbour"] == "hidden", "another run's directory is not there")
     check(where["env"] == "clean", "the agent's environment is not there")
+    check(where.get("locale") == "C.UTF-8,1",
+          f"the step ran in the tool locale ({where.get('locale')})")
     check((ws / "upper.txt").read_text().startswith("OS="),
           "the second step read what the first one wrote")
     check(not (staging / ws.name).exists(), "staging is cleared at the end")

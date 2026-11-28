@@ -514,6 +514,20 @@ def test_the_step_does_not_see_the_agents_environment(host, monkeypatch):
     assert "LEAK" not in out
 
 
+def test_the_step_runs_in_the_tool_locale(tmp_path):
+    """#131: the step gets runner.TOOL_LOCALE, while the wrapper's own sort and comm,
+    which make the manifest, stay in C. The real wrapper, with /in and /out moved."""
+    from runner import TOOL_LOCALE
+    (tmp_path / "in").mkdir()
+    script = (tes.WRAPPER.replace("/in/.", f"{tmp_path}/in/.")
+              .replace("/out", f"{tmp_path}/out"))
+    subprocess.run(["bash", "-c", script, "biochef-step",
+                    'printf "%s %s" "$LC_ALL" "$(printf é | wc -m)" > locale.txt'],
+                   check=True, env={**os.environ, "LC_ALL": "C"})
+    assert (tmp_path / "out" / "locale.txt").read_text() == f"{TOOL_LOCALE} 1"
+    assert "export LC_ALL=C\n" in tes.WRAPPER
+
+
 def test_the_runner_gives_snakemake_what_the_step_script_needs(host):
     runner = host.make()
     environment = runner.environment()
@@ -521,6 +535,8 @@ def test_the_runner_gives_snakemake_what_the_step_script_needs(host):
     assert environment["BIOCHEF_TES_IMAGE"] == IMAGE
     assert environment["BIOCHEF_TES_TOKEN_FILE"] == str(host.token)
     assert TOKEN not in json.dumps(environment), "the path, never the token"
+    from runner import TOOL_LOCALE
+    assert environment["LC_ALL"] == TOOL_LOCALE, "built on Runner.environment()"
 
 
 def test_the_preamble_is_valid_python_and_names_the_script(host):
