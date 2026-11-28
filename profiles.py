@@ -24,6 +24,9 @@ be checked against.
 """
 
 import os
+import shutil
+
+import signing
 
 DEV = "dev"
 SERVER = "server"
@@ -38,27 +41,30 @@ PROFILES = {
         "BIOCHEF_KEEP_WORKSPACE": "true",
         "REGISTRY_INSECURE": "true",
     },
-    # Reachable by other people. Authentication on, tools in containers, and a
-    # run's directory removed when it finishes. BIOCHEF_APPTAINER_ARGS is left
-    # to its own default, --contain --cleanenv: setting it here would replace
-    # that default rather than add to it, and drop --cleanenv.
+    # Reachable by other people. Authentication on, tools in containers, a
+    # run's directory removed when it finishes, and a bundle runs only with a
+    # signature the policy accepts (#75). BIOCHEF_APPTAINER_ARGS is left to its
+    # own default, --contain --cleanenv: setting it here would replace that
+    # default rather than add to it, and drop --cleanenv.
     SERVER: {
         "BIOCHEF_AUTH": "bearer",
         "BIOCHEF_RUNNER": "apptainer",
         "BIOCHEF_KEEP_WORKSPACE": "false",
+        "BIOCHEF_SIGNING_MODE": "strict",
         "REGISTRY_INSECURE": "false",
     },
     # A trusted research environment. Byte for byte the same as `server` today,
-    # and that is worth stating rather than leaving to be discovered: with the
-    # settings this service currently has there is nothing further to tighten.
-    # What distinguishes a TRE is the egress expectation below, which nothing
-    # here enforces. When a setting exists that does distinguish them -- signing
-    # mode, once #75 lands; a network policy later -- this is where it goes, and
-    # the test that tre is never weaker than server is what keeps that true.
+    # strict signing included, and that is worth stating rather than leaving to
+    # be discovered: with the settings this service currently has there is
+    # nothing further to tighten. What distinguishes a TRE is the egress
+    # statement below, which nothing here enforces. When a setting exists that
+    # does distinguish them -- a network policy, say -- this is where it goes,
+    # and the test that tre is never weaker than server is what keeps that true.
     TRE: {
         "BIOCHEF_AUTH": "bearer",
         "BIOCHEF_RUNNER": "apptainer",
         "BIOCHEF_KEEP_WORKSPACE": "false",
+        "BIOCHEF_SIGNING_MODE": "strict",
         "REGISTRY_INSECURE": "false",
     },
 }
@@ -154,6 +160,49 @@ def consequences(environ=None):
     return found
 
 
+# What verifying a bundle needs (signing.py, evidence_verification.py), as the
+# setting that names each tool and its default.
+SIGNING_TOOLS = (("BIOCHEF_COSIGN", "cosign"), ("BIOCHEF_SLSA_VERIFIER", "slsa-verifier"))
+
+
+def signing_gaps(environ=None):
+    """The signing mode in effect, and what it needs and does not have.
+
+    Strict fails closed: with no cosign, no slsa-verifier or no usable policy,
+    every tool is refused. That is the right failure and a surprising one, so
+    the report says so at start rather than at the first run. Read from the
+    effective environment, PATH included, so a test can give its own.
+    """
+    environ = os.environ if environ is None else environ
+    mode = (environ.get("BIOCHEF_SIGNING_MODE") or "").strip().lower()
+    if mode not in (signing.STRICT, signing.WARN):
+        return mode, []
+    missing = []
+    for setting, default in SIGNING_TOOLS:
+        binary = (environ.get(setting) or "").strip() or default
+        if os.sep in binary:
+            found = os.path.isfile(binary) and os.access(binary, os.X_OK)
+        else:
+            found = shutil.which(binary, path=environ.get("PATH", "")) is not None
+        if not found:
+            missing.append(f"{binary} cannot be found ({setting})")
+    try:
+        signing.load_policy((environ.get("BIOCHEF_SIGNING_POLICY") or "").strip())
+    except signing.SignatureError as refused:
+        missing.append(str(refused))
+    return mode, missing
+
+
+def _signing_lines(environ):
+    mode, missing = signing_gaps(environ)
+    if not missing:
+        return []
+    then = ("so every tool will be refused" if mode == signing.STRICT
+            else "so every tool runs with a failed check reported")
+    return ([f"  BIOCHEF_SIGNING_MODE={mode} is missing what it needs, {then}:"]
+            + [f"    - {item}" for item in missing])
+
+
 def describe(result):
     """What to print at startup.
 
@@ -165,6 +214,7 @@ def describe(result):
     if result is None:
         lines = ["No profile selected; every setting is its own default."]
         lines += [f"  {meaning}" for meaning in consequences()]
+        lines += _signing_lines(os.environ)
         return "\n".join(lines)
 
     lines = [f"Profile {result.name!r}:"]
@@ -179,6 +229,7 @@ def describe(result):
     if said:
         lines.append("  which means:")
         lines += [f"    - {meaning}" for meaning in said]
+    lines += _signing_lines(result.environ)
 
     if result.name == TRE:
         lines.append("  egress is expected to be restricted to:")

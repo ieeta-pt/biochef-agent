@@ -11,6 +11,7 @@ sets a variable nothing reads, or one that an operator selects and which is then
 quietly undone by a line in .env. Most of what follows is about those two.
 """
 
+import json
 import re
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ sys.path.insert(0, str(REPO_ROOT))
 import pytest
 
 import profiles
+from tests.test_signature_verification import POLICY
 
 
 def _settings_the_code_reads():
@@ -112,8 +114,21 @@ def test_the_meaning_is_read_from_what_took_effect_not_from_the_profile():
     assert "answer anybody" in text
 
 
-def test_a_hardened_profile_reports_no_consequences_to_warn_about():
-    text = profiles.describe(profiles.apply({"BIOCHEF_PROFILE": "tre"}))
+@pytest.fixture
+def verifiable(tmp_path):
+    """What strict signing needs: cosign and slsa-verifier on PATH, and a policy."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("cosign", "slsa-verifier"):
+        (tools / name).write_text("#!/bin/sh\nexit 0\n")
+        (tools / name).chmod(0o755)
+    policy = tmp_path / "policy.json"
+    policy.write_text(json.dumps(POLICY))
+    return {"PATH": str(tools), "BIOCHEF_SIGNING_POLICY": str(policy)}
+
+
+def test_a_hardened_profile_reports_no_consequences_to_warn_about(verifiable):
+    text = profiles.describe(profiles.apply({"BIOCHEF_PROFILE": "tre", **verifiable}))
     assert "answer anybody" not in text
     assert "which means" not in text
 
@@ -209,6 +224,79 @@ def test_server_and_tre_both_authenticate_and_containerise():
         settings = profiles.PROFILES[name]
         assert settings["BIOCHEF_AUTH"] == "bearer"
         assert settings["BIOCHEF_RUNNER"] == "apptainer"
+
+
+@pytest.mark.parametrize("name", [profiles.SERVER, profiles.TRE])
+def test_server_and_tre_run_only_signed_bundles(name):
+    environ = {"BIOCHEF_PROFILE": name}
+    profiles.apply(environ)
+    assert environ["BIOCHEF_SIGNING_MODE"] == "strict"
+
+
+def test_dev_leaves_signing_to_its_default():
+    environ = {"BIOCHEF_PROFILE": "dev"}
+    profiles.apply(environ)
+    assert "BIOCHEF_SIGNING_MODE" not in environ
+
+
+GAPS = ["cosign cannot be found (BIOCHEF_COSIGN)",
+        "slsa-verifier cannot be found (BIOCHEF_SLSA_VERIFIER)",
+        "BIOCHEF_SIGNING_POLICY is not set"]
+
+
+@pytest.mark.parametrize("remove, named", zip(["cosign", "slsa-verifier", "policy"], GAPS))
+def test_strict_says_what_it_is_missing_and_that_every_tool_will_be_refused(
+        verifiable, remove, named):
+    environ = {"BIOCHEF_PROFILE": "tre", **verifiable}
+    if remove == "policy":
+        del environ["BIOCHEF_SIGNING_POLICY"]
+    else:
+        (Path(environ["PATH"]) / remove).unlink()
+    text = profiles.describe(profiles.apply(environ))
+    assert "BIOCHEF_SIGNING_MODE=strict is missing what it needs, so every tool " \
+           "will be refused:" in text
+    assert named in text
+    others = [gap for gap in GAPS if gap != named]
+    assert not any(gap in text for gap in others), "only what is missing is named"
+
+
+def test_a_policy_that_does_not_load_is_named_with_why(verifiable, tmp_path):
+    broken = tmp_path / "broken.json"
+    broken.write_text("{}")
+    environ = {"BIOCHEF_PROFILE": "server", **verifiable,
+               "BIOCHEF_SIGNING_POLICY": str(broken)}
+    text = profiles.describe(profiles.apply(environ))
+    assert "the signing policy is not biochef.signing-policy.v1" in text
+
+
+def test_a_tool_named_by_its_path_must_be_that_file(verifiable, tmp_path):
+    environ = {"BIOCHEF_PROFILE": "server", **verifiable,
+               "BIOCHEF_COSIGN": str(tmp_path / "nowhere" / "cosign")}
+    text = profiles.describe(profiles.apply(environ))
+    assert f"{tmp_path / 'nowhere' / 'cosign'} cannot be found (BIOCHEF_COSIGN)" in text
+    environ = {"BIOCHEF_PROFILE": "server", **verifiable,
+               "BIOCHEF_COSIGN": str(Path(verifiable["PATH"]) / "cosign")}
+    assert "missing what it needs" not in profiles.describe(profiles.apply(environ))
+
+
+def test_warn_says_tools_run_with_the_failure_reported():
+    environ = {"BIOCHEF_PROFILE": "tre", "BIOCHEF_SIGNING_MODE": "warn"}
+    text = profiles.describe(profiles.apply(environ))
+    assert "BIOCHEF_SIGNING_MODE=warn is missing what it needs, so every tool runs " \
+           "with a failed check reported:" in text
+
+
+def test_signing_turned_off_has_nothing_to_miss():
+    environ = {"BIOCHEF_PROFILE": "tre", "BIOCHEF_SIGNING_MODE": "off"}
+    assert "missing what it needs" not in profiles.describe(profiles.apply(environ))
+
+
+def test_without_a_profile_strict_still_says_what_it_is_missing(monkeypatch):
+    monkeypatch.setenv("BIOCHEF_SIGNING_MODE", "strict")
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.delenv("BIOCHEF_SIGNING_POLICY", raising=False)
+    text = profiles.describe(None)
+    assert "every tool will be refused" in text and "cosign cannot be found" in text
 
 
 @pytest.mark.parametrize("name", [profiles.SERVER, profiles.TRE])
