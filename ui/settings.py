@@ -186,6 +186,15 @@ def _whole(name, value):
         raise SettingsError(f"{name} must be a whole number, not {value!r}") from None
 
 
+def _positive(name, value):
+    """A whole number of at least 1. A poll interval of 0 or less would show the
+    coordinator offline right after every poll."""
+    number = _whole(name, value)
+    if number < 1:
+        raise SettingsError(f"{name} must be at least 1, not {value!r}")
+    return number
+
+
 def _node_facts():
     """What the Node screen reports. The processes that use them still decide them."""
     return {
@@ -199,7 +208,7 @@ def _node_facts():
             _setting(os.getenv("BIOCHEF_MAX_RETAINED_RUNS")) or "32"),
         "keep_outputs_seconds": _whole(
             "BIOCHEF_KEEP_OUTPUTS", _setting(os.getenv("BIOCHEF_KEEP_OUTPUTS")) or "3600"),
-        "poll_seconds": _whole(
+        "poll_seconds": _positive(
             "BIOCHEF_COORDINATOR_POLL_SECONDS",
             _setting(os.getenv("BIOCHEF_COORDINATOR_POLL_SECONDS")) or "30"),
     }
