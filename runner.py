@@ -20,6 +20,7 @@ lose the group-kill.
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -432,6 +433,55 @@ def _container_binary(value, runner_name, expected):
     return path, said
 
 
+_SHORT_FLAGS = {"c": "contain", "e": "cleanenv", "C": "containall", "n": "net"}
+_LONG_FLAGS = frozenset(_SHORT_FLAGS.values())
+_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+
+
+def _container_flags(args: str) -> dict:
+    """The flags apptainer or SingularityCE will act on, read the way they read them.
+
+    Both parse with pflag (cmd/internal/cli/action_flags.go in each): --contain,
+    --cleanenv, --containall and --net are booleans, also written -c, -e, -C and
+    -n, alone or together (-ce), and with a value after `=`; --network is a
+    string. A flag given twice keeps its last value. The words are split as the
+    shell splits Snakemake's --apptainer-args.
+
+    Only what is certain counts. A word this cannot read is ignored, and a value
+    that is not one of pflag's ways of saying true counts as off, so it can only
+    ever claim less than the command does, never more.
+    """
+    try:
+        words = shlex.split(args)
+    except ValueError:
+        return {}
+    found = {}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.startswith("--"):
+            name, given, value = word[2:].partition("=")
+            if name in _LONG_FLAGS:
+                found[name] = value in _TRUE if given else True
+            elif name == "network":
+                if given:
+                    found["network"] = value
+                elif index + 1 < len(words):
+                    index += 1
+                    found["network"] = words[index]
+                else:
+                    found["network"] = ""
+        elif word.startswith("-") and len(word) > 1:
+            letters, given, value = word[1:].partition("=")
+            if given and letters in _SHORT_FLAGS:
+                found[_SHORT_FLAGS[letters]] = value in _TRUE
+            elif not given and all(letter in _SHORT_FLAGS for letter in letters):
+                for letter in letters:
+                    found[_SHORT_FLAGS[letter]] = True
+        index += 1
+    return found
+
+
 class ApptainerRunner(Runner):
     """Every step in a container, via snakemake's own deployment mechanism.
 
@@ -492,13 +542,14 @@ class ApptainerRunner(Runner):
     def guarantees(self) -> dict:
         """Read from the flags actually passed, so emptying them shows here.
 
-        --containall is --contain and --cleanenv, among others.
+        --containall is --contain and --cleanenv, among others. The flags are
+        read as apptainer and SingularityCE read them (_container_flags): the
+        last --network wins, `=` values count, and so do -c, -e, -C and -n.
         """
-        words = self.apptainer_args.split()
-        network = ("--net" in words and "--network" in words
-                   and words[words.index("--network") + 1:][:1] == ["none"])
-        contained = "--contain" in words or "--containall" in words
-        clean = "--cleanenv" in words or "--containall" in words
+        flags = _container_flags(self.apptainer_args)
+        network = flags.get("net", False) and flags.get("network") == "none"
+        contained = flags.get("contain", False) or flags.get("containall", False)
+        clean = flags.get("cleanenv", False) or flags.get("containall", False)
         return {"network": ENFORCED if network else NONE,
                 "filesystem": ENFORCED if contained else NONE,
                 "environment": ENFORCED if clean else NONE}

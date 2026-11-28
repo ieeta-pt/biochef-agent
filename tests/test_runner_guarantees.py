@@ -76,6 +76,25 @@ def test_apptainer_by_default_enforces_all_three():
     ("--net --network none", (ENFORCED, NONE, NONE)),
     ("--containall --net --network none", (ENFORCED, ENFORCED, ENFORCED)),
     ("--contain --cleanenv --net --network bridge", (NONE, ENFORCED, ENFORCED)),
+    # Read as apptainer and SingularityCE read them: the last value wins, a value
+    # may follow "=", and -c, -e, -C and -n are the short forms.
+    ("--net --network=none", (ENFORCED, NONE, NONE)),
+    ("-n --network none", (ENFORCED, NONE, NONE)),
+    ("--net --network none --network bridge", (NONE, NONE, NONE)),
+    ("--net --network bridge --network none", (ENFORCED, NONE, NONE)),
+    ("--net --network none --net=false", (NONE, NONE, NONE)),
+    ("--net=true --network none", (ENFORCED, NONE, NONE)),
+    ("--network none", (NONE, NONE, NONE)),
+    ("--net --network", (NONE, NONE, NONE)),
+    ("--contain --contain=false --cleanenv", (NONE, NONE, ENFORCED)),
+    ("--cleanenv=yes", (NONE, NONE, NONE)),
+    ("-c -e", (NONE, ENFORCED, ENFORCED)),
+    ("-ce -n --network none", (ENFORCED, ENFORCED, ENFORCED)),
+    ("-C --net --network none", (ENFORCED, ENFORCED, ENFORCED)),
+    ("-n=false --network none", (NONE, NONE, NONE)),
+    ("--net --network 'none'", (ENFORCED, NONE, NONE)),
+    ("--net --network 'none", (NONE, NONE, NONE)),
+    ("-cB /x --net --network none", (ENFORCED, NONE, NONE)),
 ])
 def test_apptainer_reads_the_flags_actually_passed(args, expected):
     found = ApptainerRunner(apptainer_args=args).guarantees
