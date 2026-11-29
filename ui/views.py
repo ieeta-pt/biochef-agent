@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from node import egress, review
+from node.identity import EXPIRED as EXPIRED_TOKEN
 from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
@@ -163,12 +164,16 @@ def _members(session, version, approved):
         key = keys.get(member)
         runs = entry.get("runs_jobs", True)
         accepted = repo.acceptance_of(session, version.id, member)
+        error = key.identity_error if key else "No keys were received."
+        # An expired binding token is replaced by the first renewal of their sealed token.
+        hint = ("It is verified when they accept this version, from their sealed token."
+                if error == EXPIRED_TOKEN else "Ask the proposer to register these keys again.")
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
             "runs_jobs": runs,
             "verified": not runs or bool(key and key.identity_verified),
-            "error": (key.identity_error if key else "No keys were received."),
+            "error": error, "hint": hint,
             "key_text": _key_text(key) if key else None,
             "rems": _rems_label(accepted) if runs else None})
     removed = []
@@ -778,6 +783,7 @@ EVENT_LABELS = {
     "node.runner.network_check": lambda event: (
         f'{event.get("runner") or "Runner"} network check '
         f'{"passed" if event.get("ok") else "failed"}'),
+    "node.rems.applied": "REMS application filed in the member's name",
     "node.token.active": lambda event: (
         "Member's sealed token renewed and held"
         + (", identity verified from it" if event.get("identity_from_token") else "")),
@@ -1162,6 +1168,9 @@ def token_alerts(session):
     """Members whose sealed token stopped working here: their requests are refused."""
     alerts = []
     for row in repo.rejected_tokens(session):
+        newer = repo.current_token(session, row.study_version_id, row.member)
+        if newer is not None and newer.id > row.id:
+            continue    # the member accepted again with a new token
         version = repo.get_study_version(session, row.study_version_id)
         labels, _ = _labels(session, version)
         alerts.append(f"{labels.get(row.member, UNKNOWN_MEMBER)}'s token for "

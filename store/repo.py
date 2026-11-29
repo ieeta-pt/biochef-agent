@@ -958,8 +958,9 @@ def rejected_tokens(session):
 
 # Acceptances and REMS applications (SPEC.md, section 6.8). node/intake.py writes them.
 
-REMS_FINAL = ("application.state/approved", "application.state/rejected",
-              "application.state/closed", "application.state/revoked")
+REMS_FINAL = ("application.state/rejected", "application.state/closed",
+              "application.state/revoked")
+"""An approved application is still read: REMS can close or revoke it later."""
 
 
 def unchecked_member_keys(session):
