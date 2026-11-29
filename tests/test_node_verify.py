@@ -238,6 +238,18 @@ def test_5_a_visa_and_a_binding_do_not_carry_a_request_across_studies(engine):
     assert result.failed_check is Code.DATASET_NOT_IN_STUDY
 
 
+def test_5_a_request_that_names_no_dataset(engine):
+    """Valid in every other way, with a visa the member holds: an empty list would
+    pass checks 5, 10 and 11 without a visa being looked at."""
+    raw = signed_request(MEMBER, RECIPIENT, now=NOW, datasets=(),
+                         visas=[VISAS.visa()])
+    with db.writing(engine) as session:
+        requests.receive(session, raw, now=NOW)
+        result = requests.check(session, KEYS, "req_1", node=NODE, visas=REQUIRED,
+                                now=NOW)
+    assert result.failed_check is Code.DATASET_NOT_IN_STUDY
+
+
 def test_5_runs_before_the_payload_is_opened(engine):
     """Nothing in the payload is needed, so a request outside its study is
     refused without decrypting it."""
