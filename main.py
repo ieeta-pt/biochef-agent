@@ -34,6 +34,9 @@ from node import runtime as node_runtime
 from node import deliver as node_deliver
 from node import intake as node_intake
 from node import tokens as node_tokens
+from node.request_path import RequestPath
+from node.requests import VisaCheck
+from node.sda import SdaSource
 from retention import Retained
 from store import db
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
@@ -53,8 +56,10 @@ async def _node_lifespan(_app):
     Before anything, a runner that says it keeps steps off the network shows it
     does, with one step, and the agent does not start if it does not.
     """
+    global API_LOOP
     record_isolation_choice()
     await asyncio.to_thread(check_runner_network)
+    API_LOOP = asyncio.get_running_loop()
     worker = start_node_worker()
     yield
     if worker is not None:
@@ -171,7 +176,7 @@ class BiochefWorkflow(BaseModel):
 def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
                 on_finish=None, on_logs=None, cancel_requested=None,
                 on_progress=None, on_outputs=None, retain=None,
-                on_manifest=None, run_id=None):
+                on_manifest=None, run_id=None, sources=None):
     """One run, start to finish, given its inputs already resolved.
 
     Split out of the handler so the synchronous endpoint and the asynchronous one
@@ -242,13 +247,16 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             # Which names are legitimate is settled here, against the workflow,
             # before any provider is asked. A source deciding its own
             # destination is how a fetch becomes a write to somewhere else.
-            source = SOURCES.get(source_name)
+            # A node's run brings its own sources (node/request_path.py), which
+            # the open /runs API never offers.
+            permitted = sources if sources is not None else SOURCES
+            source = permitted.get(source_name)
             if source is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"input {name!r} names source {source_name!r}, which "
                            f"this deployment does not permit; it allows "
-                           f"{sorted(SOURCES)}",
+                           f"{sorted(permitted)}",
                 )
             try:
                 source.fetch(ws, name, spec)
@@ -608,7 +616,7 @@ is its own piece of work.
 """
 
 
-async def _execute(run_id: str, biochef_workflow: str, inputs):
+async def _execute(run_id: str, biochef_workflow: str, inputs, sources=None):
     """Do the run, and record how it ended.
 
     Every path out of here reaches a terminal state. A run stuck in RUNNING
@@ -678,7 +686,8 @@ async def _execute(run_id: str, biochef_workflow: str, inputs):
                     finished, logs,
                     cancel_requested=lambda: _was_cancelled(run_id),
                     on_progress=step_progress, on_outputs=outputs,
-                    retain=retain, on_manifest=manifest, run_id=run_id)
+                    retain=retain, on_manifest=manifest, run_id=run_id,
+                    sources=sources)
             finally:
                 RUNS.hold_slot(run_id, False)
     except HTTPException as refusal:
@@ -936,6 +945,21 @@ def check_runner_network():
     return result
 
 
+API_LOOP = None
+"""The API process's event loop, where a node's runs execute like any other."""
+
+
+def start_request_run(request_id, workflow, inputs, sources):
+    """Start the run of an accepted request, from the worker's thread. Returns its id."""
+    run = RUNS.create(caller=None, authenticated_by="node")
+    run.request_id = request_id
+    future = asyncio.run_coroutine_threadsafe(
+        _execute(run.run_id, json.dumps(workflow), inputs, sources=sources), API_LOOP)
+    # The member's access token lives in the source until the run is over.
+    future.add_done_callback(lambda _: [s.drop_token() for s in sources.values()])
+    return run.run_id
+
+
 def start_node_worker():
     """Everything a node adds. An agent that is not a node starts none of it."""
     global MIRROR
@@ -949,11 +973,19 @@ def start_node_worker():
         node_runtime.rebuild_retention(session, RETAINED, Workspace,
                                        retention_keep_seconds())
     keys = node_keys.load()
+    node = os.getenv("BIOCHEF_NODE_NAME") or ""
     vault = node_tokens.Vault.from_settings(bind, keys)
+    intake = node_intake.Intake.from_settings(bind, vault)
+    paths = None
+    if vault is not None:
+        sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None
+        paths = RequestPath(bind, keys, node=node, vault=vault, client=vault.client,
+                            rems=intake.rems, visa_check=VisaCheck.from_settings(),
+                            start=start_request_run, sda=sda,
+                            local_root=os.getenv("BIOCHEF_LOCAL_ROOT"))
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
-        node=os.getenv("BIOCHEF_NODE_NAME") or "", vault=vault,
-        intake=node_intake.Intake.from_settings(bind, vault),
+        node=node, vault=vault, intake=intake, requests=paths,
         # Until the coordinator client: results go to a folder (tre-simulation).
         coordinator=node_deliver.FolderCoordinator.from_settings())
     return _NodeLoop(worker)

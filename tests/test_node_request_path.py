@@ -1,0 +1,205 @@
+"""node/request_path.py: check 10 with what the node fetched, then a run with the inputs."""
+
+import pytest
+
+from datasource import DataSourceError
+from node import request_path, tokens
+from node.request_path import Fetched, RequestPath, match_inputs
+from store import db, repo
+from tests.fixtures.federation import signed_request, workflow_digest
+from tests.store_support import NOW
+from tests.test_node_verify import (KEYS, LS_AAI, MEMBER, NODE, RECIPIENT, REQUIRED, VALUE,
+                                    VISAS, engine)  # noqa: F401
+
+ONE_INPUT = {"nodes": [{"id": "reads", "type": "inputWorkflowNode"},
+                       {"id": "qc", "type": "workflowNode",
+                        "data": {"repo": "biochef/x@sha256:ab", "paramValues": {}}}],
+             "edges": [{"source": "reads", "sourceHandle": "out", "target": "qc",
+                        "targetHandle": "in"}]}
+
+
+class FakeVault:
+    def __init__(self, token="at-SECRET"):
+        self.token = token
+
+    def access_for(self, version_id, member, now=None):
+        if self.token is None:
+            raise tokens.NoToken("none")
+        return self.token
+
+
+class FakeLsLogin:
+    def __init__(self, visas):
+        self.visas, self.asked = visas, []
+
+    def passport(self, token):
+        self.asked.append(token)
+        return self.visas
+
+
+class FakeRems:
+    def __init__(self, entitled=True):
+        self.entitled_now, self.asked = entitled, []
+
+    def entitled(self, sub, resid):
+        self.asked.append((sub, resid))
+        return self.entitled_now
+
+
+@pytest.fixture
+def data(engine, tmp_path):  # noqa: F811
+    folder = tmp_path / "root" / "x"
+    folder.mkdir(parents=True)
+    (folder / "reads.fastq").write_text("@r\nACGT\n+\nIIII\n")
+    _approve_one_input(engine)
+    return str(tmp_path / "root")
+
+
+def path(engine, data, *, vault=None, visas=None, rems=None):  # noqa: F811
+    started = []
+
+    def start(request_id, workflow, inputs, sources):
+        started.append((request_id, workflow, inputs, sources))
+        return "run-1"
+
+    made = RequestPath(engine, KEYS, node=NODE, vault=vault or FakeVault(),
+                       client=FakeLsLogin([VISAS.visa()] if visas is None else visas),
+                       rems=rems or FakeRems(), visa_check=REQUIRED, start=start,
+                       local_root=data)
+    made.started = started
+    return made
+
+
+def deliver(engine, **fields):  # noqa: F811
+    from node import requests
+    fields.setdefault("digest", workflow_digest(ONE_INPUT))
+    raw = signed_request(MEMBER, RECIPIENT, now=NOW, workflow=ONE_INPUT, **fields)
+    with db.writing(engine) as session:
+        requests.receive(session, raw, now=NOW)
+
+
+def verdict(engine, request_id="req_1"):  # noqa: F811
+    with db.reading(engine) as session:
+        row = repo.get_request(session, request_id)
+        return row.verdict, row.failed_check, row.run_id
+
+
+def test_an_entitled_member_with_a_fresh_visa_gets_a_run_with_the_dataset_file(engine, data):  # noqa: F811
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine) == ("accepted", None, "run-1")
+    request_id, workflow, inputs, sources = step.started[0]
+    assert workflow == ONE_INPUT
+    assert [(source, slot) for source, slot, _ in inputs] == [("request", "reads-out")]
+    assert inputs[0][2][1].endswith("/x/reads.fastq")
+    assert step.client.asked == ["at-SECRET"] and step.rems.asked == [(LS_AAI, VALUE)]
+
+
+def test_the_visas_in_the_payload_count_for_nothing(engine, data):  # noqa: F811
+    deliver(engine, visas=[VISAS.visa()])
+    step = path(engine, data, visas=[])
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+    assert step.started == []
+
+
+def test_an_entitlement_revoked_in_rems_is_visa_missing(engine, data):  # noqa: F811
+    deliver(engine)
+    path(engine, data, rems=FakeRems(entitled=False)).tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+
+
+def test_a_member_without_a_token_is_visa_missing(engine, data):  # noqa: F811
+    deliver(engine)
+    path(engine, data, vault=FakeVault(token=None)).tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+
+
+def test_an_outage_leaves_the_request_for_the_next_tick(engine, data):  # noqa: F811
+    deliver(engine)
+
+    class Down(FakeLsLogin):
+        def passport(self, token):
+            raise request_path.lslogin.Unavailable("down")
+
+    step = path(engine, data)
+    step.client = Down([])
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None)
+
+
+def test_inputs_are_matched_by_the_input_nodes_name():
+    two = {"nodes": [{"id": "reads", "type": "inputWorkflowNode"},
+                     {"id": "ref", "type": "inputWorkflowNode"}],
+           "edges": [{"source": "reads", "sourceHandle": "out", "target": "q"},
+                     {"source": "ref", "sourceHandle": "out", "target": "q"}]}
+    files = {"reads.fastq": "A", "ref.fa": "B", "notes.txt": "C"}
+    assert match_inputs(two, files) == [("reads-out", "A"), ("ref-out", "B")]
+    assert match_inputs(ONE_INPUT, {"anything.fq": "A"}) == [("reads-out", "A")]
+    with pytest.raises(DataSourceError, match="exactly one"):
+        match_inputs(two, {"reads.fastq": "A", "reads.fq": "B", "ref.fa": "C"})
+
+
+def test_fetched_ignores_what_the_payload_carries():
+    class Check:
+        def allow(self, tokens, ls_aai_id, values, now):
+            return tokens == ["fetched"]
+
+    assert Fetched(Check(), ["fetched"], True).allow(["carried"], "a", ["v"], NOW)
+    assert not Fetched(Check(), ["fetched"], False).allow(["fetched"], "a", ["v"], NOW)
+
+
+def _approve_one_input(engine):  # noqa: F811
+    with db.writing(engine) as session:
+        version = repo.study_version_named(session, "st", 1)
+        row = repo.add_workflow_version(session, study_version_id=version.id,
+                                        digest=workflow_digest(ONE_INPUT), raw=b"{}",
+                                        steps=[], now=NOW)
+        repo.approve_workflow_version(session, row.id, now=NOW)
+
+
+def test_the_token_reaches_the_archive_and_nothing_else(tmp_path):
+    from node.sda import SdaFile
+    from workspace import Workspace
+
+    seen = []
+
+    class Archive:
+        def fetch(self, ws, name, file, token):
+            seen.append(token)
+            ws.write_bytes(name, b"reads")
+
+    source = request_path.RequestInputs(Archive(), "at-SECRET")
+    ws = Workspace(str(tmp_path))
+    source.fetch(ws, "reads-out", ("sda", SdaFile("f1", "reads.fastq", 5, "x")))
+    assert seen == ["at-SECRET"]
+    assert all(b"SECRET" not in p.read_bytes() for p in tmp_path.iterdir())
+    source.drop_token()
+    assert "SECRET" not in repr(vars(source))
+
+
+def test_a_requests_run_carries_its_request_id_and_drops_the_token(monkeypatch):
+    import asyncio
+    import os
+
+    import main
+
+    ran = {}
+
+    async def execute(run_id, workflow, inputs, sources=None):
+        ran["env"] = dict(os.environ)
+        ran["run"] = main.RUNS.get(run_id)
+
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(main, "_execute", execute)
+    monkeypatch.setattr(main, "API_LOOP", loop)
+    source = request_path.RequestInputs(None, "at-SECRET")
+    try:
+        run_id = main.start_request_run("req_1", {"nodes": []}, [], {"request": source})
+        loop.run_until_complete(asyncio.sleep(0.05))
+    finally:
+        loop.close()
+    assert ran["run"].request_id == "req_1" and ran["run"].run_id == run_id
+    assert not any("SECRET" in value for value in ran["env"].values())
+    assert source._token is None

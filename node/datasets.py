@@ -31,6 +31,8 @@ from store.errors import Conflict
 from store.states import Action, BindingSource, SubjectType
 
 LOCALPATH = "localpath"
+SDA = "sda"
+"""A dataset in the GDI starter kit's archive: `location` is its dataset id there."""
 CONFIG_USER = "config file"
 """Who a change made by the config file is recorded under. No person made it."""
 
@@ -42,6 +44,7 @@ class Entry(NamedTuple):
     """What a config file says about one dataset."""
     location: str
     visa_value: Optional[str] = None
+    type: str = LOCALPATH
 
 
 class BindingError(Exception):
@@ -106,15 +109,20 @@ def load_file(path, root):
     for dataset_id, entry in document.items():
         if not isinstance(dataset_id, str) or not DATASET_ID.fullmatch(dataset_id):
             raise BindingError(f"{path}: {dataset_id!r} is not a dataset id")
-        if not isinstance(entry, dict) or entry.get("type") != LOCALPATH:
-            raise BindingError(f"{path}: {dataset_id} needs type: {LOCALPATH}")
+        kind = entry.get("type") if isinstance(entry, dict) else None
+        if kind not in (LOCALPATH, SDA):
+            raise BindingError(f"{path}: {dataset_id} needs type: {LOCALPATH} or {SDA}")
         location = entry.get("location")
         try:
-            check_location(root, location)
+            if kind == SDA:
+                if not isinstance(location, str) or not DATASET_ID.fullmatch(location.strip()):
+                    raise BindingError("an sda location is the archive's dataset id")
+            else:
+                check_location(root, location)
             visa_value = check_visa_value(entry.get("visa_value"))
         except BindingError as refused:
             raise BindingError(f"{path}: {dataset_id}: {refused}") from None
-        entries[dataset_id] = Entry(location.strip(), visa_value)
+        entries[dataset_id] = Entry(location.strip(), visa_value, kind)
     return entries
 
 
@@ -146,7 +154,7 @@ def sync(session, keys, node, entries, now=None):
     now = now or repo.utcnow()
     rows = repo.dataset_bindings(session)
     if any(row.source == BindingSource.PAGE.value and row.dataset_id in entries
-           and (row.location, row.visa_value) != tuple(entries[row.dataset_id])
+           and (row.location, row.visa_value) != tuple(entries[row.dataset_id])[:2]
            for row in rows):
         # Refused here rather than at the unbind, after config bindings have
         # already gone (rule 6.2.10).
@@ -156,10 +164,10 @@ def sync(session, keys, node, entries, now=None):
     for row in rows:
         entry = entries.get(row.dataset_id)
         if (row.source == BindingSource.PAGE.value and entry is not None
-                and (row.location, row.visa_value) != tuple(entry)):
+                and (row.location, row.visa_value) != tuple(entry)[:2]):
             replaced.append({"dataset_id": row.dataset_id,
                              "page": _describe(row.location, row.visa_value),
-                             "config": _describe(*entry),
+                             "config": _describe(entry.location, entry.visa_value),
                              "bound_by": row.bound_by})
             _signed(session, keys, node, Action.UNBIND, row.dataset_id, row.location,
                     row.visa_value, CONFIG_USER, now,
@@ -168,7 +176,7 @@ def sync(session, keys, node, entries, now=None):
             repo.drop_config_binding(session, row.dataset_id)
     for dataset_id, entry in entries.items():
         repo.bind_dataset(session, dataset_id=dataset_id, source=BindingSource.CONFIG,
-                          type=LOCALPATH, location=entry.location,
+                          type=entry.type, location=entry.location,
                           visa_value=entry.visa_value, bound_by=CONFIG_USER, now=now)
     session.flush()
     return replaced
