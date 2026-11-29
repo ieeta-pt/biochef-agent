@@ -110,6 +110,11 @@ def test_a_pending_study_its_acceptances_and_its_workflow_are_stored(node):
         assert version.digest == digest
         assert repo.current_token(session, version.id, "m-02").state == "new"
         assert [w.digest for w in repo.workflow_versions(session, version.id)] == [workflow_digest]
+    step._due = 0
+    step.tick(NOW)
+    fetched = [path for method, path, _ in step.fake.calls
+               if method == "GET" and "acceptances" not in path]
+    assert len(fetched) == 2      # once each: held documents are not fetched again
 
 
 def test_a_decision_is_claimed_before_it_is_posted_and_sent_once(node):

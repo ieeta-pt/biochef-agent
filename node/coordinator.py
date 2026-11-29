@@ -8,6 +8,7 @@ posted after, so an undo either runs first or is refused.
 """
 
 import json
+import logging
 import os
 import ssl
 import time
@@ -20,6 +21,8 @@ from node.decisions import canonical
 from store import db, repo
 from store.errors import Conflict, StaleList
 from store.states import SubjectType
+
+logger = logging.getLogger(__name__)
 
 API = "/api/agent/v1"
 API_VERSION = "1"
@@ -172,8 +175,20 @@ class Poller:
         except (CoordinatorError, federation.FederationError, StaleList):
             pass    # the stored list stays; the Node page shows its age
 
+    def _held(self, item):
+        """Whether a pending study version or workflow is already stored here."""
+        with db.reading(self.bind) as session:
+            version = repo.study_version_named(session, item.get("study_id"),
+                                               item.get("version"))
+            if version is None or item.get("kind") != "workflow":
+                return version is not None
+            return any(row.digest == item.get("digest")
+                       for row in repo.workflow_versions(session, version.id))
+
     def _fetch_pending(self, item, now):
         try:
+            if self._held(item):
+                return      # it waits for the data manager, not for another fetch
             if item.get("kind") == "study":
                 path = f"/studies/{_quote(item['study_id'])}/versions/{int(item['version'])}"
                 raw = canonical(self.client.json("GET", path))
@@ -184,9 +199,12 @@ class Poller:
                 with db.writing(self.bind) as session:
                     intake.receive_workflow(session, raw, study_id=item["study_id"],
                                             version=int(item["version"]), now=now)
-        except (CoordinatorError, intake.IntakeError, Conflict, KeyError, TypeError,
-                ValueError):
-            pass    # refused documents stay out; a fetch that failed is tried next poll
+        except (intake.IntakeError, Conflict) as refused:
+            # Said by kind and reason only: never what the document carried.
+            logger.warning("%s %s v%s refused: %s", item.get("kind"), item.get("study_id"),
+                           item.get("version"), refused)
+        except (CoordinatorError, KeyError, TypeError, ValueError) as failure:
+            logger.warning("pending %s not fetched: %s", item.get("kind"), failure)
 
     def _fetch_acceptances(self, item, now):
         try:
@@ -201,7 +219,9 @@ class Poller:
                 with db.writing(self.bind) as session:
                     intake.receive_acceptance(session, canonical(entry["acceptance"]), sealed,
                                               node=self.node, vault=self.vault, now=now)
-            except (intake.IntakeError, Conflict, KeyError, TypeError):
+            except (intake.IntakeError, Conflict, KeyError, TypeError) as refused:
+                logger.warning("acceptance for %s v%s refused: %s", item.get("study_id"),
+                               item.get("version"), refused)
                 continue
 
     def _receive_task(self, task, now):
@@ -214,8 +234,8 @@ class Poller:
                 repo.put_task(session, task_id=task["task_id"], attempt=task["attempt"],
                               lease_id=task["lease_id"],
                               request_id=task["job_request"]["request_id"], now=now)
-        except (requests.RequestError, Conflict, KeyError, TypeError):
-            pass
+        except (requests.RequestError, Conflict, KeyError, TypeError) as refused:
+            logger.warning("task %s not stored: %s", task.get("task_id"), refused)
 
     def _post_decisions(self, now):
         with db.reading(self.bind) as session:
