@@ -3,6 +3,7 @@ and the REMS applications the tick files for them."""
 
 import base64
 import hashlib
+import json
 from datetime import timedelta
 
 import pytest
@@ -177,6 +178,7 @@ class FakeRems:
 
     def apply(self, sub, resids, digest, summary, study_bytes):
         self.applied.append((sub, resids, digest))
+        self.attached = study_bytes
         return 7
 
     def state(self, sub, app_id):
@@ -235,6 +237,33 @@ def test_a_rems_outage_is_retried_on_the_next_tick(node):
     with db.reading(engine) as session:
         assert repo.acceptance_of(session, row.id, "m-01").rems_application_id is None
     fake.down = False
-    intake.Intake(engine, rems=fake).advance(NOW)
+    intake.Intake(engine, rems=fake).advance(NOW + timedelta(seconds=10))
+    with db.reading(engine) as session:
+        assert repo.acceptance_of(session, row.id, "m-01").rems_application_id is None
+    intake.Intake(engine, rems=fake).advance(NOW + timedelta(seconds=intake.REMS_POLL_SECONDS))
     with db.reading(engine) as session:
         assert repo.acceptance_of(session, row.id, "m-01").rems_application_id == 7
+
+
+def test_an_approved_application_is_still_read_so_a_close_in_rems_shows(node):
+    engine, node_keys = node
+    row = ready(engine, node_keys)
+    fake = FakeRems(state="application.state/approved")
+    step = intake.Intake(engine, rems=fake)
+    step.advance(NOW)
+    fake.state_now = "application.state/closed"
+    step.advance(NOW + timedelta(seconds=intake.REMS_POLL_SECONDS))
+    with db.reading(engine) as session:
+        assert repo.acceptance_of(session, row.id, "m-01").rems_state == fake.state_now
+        assert repo.acceptances_for_rems(session) == []
+
+
+def test_the_dac_reads_the_study_without_tokens_or_keys(node):
+    engine, node_keys = node
+    row = ready(engine, node_keys)
+    fake = FakeRems()
+    intake.Intake(engine, rems=fake).advance(NOW)
+    view = json.loads(fake.attached)
+    assert b"binding_token" not in fake.attached and b"signing_key" not in fake.attached
+    assert view["digest"] == row.digest and view["goal"] == "Read counts"
+    assert [m["runs_jobs"] for m in view["members"]] == [True, True, False]

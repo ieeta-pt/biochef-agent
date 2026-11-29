@@ -13,6 +13,9 @@ a crash shows up later. Access tokens stay in memory.
 A token LS Login refuses was revoked, or a copy was renewed somewhere else. It
 is marked rejected, audited, and the member's requests fail check 10 until they
 send a new acceptance.
+
+The first renewal's ID token also verifies the member when its nonce binds their
+keys, which outlives the binding token's hour (_identity_from).
 """
 
 import hashlib
@@ -22,9 +25,13 @@ import time
 from datetime import timedelta
 
 import audit
-from node import age, lslogin
+from node import age, identity, lslogin
 from store import db, repo
 from store.states import TokenState
+
+EVENT_ACTIVE = "node.token.active"
+EVENT_REJECTED = "node.token.rejected"
+EVENT_REVOKED = "node.token.revoked"
 
 RENEW_EVERY = 25 * 24 * 3600
 """Below LS Login's 31 days, with margin for an outage."""
@@ -55,6 +62,28 @@ def _renew_every():
     if not 0 < seconds < 31 * 24 * 3600:
         raise ValueError("BIOCHEF_TOKEN_RENEW_EVERY must be seconds, below LS Login's 31 days")
     return seconds
+
+
+def _identity_from(session, row, claims):
+    """Verify the member from their first renewal's ID token, if it binds their keys.
+
+    A binding token lasts about an hour, so a study that reaches a node later fails
+    its check (SPEC 7.3.5). The editor gets each sealed token with the same nonce,
+    the hash of the member's keys, and LS Login keeps that nonce on renewal. So a
+    fresh ID token whose nonce is that hash ties these keys to this person, with
+    `sub` already checked. One with another nonce leaves identity to the binding
+    token. Returns whether it verified the member.
+    """
+    key = next((k for k in repo.member_keys(session, row.study_version_id)
+                if k.member == row.member), None)
+    if key is None or key.identity_verified or not claims:
+        return False
+    try:
+        identity.check_nonce(claims, key)
+    except identity.IdentityError:
+        return False
+    repo.mark_identity_verified(session, row.study_version_id, row.member, claims)
+    return True
 
 
 def _open(keys, state, stored, expected):
@@ -147,9 +176,10 @@ class Vault:
                 first = row.state == TokenState.NEW.value
                 row.state = TokenState.ACTIVE.value
                 row.renewed_at, row.claimed_at, row.error = now, None, None
+                verified = first and _identity_from(session, row, grant.claims)
             if first:
-                audit.record("member_token_active", study_version_id=row.study_version_id,
-                             member=member)
+                audit.record(EVENT_ACTIVE, study_version_id=row.study_version_id,
+                             member=member, identity_from_token=verified)
             lifetime = (grant.expires_in or 300) - ACCESS_MARGIN
             self._access[token_id] = (grant.access_token, time.monotonic() + max(lifetime, 0))
             return grant.access_token
@@ -165,7 +195,7 @@ class Vault:
             row.state, row.token, row.claimed_at, row.error = (
                 TokenState.REJECTED.value, None, None, code)
             version = row.study_version_id
-        audit.record("member_token_rejected", study_version_id=version, member=member,
+        audit.record(EVENT_REJECTED, study_version_id=version, member=member,
                      error=code)
 
     def _revoke(self, token_id, now, reason):
@@ -188,7 +218,7 @@ class Vault:
             row.state, row.token, row.claimed_at, row.error = (
                 TokenState.REVOKED.value, None, None, reason)
             version, member = row.study_version_id, row.member
-        audit.record("member_token_revoked", study_version_id=version, member=member,
+        audit.record(EVENT_REVOKED, study_version_id=version, member=member,
                      reason=reason)
 
     def sweep(self, now=None):
