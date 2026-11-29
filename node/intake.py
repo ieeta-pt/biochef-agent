@@ -218,6 +218,10 @@ class Intake:
                         key.ls_aai_id, values, version.digest,
                         f"{version.study_id} v{version.version}: {version.goal[:200]}",
                         dac_view(version))
+                    # Kept at once, so a failed read of its state below does not file
+                    # or audit it again.
+                    with db.writing(self.bind) as session:
+                        repo.acceptance_of(session, version_id, member).rems_application_id = app_id
                     audit.record(EVENT_APPLIED, study_version_id=version_id, member=member,
                                  application_id=app_id)
                 state = self.rems.state(key.ls_aai_id, app_id)
