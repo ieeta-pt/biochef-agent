@@ -1295,8 +1295,14 @@ def test_a_good_renewal_resets_the_clock_for_the_next_failure(api, monkeypatch):
         return real(bind, holder, now)
 
     async def run():
+        # Until the beats after the failures have happened, not for a fixed second: a
+        # slow runner beat only 12 to 14 times in one. Beat 13 still comes no earlier
+        # than 0.65 s, past the 0.45 s a lease of 0.5 s allows without a reset.
         task = asyncio.create_task(api.app.state.engine.heartbeat(interval=0.05))
-        await asyncio.sleep(1.0)
+        for _ in range(400):
+            if calls["n"] > 14 or task.done():
+                break
+            await asyncio.sleep(0.05)
         task.cancel()
 
     monkeypatch.setattr(records, "beat", late_trouble)
