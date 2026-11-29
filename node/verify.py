@@ -85,14 +85,18 @@ def _public_key(jwk):
 
 
 def _signed_by_member(document, request, session):
-    """Check 1. A version this node does not hold cannot vouch for anyone."""
+    """Check 1. A version this node does not hold cannot vouch for anyone.
+
+    Nor can keys nobody tied to the member yet: one whose binding token expired
+    signs nothing here until their sealed token has verified them.
+    """
     version = repo.study_version_named(session, request.study_id,
                                        request.study_version)
     if version is None or document is None:
         return False
     key = next((row for row in repo.member_keys(session, version.id)
                 if row.member == request.member), None)
-    if key is None or "job_request" not in document:
+    if key is None or not key.identity_verified or "job_request" not in document:
         return False
     return es256_valid(key.signing_key, document.get("signature"),
                        document["job_request"])
