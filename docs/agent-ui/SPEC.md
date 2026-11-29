@@ -266,7 +266,7 @@ Rules:
 
 1. **Only one approved version of a study at a time.** Approving v3 moves the approved v2 to `superseded` in the **same transaction**, and writes two decisions: `approve v3` and `withdraw v2` (reason `superseded`), both signed and both posted. Both name the user who approved v3. A database constraint enforces the rule. Runs, logs and decisions of v2 stay readable in the study's history. A version moved this way is shown as "Superseded".
 2. While v3 is `pending`, v2 stays `approved` and keeps serving requests. If v3 is refused, v2 is untouched.
-3. A study version can be approved only if **every** member who runs jobs has `identity_verified = true` (section 7.3). Otherwise the Approve button is disabled and the page says which member failed and why (mock: "Rare variants pilot v1").
+3. A study version can be approved only if **every** member who runs jobs has `identity_verified = true` (section 7.3), or, other than the proposer, is only waiting for their sealed token: their `binding_token` has expired, so their first renewal will verify them (6.8). A waiting member is shown as such, and check 1 refuses their requests until then. Otherwise the Approve button is disabled and the page says which member failed and why (mock: "Rare variants pilot v1").
 4. **With REMS** (`BIOCHEF_REMS_URL` set) there is no tick: `dac_confirmed` comes from the proposer's REMS application (6.8). Approve stays disabled, and the page shows the REMS state, until that application is `application.state/approved`. **Without REMS** the data manager ticks "The data access committee has granted access for this study" before approving, and it is stored in the decision (`dac_confirmed: true`). Either way, visas are also checked on each request (check 10, 6.3).
 5. Workflow versions are approved **per study version**. Different parameter values give a different hash and so a different workflow version (mock: two variants of `gwas-qc 1.3.2`). Several versions of the same workflow can be approved at once in one study version.
 6. Withdrawing a workflow version is a signed decision of its own and does not need a new study version.
@@ -281,7 +281,7 @@ A request is checked in this exact order. The first failure stops the checks, re
 
 | # | Check | Refusal code |
 |---|---|---|
-| 1 | ES256 signature by a member of the named study version, with the `signing_key` listed for that member. A request naming a version this node does not hold fails here | `bad_signature` |
+| 1 | ES256 signature by a member of the named study version, with the `signing_key` listed for that member, whose identity is verified. A request naming a version this node does not hold fails here, and so does one from a member still waiting for their sealed token (6.2.3) | `bad_signature` |
 | 2 | `node` is this node | `wrong_node` |
 | 3 | The named study version is `approved` on this node and its digest equals `study_digest` | `study_not_approved` |
 | 4 | `workflow_digest` is `approved` for that study version | `workflow_not_approved` |
@@ -426,7 +426,7 @@ For each member listed in a study version the agent checks `binding_token`, the 
    Nonce: `ZU6yVFLLXiQ1WErqbRJRX9gXa47goE8iHMpLPnozw4A`
 
    This construction was confirmed in [ieeta-pt/biochef-infra#2](https://github.com/ieeta-pt/biochef-infra/pull/2#issuecomment-6826028486), and `docs/identity.md` in ieeta-pt/biochef-infra must match it. `tests/test_node_identity.py` uses the same vector.
-5. Expired tokens are accepted only if signed with a past LS Login key in the federation's signed key list. Until that list exists, accept only unexpired tokens and say so on the page. A `binding_token` lasts about an hour, so a member whose token has expired is verified instead from the ID token the node gets when it first renews their sealed token (6.8): it is fresh, signed by LS Login, for the editor and this member, and its `nonce` is the same hash of their keys. One with another nonce leaves the member unverified.
+5. Expired tokens are accepted only if signed with a past LS Login key in the federation's signed key list. Until that list exists, accept only unexpired tokens and say so on the page. A `binding_token` lasts about an hour, so a member whose token has expired is verified instead from the ID token the node gets when it first renews their sealed token (6.8): it is fresh, signed by LS Login, for the editor and this member, and its `nonce` is the same hash of their keys. One with another nonce leaves the member unverified. Waiting for it does not hold up the approval, except for the proposer (6.2.3).
 
 **Member names.** The editor requests the member token with the scope `openid profile`, so that it carries `name`. A name comes only from the `name` claim of `binding_token`, read after the checks above pass, and is stored as `member_key.display_name`. The token's `sub` must equal the member's `ls_aai_id`. If the claim is missing, show the shortened `ls_aai_id`. A failed check leaves no name. No other source is accepted, including anything in the study document.
 
