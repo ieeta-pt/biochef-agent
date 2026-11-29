@@ -12,10 +12,16 @@ key inside this repository counts too: one `git add .` away from being public.
 fingerprints, for registering the node with the federation. It never prints a
 private key and never overwrites one, because a node that replaces its key
 silently stops matching what the federation knows about it.
+
+`python -m node.keys export` prints the node's public document
+(biochef.node.v1), which the TRE serves at /.well-known/biochef-node.json so the
+editor can seal members' tokens to this node.
 """
 
 import argparse
+import base64
 import hashlib
+import json
 import os
 import stat
 import sys
@@ -166,14 +172,36 @@ def init(out):
     return keys
 
 
+NODE_DOCUMENT = "biochef.node.v1"
+
+
+def node_document(keys, node):
+    """What the TRE publishes: public keys only, in the site list's forms."""
+    from node import age
+
+    if not node:
+        raise NodeKeyError("BIOCHEF_NODE_NAME is not set: it names this node")
+    spki = keys.signing.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+    recipient = age.recipient(keys)
+    return {"v": NODE_DOCUMENT, "node": node, "encryption_key": recipient,
+            "encryption_key_fingerprint": age.fingerprint(recipient),
+            "signing_key": base64.b64encode(spki).decode()}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m node.keys")
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("init", help="create the node's two keys")
     create.add_argument("--out", required=True, help="directory for the key files")
+    commands.add_parser("export", help="print the node's public document (biochef.node.v1)")
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "export":
+            document = node_document(load(), (os.getenv("BIOCHEF_NODE_NAME") or "").strip())
+            print(json.dumps(document, indent=2, sort_keys=True))
+            return 0
         keys = init(args.out)
     except (NodeKeyError, OSError) as refused:
         print(refused, file=sys.stderr)

@@ -779,6 +779,8 @@ python -m node.keys init --out /etc/biochef/keys
 
 It prints both public fingerprints, for registering the node, and refuses to replace a key that exists. The files must stay readable by their owner only. Point `BIOCHEF_NODE_SIGNING_KEY` and `BIOCHEF_NODE_ENCRYPTION_KEY` at them; a key that is missing, exposed, inside the repository or of the wrong type is refused.
 
+With those set and `BIOCHEF_NODE_NAME`, `python -m node.keys export` prints the node's public document (`biochef.node.v1`: name, age recipient and its fingerprint, signing key). The TRE serves it at `/.well-known/biochef-node.json`, and the editor seals each member's token to the age recipient there.
+
 ## The page for a node's data manager
 
 A second process, on its own port, for the people who run a node inside a TRE. It shares the database and the audit trail with the API and nothing else: it never mounts the API's routes, and the API never serves it. So far it has the Inbox, Studies and the workflow screens, where study and workflow versions are approved, refused, withdrawn and undone. Requests, Datasets and Node are still empty.
