@@ -239,8 +239,9 @@ Field names follow `ieeta-pt/biochef-coordinator#6` wherever a field comes from 
 | `run_summary` | `run_id`, `request_id`, `state` (existing WES states), `steps` (json: id, state, `started_at`, `ended_at`), `started_at`, `ended_at`, `exit_code`, `workspace_path`, `manifest_path`, `log_stdout`, `log_stderr`, `node_logs` (json), `cancel_requested`, `egress_state` (6.5), `egress_files` (json: file, size, verdict, reason), `airlock_ticket`, `airlock_at`, `retain_until`. `state` is checked against the WES states in the database. The files, ticket and time are fixed once `egress_state` leaves `rules_pending`, and `retain_until` is set only on reaching `sent` or `withheld` |
 | `dataset_binding` | `dataset_id`, `source` (`config` or `page`), `type` (`localpath` or `sda`), `location` (relative to `BIOCHEF_LOCAL_ROOT`, or the archive's dataset id for `sda`), `visa_value` (6.6), `bound_by`, `bound_at` |
 | `acceptance` | `study_version_id`, `member`, `at`, `raw`, `sealed_hash` (this node's entry), `rems_application_id`, `rems_state` (as REMS writes it, `application.state/approved`), `rems_checked_at`. The latest `at` per member wins (6.8) |
-| `member_token` | `study_version_id`, `member`, `sealed_hash`, `token` (the refresh token, encrypted with age to the node's own key), `state` (`new`, `active`, `rejected`, `revoked`), `renewed_at`, `claimed_at` (single-flight renewal, 6.8), `error` (a code, never LS Login's text) |
-| `outgoing_message` | `id`, `run_id`, `kind` (`withheld_result` today), `document` (the signed document, canonical bytes), `created_at`, `sent_at`. One of each kind per run (6.5) |
+| `member_token` | `study_version_id`, `member`, `ls_aai_id`, `sealed_hash`, `ends_at`, `token` (the refresh token, encrypted with age to the node's own key), `state` (`new`, `active`, `rejected`, `revoked`), `renewed_at`, `claimed_at` (single-flight renewal, 6.8), `error` (a code, never LS Login's text) |
+| `task` | `task_id`, `attempt`, `lease_id`, `request_id`, `received_at`, `answered_at` (when its verdict reached the coordinator). Listing an accepted task whose run has not finished in a poll renews its lease |
+| `outgoing_message` | `id`, `run_id`, `kind` (`withheld_result` or `released_result`: both are posted outside any transaction), `document` (the signed document, canonical bytes), `created_at`, `sent_at`. One of each kind per run (6.5) |
 | `federation_list` | `version`, `expires_at`, `raw`, `signature`, `nodes` (json), `received_at`. An older version than the newest stored is refused, and so is a list past its expiry (7.4) |
 | `node_status` | One row: `last_poll_at`, `last_success_at`, `last_error`. Written by the poll, read by the sidebar and the Node page |
 
@@ -333,7 +334,7 @@ withheld: at the moment of withholding, a signed notice with no files is kept in
 
 - `egress_state` values: `not_ready`, `rules_pending`, `awaiting_airlock`, `awaiting_review`, `released`, `withheld`, `sent`.
 - Files held back by the output rules never leave, in either mode.
-- **Result document**: follow `Partial` and its in-toto `Statement` in `ieeta-pt/biochef-coordinator#6`. `result_recipients` says who a result is encrypted for: `submitter` (the member who submitted the request) or `all_members` (every member of the study version). Implement only `submitter` for now: #6 has only the submitter, and `all_members` is being raised there. A study version with any other value is refused when it is stored.
+- **Result document**: follow `Partial` and its in-toto `Statement` in `ieeta-pt/biochef-coordinator#7`. The decision, and the SHA-256 and size of the age ciphertext in its binary form, are in the predicate, so the node's signature covers them. `result_recipients` says who a result is encrypted for: `submitter` (the member who submitted the request) or `all_members` (every member of the study version). Implement only `submitter` for now: #6 has only the submitter, and `all_members` is being raised there. A study version with any other value is refused when it is stored.
 - **Retention changes**: today `retention.py` starts the `BIOCHEF_KEEP_OUTPUTS` clock (default 3600 s) when the run ends, and `BIOCHEF_MAX_RETAINED_RUNS` evicts by age. An airlock review can take longer, so outputs would be deleted before egress. Change it so the clock starts when `egress_state` reaches `sent` or `withheld`. A run waiting for egress counts as active: it is never evicted, and when every slot is active new runs get 503, as the store already does. Retained workspaces are in memory, so after a restart the API process rebuilds them from `run_summary.workspace_path`.
 - **Withheld results**: the requester is told. The `Partial` with `decision: withheld`, an empty `subject` and no ciphertext is built and signed when the result is withheld, by a person or by the airlock, and stored as an `outgoing_message`, so what goes out is what was decided then. Undo of a withholding deletes the notice while it is unsent, and is refused once it has gone. `egress_state` stays `withheld`.
 - The airlock interface is TRE specific. Define a small `Airlock` protocol (`submit(files, unverified) -> ticket`, `status(ticket) -> pending|released|withheld`) with a `FakeAirlock` for tests. **Blocked** until the TRE's interface is known.
@@ -367,11 +368,12 @@ That PR is the contract, and this document follows it. Where it has no field for
 Each node fetches the visas itself, with one LS Login refresh token per member per node (biochef-infra `docs/identity.md`, Visas).
 
 1. **Intake.** A study version is stored only if its digest is its own and the proposer's ES256 signature checks out. An acceptance is stored only if its member runs jobs in that version, its digest is that version's, and the member's signing key verifies it. The latest `at` per member wins; a new token replaces the old one, which is revoked.
-2. **Opening.** The sealed token must hash to `sealed_hash`. The node opens it with age, renews it once, requires the ID token's `sub` to be the member's `ls_aai_id`, and stores the new refresh token encrypted to its own key. Access tokens stay in memory.
+2. **Opening.** The sealed token must hash to `sealed_hash`. The node opens it with age, renews it once, requires the ID token's `sub` to be the member's `ls_aai_id`, and stores the new refresh token encrypted to its own key. Access tokens stay in memory. The editor gets each sealed token in a login with the same nonce as `binding_token`, and LS Login keeps it on renewal, so the first renewal's ID token also verifies the member (7.3.5).
 3. **REMS.** For each member with an active token, the node makes sure the REMS user exists and files an application in the member's name for the study's datasets, with the study attached. Its API key (`BIOCHEF_REMS_API_KEY_FILE`) may apply and read, never approve. The tick polls the state.
 4. **Renewal.** It is single-flight: claim the row, call LS Login outside the transaction, then store. A renewal lost halfway kills the token, so the page says when one was interrupted. Tokens are renewed when older than `BIOCHEF_TOKEN_RENEW_EVERY` and revoked at `ends_at`.
 5. **Rejection.** LS Login rotates the token on every renewal. A refused renewal (`401 invalid_token` or `400 invalid_grant`) means it was revoked or copied. The row goes to `rejected`, an audit event is written, and the Inbox shows an alert. The member's requests fail check 10 until a new acceptance arrives.
-6. **Never.** Tokens and the REMS key never go into the environment (the runner passes it to steps), a workspace, a manifest or a log. LS Login's `error_description` echoes the token, so only the error code is kept.
+6. **Audit.** `node.token.active`, `node.token.rejected`, `node.token.revoked` and `node.rems.applied`, with codes only. The REMS attachment is the study without members' tokens and keys.
+7. **Never.** Tokens and the REMS key never go into the environment (the runner passes it to steps), a workspace, a manifest or a log. LS Login's `error_description` echoes the token, so only the error code is kept.
 
 ## 7. Keys and signatures
 
@@ -424,7 +426,7 @@ For each member listed in a study version the agent checks `binding_token`, the 
    Nonce: `ZU6yVFLLXiQ1WErqbRJRX9gXa47goE8iHMpLPnozw4A`
 
    This construction was confirmed in [ieeta-pt/biochef-infra#2](https://github.com/ieeta-pt/biochef-infra/pull/2#issuecomment-6826028486), and `docs/identity.md` in ieeta-pt/biochef-infra must match it. `tests/test_node_identity.py` uses the same vector.
-5. Expired tokens are accepted only if signed with a past LS Login key in the federation's signed key list. Until that list exists, accept only unexpired tokens and say so on the page.
+5. Expired tokens are accepted only if signed with a past LS Login key in the federation's signed key list. Until that list exists, accept only unexpired tokens and say so on the page. A `binding_token` lasts about an hour, so a member whose token has expired is verified instead from the ID token the node gets when it first renews their sealed token (6.8): it is fresh, signed by LS Login, for the editor and this member, and its `nonce` is the same hash of their keys. One with another nonce leaves the member unverified.
 
 **Member names.** The editor requests the member token with the scope `openid profile`, so that it carries `name`. A name comes only from the `name` claim of `binding_token`, read after the checks above pass, and is stored as `member_key.display_name`. The token's `sub` must equal the member's `ls_aai_id`. If the claim is missing, show the shortened `ls_aai_id`. A failed check leaves no name. No other source is accepted, including anything in the study document.
 
@@ -548,6 +550,8 @@ All read with `os.getenv`, all in `README.md` and `example.env` (test enforced).
 | `BIOCHEF_REMS_BOT_USER` | none, required with REMS | 6.8 | The REMS user that key belongs to |
 | `BIOCHEF_TOKEN_RENEW_EVERY` | `2160000` (25 days) | 6.8 | Renew a member's token when older than this, in seconds. Below LS Login's 31 days |
 | `BIOCHEF_SDA_URL` | none, required with `sda` bindings | 6.6 | The archive's download service |
+| `BIOCHEF_SDA_INSECURE_HTTP` | `false` | 6.6 | `true` allows an http `BIOCHEF_SDA_URL`, only on a private network |
+| `BIOCHEF_COORDINATOR_OUTBOX_DIR` | none | 8 | Until the coordinator client: results go to this folder, and documents come in with `python -m node.deliver` |
 | `BIOCHEF_COORDINATOR_URL` | none, required | 8 | Coordinator base URL |
 | `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | 8 | Poll interval |
 | `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | none, required | 8 | mTLS material |
@@ -599,7 +603,7 @@ Taken:
 | Source of visas | Fetched by the node with the member's sealed token, plus a REMS entitlement check (6.3 check 10, 6.8; biochef-infra `docs/identity.md`) |
 | Field names and formats | `ieeta-pt/biochef-coordinator#6`, except that `result_recipients` stays (6.5) |
 | Where the agent runs | On the same machine as the jobs (3.1) |
-| Expired ID tokens | Unexpired only, until the signed list of past LS Login keys exists (7.3.5) |
+| Expired ID tokens | Unexpired only, until the signed list of past LS Login keys exists; meanwhile the first renewal of the member's sealed token verifies them (7.3.5) |
 | Who may undo a decision before the next poll | Anyone signed in, audited |
 | Steps | Shown as `repo@digest` |
 | Repeated requests | By `request_id`: the same one joins the run or repeats the refusal; a new one is a new request; the window is `not_after` (6.3) |
@@ -623,7 +627,7 @@ Still open. Ask `jorgeMFS` before building anything that depends on these.
 6. A `title` field on `StudyVersion` in `ieeta-pt/biochef-coordinator#6`. Until then the page shows `study_id` and the first line of `goal`, and `study.title` stays empty (6.7).
 7. A signer for workflows in `ieeta-pt/biochef-coordinator#6`. The proposer's signature on a study version is verified at intake (6.8).
 8. Formats the coordinator's agent API has to settle, assumed until then and listed in `node/verify.py` and `node/federation.py`: what a member's signature covers, what `payload_digest` covers, the payload's shape, and the signature and shape of the site list.
-9. Sending what waits in `outgoing_message` is part 8, and so is telling the requester which rules were not verified, if `ieeta-pt/biochef-coordinator#6` gets a field for it. `Partial` signs the statement but not its `decision`, so a withheld result is told apart by its empty `subject`.
+9. Telling the requester which rules were not verified, if the coordinator gets a field for it. Sending what waits in `outgoing_message` is done (6.5), and #7's `Statement` signs the decision.
 10. Member names from the `name` claim (7.3). The member token's scope is `openid profile`, so the token carries `name`. This depends on `ieeta-pt/biochef-coordinator#6` carrying `binding_token` as it does now, and on the test with the mock AAI.
 11. Decided: the node fetches the visas (Taken, above). Still open: whether a member's signed acceptance counts as accepting the REMS licenses, whether "access revoked in REMS" needs its own refusal code instead of `visa_missing`, and mapping datasets to the workflow's inputs in the payload.
 
