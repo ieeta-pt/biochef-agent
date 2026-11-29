@@ -231,13 +231,15 @@ Field names follow `ieeta-pt/biochef-coordinator#6` wherever a field comes from 
 | Table | Key fields |
 |---|---|
 | `study` | `id` (`study_id` from the document), `title` (empty until the document carries one, section 13), `created_at` |
-| `study_version` | `id`, `study_id`, `version` (int), `digest`, `previous_digest`, `raw`, `goal`, `proposer`, `members` (json), `nodes` (json, `StudyNode`), `datasets` (json, this node's dataset ids), `output_rules` (json: `aggregates_only`, `min_count`, `types`, `max_bytes`), `result_recipients` (`submitter` or `all_members`), `received_at`, `state` (6.2), `state_changed_at` |
-| `member_key` | `study_version_id`, `member`, `ls_aai_id`, `signing_key` (P-256 JWK as json), `result_key` (age public key), `binding_token`, `identity_verified` (bool), `identity_error`, `display_name` (the `name` claim of the verified token, section 7.3; no name if it holds a control, format or separator character or is longer than 128 characters). The keys never change once stored |
+| `study_version` | `id`, `study_id`, `version` (int), `digest`, `previous_digest`, `raw`, `goal`, `proposer`, `members` (json), `nodes` (json, `StudyNode`), `datasets` (json, this node's dataset ids), `output_rules` (json: `aggregates_only`, `min_count`, `types`, `max_bytes`), `result_recipients` (`submitter` or `all_members`), `ends_at`, `received_at`, `state` (6.2), `state_changed_at` |
+| `member_key` | `study_version_id`, `member`, `runs_jobs` (bool; a result-only member has only `result_key`, and `ls_aai_id`, `signing_key` and `binding_token` are null), `ls_aai_id`, `signing_key` (P-256 JWK as json), `result_key` (age public key), `binding_token`, `identity_verified` (bool), `identity_error`, `display_name` (the `name` claim of the verified token, section 7.3; no name if it holds a control, format or separator character or is longer than 128 characters). The keys never change once stored |
 | `workflow_version` | `id`, `study_id`, `study_version_id`, `digest`, `raw`, `name`, `version` and `workflowhub_id` (null unless a library workflow), `steps` (json: id, `repo`, digest, signature status, `paramValues`), `received_at`, `state`, `state_changed_at` |
 | `decision` | `id`, `subject_type` (`study_version`, `workflow_version`, `request`, `run`, `egress`, `dataset_binding`), `subject_id`, `subject_hash`, `action` (`approve`, `refuse`, `withdraw`, `release`, `withhold`, `bind`, `unbind`, `cancel`), `user`, `comment`, `dac_confirmed`, `reason`, `at`, `object_raw`, `signature`, `posting_started_at` (set before the POST, 8.1), `posted_to_coordinator_at`. Both go from null to a moment once and never back |
 | `request` | `request_id`, `study_id`, `study_version` (int, as named, because it may not exist here), `study_digest`, `workflow_digest`, `member`, `node`, `datasets` (json), `not_after`, `payload_digest`, `raw`, `received_at`, `verdict` (`accepted`, `refused`; null until checked), `failed_check` (6.3 code), `run_id`, `repeats`, `last_repeat_at` (the same `request_id` delivered again, 6.3) |
 | `run_summary` | `run_id`, `request_id`, `state` (existing WES states), `steps` (json: id, state, `started_at`, `ended_at`), `started_at`, `ended_at`, `exit_code`, `workspace_path`, `manifest_path`, `log_stdout`, `log_stderr`, `node_logs` (json), `cancel_requested`, `egress_state` (6.5), `egress_files` (json: file, size, verdict, reason), `airlock_ticket`, `airlock_at`, `retain_until`. `state` is checked against the WES states in the database. The files, ticket and time are fixed once `egress_state` leaves `rules_pending`, and `retain_until` is set only on reaching `sent` or `withheld` |
-| `dataset_binding` | `dataset_id`, `source` (`config` or `page`), `type` (`localpath` today), `location` (relative to `BIOCHEF_LOCAL_ROOT`), `visa_value` (6.6), `bound_by`, `bound_at` |
+| `dataset_binding` | `dataset_id`, `source` (`config` or `page`), `type` (`localpath` or `sda`), `location` (relative to `BIOCHEF_LOCAL_ROOT`, or the archive's dataset id for `sda`), `visa_value` (6.6), `bound_by`, `bound_at` |
+| `acceptance` | `study_version_id`, `member`, `at`, `raw`, `sealed_hash` (this node's entry), `rems_application_id`, `rems_state` (as REMS writes it, `application.state/approved`), `rems_checked_at`. The latest `at` per member wins (6.8) |
+| `member_token` | `study_version_id`, `member`, `sealed_hash`, `token` (the refresh token, encrypted with age to the node's own key), `state` (`new`, `active`, `rejected`, `revoked`), `renewed_at`, `claimed_at` (single-flight renewal, 6.8), `error` (a code, never LS Login's text) |
 | `outgoing_message` | `id`, `run_id`, `kind` (`withheld_result` today), `document` (the signed document, canonical bytes), `created_at`, `sent_at`. One of each kind per run (6.5) |
 | `federation_list` | `version`, `expires_at`, `raw`, `signature`, `nodes` (json), `received_at`. An older version than the newest stored is refused, and so is a list past its expiry (7.4) |
 | `node_status` | One row: `last_poll_at`, `last_success_at`, `last_error`. Written by the poll, read by the sidebar and the Node page |
@@ -263,8 +265,8 @@ Rules:
 
 1. **Only one approved version of a study at a time.** Approving v3 moves the approved v2 to `superseded` in the **same transaction**, and writes two decisions: `approve v3` and `withdraw v2` (reason `superseded`), both signed and both posted. Both name the user who approved v3. A database constraint enforces the rule. Runs, logs and decisions of v2 stay readable in the study's history. A version moved this way is shown as "Superseded".
 2. While v3 is `pending`, v2 stays `approved` and keeps serving requests. If v3 is refused, v2 is untouched.
-3. A study version can be approved only if **every** member has `identity_verified = true` (section 7.3). Otherwise the Approve button is disabled and the page says which member failed and why (mock: "Rare variants pilot v1").
-4. Before approving a study version the data manager ticks "The data access committee has granted access for this study". Store it in the decision (`dac_confirmed: true`). The tick stays even with the visa check: visas are checked on each request (check 10, 6.3), not at approval.
+3. A study version can be approved only if **every** member who runs jobs has `identity_verified = true` (section 7.3). Otherwise the Approve button is disabled and the page says which member failed and why (mock: "Rare variants pilot v1").
+4. **With REMS** (`BIOCHEF_REMS_URL` set) there is no tick: `dac_confirmed` comes from the proposer's REMS application (6.8). Approve stays disabled, and the page shows the REMS state, until that application is `application.state/approved`. **Without REMS** the data manager ticks "The data access committee has granted access for this study" before approving, and it is stored in the decision (`dac_confirmed: true`). Either way, visas are also checked on each request (check 10, 6.3).
 5. Workflow versions are approved **per study version**. Different parameter values give a different hash and so a different workflow version (mock: two variants of `gwas-qc 1.3.2`). Several versions of the same workflow can be approved at once in one study version.
 6. Withdrawing a workflow version is a signed decision of its own and does not need a new study version.
 7. When v3 of a study is approved, the workflow approvals of v2 do not carry over: each must be approved again, and the workflows of the superseded version move to `superseded` too.
@@ -287,7 +289,7 @@ A request is checked in this exact order. The first failure stops the checks, re
 | 7 | Not seen before, by `request_id`, which the member signs. The same signed request delivered again **joins** the run if it was accepted, and gets the **same refusal** if it was refused, even when the reason has since gone. Its row keeps the first verdict and counts the repeat. A new `request_id` is a new request, even with the same payload | `replay` when the same `request_id` arrives on a different signed request |
 | 8 | Payload decrypts with this node's encryption key, and its digest equals `payload_digest` | `cannot_decrypt` |
 | 9 | Workflow digest recomputed from the decrypted tools and parameter values equals `workflow_digest` | `hash_mismatch` |
-| 10 | The member's visas allow the named datasets, on every request: for each dataset, a visa of the type in `BIOCHEF_PASSPORT_REQUIRE_VISA` whose value is exactly the binding's `visa_value` (6.6), from an issuer in `BIOCHEF_PASSPORT_VISA_ISSUERS` (reuse `passports.py` visa checking), that belongs to the member and is no older than `BIOCHEF_PASSPORT_VISA_MAX_AGE`, counted from its `asserted` time. A visa belongs to the member when its `sub` is the member's `ls_aai_id`, or a LinkedIdentities visa from one of those issuers links it to that id; without this, any valid visa for the dataset would pass. A binding with no `visa_value` matches no visa. Where the node gets the member's visas is open (section 13, item 11): inside the job, or fetched by the node with LS Login offline access. This check is the same either way | `visa_missing` |
+| 10 | The member's visas allow the named datasets, on every request: for each dataset, a visa of the type in `BIOCHEF_PASSPORT_REQUIRE_VISA` whose value is exactly the binding's `visa_value` (6.6), from an issuer in `BIOCHEF_PASSPORT_VISA_ISSUERS` (reuse `passports.py` visa checking), that belongs to the member and is no older than `BIOCHEF_PASSPORT_VISA_MAX_AGE`, counted from its `asserted` time. A visa belongs to the member when its `sub` is the member's `ls_aai_id`, or a LinkedIdentities visa from one of those issuers links it to that id; without this, any valid visa for the dataset would pass. A binding with no `visa_value` matches no visa. The node fetches the visas itself: it renews the member's token (6.8), reads the Passport from LS Login's userinfo, and checks the visas as above. It then asks REMS, as the member, that they are still entitled to each dataset's `visa_value`. A member without an active token fails here. `visas` in the payload is ignored | `visa_missing` |
 | 11 | Every named dataset has a binding on this node | `dataset_not_bound` |
 
 Write this as a pure function `verify(request, store, keys, now) -> Verdict` with one test per row, plus tests for repeats. Every verdict writes an audit event. A refusal is also a signed decision posted to the coordinator, so the requester sees why.
@@ -298,7 +300,7 @@ Repeats, in detail:
 - Only the same signed `job_request` is a repeat. The rows are not changed by anything else delivered under the id: a `replay` is refused with a signed decision, since the member signed it, and a delivery that fails checks 1 to 6 is only audited.
 - A repeat writes the audit event of check 7 and no new decision.
 
-**Blocked on the agent API**: `ieeta-pt/biochef-coordinator#6` fixes the shape of a request, a study version and the encrypted payload, but not the agent side. Until the agent API is in `biochef-coordinator`, build and test against fixtures in `tests/fixtures/federation/` that follow those models. The payload holds a WES request. Whether it also holds the member's visas is open (section 13, item 11).
+**Blocked on the agent API**: `ieeta-pt/biochef-coordinator#6` fixes the shape of a request, a study version and the encrypted payload, but not the agent side. Until the agent API is in `biochef-coordinator`, build and test against fixtures in `tests/fixtures/federation/` that follow those models. The payload holds the workflow and no visas (6.8). Inputs follow a convention for now: every file of the request's datasets is staged under its own name.
 
 ### 6.4 Run states
 
@@ -341,7 +343,8 @@ withheld: at the moment of withholding, a signed notice with no files is kept in
 ### 6.6 Dataset bindings
 
 - `BIOCHEF_DATASET_BINDINGS_FILE`: YAML file with `dataset_id → {type: localpath, location: <relative path>, visa_value: <value>}`. Loaded at start, shown on the page as "config file, locked". PyYAML is already pinned.
-- **`visa_value`** is the exact value the data access committee issues in a visa for the dataset, usually a URL. The dataset id is the node's own name for the data and visas do not carry it. Check 10 compares with `passports.satisfies`, exactly. A binding without one refuses every request for the dataset as `visa_missing`, and the Datasets page and the request's panel say why. It is signed with the location in every `bind` and `unbind` decision (`subject_hash` covers both).
+- **`type: sda`** reads from the GDI starter kit's archive: `location` is the archive's dataset id, and the files are streamed with the member's access token (6.8), checked against the archive's size and SHA-256. It is never offered to the open `/runs` API.
+- **`visa_value`** is the exact value the data access committee issues in a visa for the dataset, usually a URL. With REMS it is the resource's `resid`. The dataset id is the node's own name for the data and visas do not carry it. Check 10 compares with `passports.satisfies`, exactly. A binding without one refuses every request for the dataset as `visa_missing`, and the Datasets page and the request's panel say why. It is signed with the location in every `bind` and `unbind` decision (`subject_hash` covers both).
 - `BIOCHEF_DATASET_BINDINGS_FROM_UI=true|false`. When `true`, the page can add and remove bindings (signed `bind` / `unbind` decisions, audit event). A binding from the page can never override one from the config file; the config wins and the page shows the conflict.
 - Every `location` is resolved under `BIOCHEF_LOCAL_ROOT` with the same rule `datasource.LocalPathSource` applies (refuse anything that resolves outside). Do not write a second resolver: move the check out of `LocalPathSource.fetch` into one function both call. `fetch` takes files only, and a binding names a folder, so part 5 also defines how a bound folder reaches a run.
 - Bindings need `localpath` in `BIOCHEF_DATA_SOURCES` and `BIOCHEF_LOCAL_ROOT` set. Refuse to start with a bindings file or `FROM_UI=true` otherwise.
@@ -358,6 +361,17 @@ That PR is the contract, and this document follows it. Where it has no field for
 | Member name | `member`, `ls_aai_id` | Show `display_name` if set, otherwise `ls_aai_id` shortened. Never `member` alone, which is an opaque id such as `m-02` |
 | Workflow name and version | Only on `LibraryWorkflow` | Show the short digest otherwise |
 | Visa required per dataset | Nothing | Show the node's `BIOCHEF_PASSPORT_REQUIRE_VISA` |
+
+### 6.8 Member tokens and REMS
+
+Each node fetches the visas itself, with one LS Login refresh token per member per node (biochef-infra `docs/identity.md`, Visas).
+
+1. **Intake.** A study version is stored only if its digest is its own and the proposer's ES256 signature checks out. An acceptance is stored only if its member runs jobs in that version, its digest is that version's, and the member's signing key verifies it. The latest `at` per member wins; a new token replaces the old one, which is revoked.
+2. **Opening.** The sealed token must hash to `sealed_hash`. The node opens it with age, renews it once, requires the ID token's `sub` to be the member's `ls_aai_id`, and stores the new refresh token encrypted to its own key. Access tokens stay in memory.
+3. **REMS.** For each member with an active token, the node makes sure the REMS user exists and files an application in the member's name for the study's datasets, with the study attached. Its API key (`BIOCHEF_REMS_API_KEY_FILE`) may apply and read, never approve. The tick polls the state.
+4. **Renewal.** It is single-flight: claim the row, call LS Login outside the transaction, then store. A renewal lost halfway kills the token, so the page says when one was interrupted. Tokens are renewed when older than `BIOCHEF_TOKEN_RENEW_EVERY` and revoked at `ends_at`.
+5. **Rejection.** LS Login rotates the token on every renewal. A refused renewal (`401 invalid_token` or `400 invalid_grant`) means it was revoked or copied. The row goes to `rejected`, an audit event is written, and the Inbox shows an alert. The member's requests fail check 10 until a new acceptance arrives.
+6. **Never.** Tokens and the REMS key never go into the environment (the runner passes it to steps), a workspace, a manifest or a log. LS Login's `error_description` echoes the token, so only the error code is kept.
 
 ## 7. Keys and signatures
 
@@ -442,7 +456,7 @@ Each screen below lists its route, what it reads, what it can do, and its states
 
 - Left: cards for every `pending` study version and workflow version, newest first. Card shows kind label, received time, name and version, one line summary of what changed, and a pill: "Re-approval needed" (new version of an approved study), "New" (new study), "New workflow version", or "Check failed · cannot be approved".
 - Clicking a study card loads its detail on the right (`hx-get="/ui/_/inbox/study/{id}"`, `hx-target="#detail"`, `hx-push-url`). A workflow card goes to the Workflow screen.
-- Study detail: compared with the approved version (link), "Proposed by <proposer>" pill (no tick: nothing verifies the signature yet, section 13), Members (name, role, "+" for new, identity status, "Show keys" toggle), Datasets on this node (binding status, required visa), Nodes (all on the signed site list), Result recipients, Output rules (diff against approved version in mono, red removed, green added, plus the Policy Engine verdict line with link), the DAC tick, optional comment, buttons **Approve and sign** and **Refuse and sign**, and the line "Approving v3 supersedes v2. Only one version of a study is valid at a time."
+- Study detail: compared with the approved version (link), "Proposed by <proposer>" pill (ticked once the signature is verified, 6.8), Members (name, role, "+" for new, identity status, "Show keys" toggle), Datasets on this node (binding status, required visa), Nodes (all on the signed site list), Result recipients, Output rules (diff against approved version in mono, red removed, green added, plus the Policy Engine verdict line with link), the REMS state of each member's application, or the DAC tick without REMS (6.2.4), optional comment, buttons **Approve and sign** and **Refuse and sign**, and the line "Approving v3 supersedes v2. Only one version of a study is valid at a time."
 - After a decision: the detail is replaced by a status line ("v3 approved and signed. v2 was superseded at the same time; its runs and logs stay in the study history.") with **Undo before the next poll**, which is allowed only while the decision has not started to leave (`posting_started_at` and `posted_to_coordinator_at` are null). The poster (part 8) sets `posting_started_at` with `repo.claim_for_posting` and commits before the POST (7.5, Ordering rule), so an undo either runs first and nothing is sent, or runs after and is refused. Undo deletes the unsent decision and writes an audit event.
 - Failed identity: red alert naming the member, Approve disabled (`disabled` attribute, not hidden), Refuse available.
 - Empty state: "Nothing is waiting for this node."
@@ -528,6 +542,12 @@ All read with `os.getenv`, all in `README.md` and `example.env` (test enforced).
 | `BIOCHEF_FEDERATION_KEY` | none, required | 7.4 | Public key that signs the site list |
 | `BIOCHEF_PASSPORT_VISA_MAX_AGE` | none, required | 6 | Oldest visa accepted, in seconds from its `asserted` time. No default, because it is the data access committee's to set |
 | `BIOCHEF_PODMAN_SELINUX` | none, required with `BIOCHEF_RUNNER=podman` | 9 | `disable`: steps run without SELinux separation and the workspace is mounted as it is. `keep`: podman's labels stay on, so on an enforcing host `BIOCHEF_RUN_ROOT` must carry a label containers may use (`container_file_t`). No default, because it depends on the host |
+| `BIOCHEF_PASSPORT_VISA_JWKS` | none | 6.8 | `issuer=url,…`: where to find an issuer's visa keys when it has no OIDC discovery, as REMS. A visa's own `jku` is never trusted |
+| `BIOCHEF_REMS_URL` | none | 6.8 | REMS base URL. With it, study approval waits for REMS (6.2.4) |
+| `BIOCHEF_REMS_API_KEY_FILE` | none, required with REMS | 6.8 | File holding the node's REMS API key (apply and read only) |
+| `BIOCHEF_REMS_BOT_USER` | none, required with REMS | 6.8 | The REMS user that key belongs to |
+| `BIOCHEF_TOKEN_RENEW_EVERY` | `2160000` (25 days) | 6.8 | Renew a member's token when older than this, in seconds. Below LS Login's 31 days |
+| `BIOCHEF_SDA_URL` | none, required with `sda` bindings | 6.6 | The archive's download service |
 | `BIOCHEF_COORDINATOR_URL` | none, required | 8 | Coordinator base URL |
 | `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | 8 | Poll interval |
 | `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | none, required | 8 | mTLS material |
@@ -575,7 +595,8 @@ Taken:
 | Topic | Decision |
 |---|---|
 | Workflow approvals on a new study version | Approved again (6.2.7) |
-| DAC tick | Stays (6.2.4) |
+| DAC tick | Stays without REMS; with REMS, `dac_confirmed` comes from the proposer's application (6.2.4) |
+| Source of visas | Fetched by the node with the member's sealed token, plus a REMS entitlement check (6.3 check 10, 6.8; biochef-infra `docs/identity.md`) |
 | Field names and formats | `ieeta-pt/biochef-coordinator#6`, except that `result_recipients` stays (6.5) |
 | Where the agent runs | On the same machine as the jobs (3.1) |
 | Expired ID tokens | Unexpired only, until the signed list of past LS Login keys exists (7.3.5) |
@@ -600,11 +621,11 @@ Still open. Ask `jorgeMFS` before building anything that depends on these.
 4. Who holds the signed list of past LS Login keys, and how nodes get it (7.3.5).
 5. `all_members` as a value of `result_recipients` in `ieeta-pt/biochef-coordinator#6` (6.5).
 6. A `title` field on `StudyVersion` in `ieeta-pt/biochef-coordinator#6`. Until then the page shows `study_id` and the first line of `goal`, and `study.title` stays empty (6.7).
-7. A signer for workflows in `ieeta-pt/biochef-coordinator#6`, and verification of the proposer's signature on a study version. Until both exist the page shows "Proposed by" and no tick.
+7. A signer for workflows in `ieeta-pt/biochef-coordinator#6`. The proposer's signature on a study version is verified at intake (6.8).
 8. Formats the coordinator's agent API has to settle, assumed until then and listed in `node/verify.py` and `node/federation.py`: what a member's signature covers, what `payload_digest` covers, the payload's shape, and the signature and shape of the site list.
 9. Sending what waits in `outgoing_message` is part 8, and so is telling the requester which rules were not verified, if `ieeta-pt/biochef-coordinator#6` gets a field for it. `Partial` signs the statement but not its `decision`, so a withheld result is told apart by its empty `subject`.
 10. Member names from the `name` claim (7.3). The member token's scope is `openid profile`, so the token carries `name`. This depends on `ieeta-pt/biochef-coordinator#6` carrying `binding_token` as it does now, and on the test with the mock AAI.
-11. Source of visas: inside the job, or fetched by the node with LS Login offline access (pending the refresh token test). The check itself does not change. For the option where visas travel inside the job, how the editor obtains the member's Passport is also open.
+11. Decided: the node fetches the visas (Taken, above). Still open: whether a member's signed acceptance counts as accepting the REMS licenses, whether "access revoked in REMS" needs its own refusal code instead of `visa_missing`, and mapping datasets to the workflow's inputs in the payload.
 
 ## 14. Runners, and how the agent meets a TRE's task engine
 
