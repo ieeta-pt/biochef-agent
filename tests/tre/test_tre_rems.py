@@ -43,4 +43,6 @@ def test_apply_approve_entitled_and_the_bot_cannot_approve():
     finally:
         dac._call("POST", "/applications/close", "dac@example.org",
                   {"application-id": app_id, "comment": "tre test done"})
-    assert not bot.entitled(ANA, DATASET)
+    # Closing ends this application's entitlement. Ana may hold others in the sim.
+    held = bot._call("GET", f"/entitlements?resource={DATASET}&expired=false", ANA)
+    assert all(entry.get("application-id") != app_id for entry in held)
