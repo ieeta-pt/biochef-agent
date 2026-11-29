@@ -96,8 +96,11 @@ def _study_item(session, version, selected):
     replaced = repo.approved_version(session, version.study_id)
     keys = repo.member_keys(session, version.id)
     listed = {entry["member"] for entry in version.members}
-    verified = {row.member for row in keys if row.identity_verified}
-    failed = not listed or bool(listed - verified)
+    # As rule 6.2.3: result-only members need no keys, and others may wait for their token.
+    runners = {entry["member"] for entry in version.members if entry.get("runs_jobs", True)}
+    ready = {row.member for row in keys
+             if row.identity_verified or repo.waiting_for_token(row, version.proposer)}
+    failed = not listed or bool(runners - ready)
     if replaced is None:
         summary = (f'New study. {compare.plural(len(listed), "member")}, '
                    f'{compare.plural(len(version.nodes), "node")}.')
