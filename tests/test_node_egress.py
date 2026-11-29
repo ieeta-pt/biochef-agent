@@ -582,3 +582,13 @@ def test_a_refused_cancel_caught_and_committed_changes_nothing(engine):
         repo.save_run(session, "run_1", state="RUNNING")
     caught_and_committed(engine, lambda session: node_review.cancel_run(
         session, KEYS, node=NODE, run_id="run_1", user=""))
+
+
+
+def test_a_withheld_notice_names_the_coordinators_task(engine):
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="tk_9", attempt=2, lease_id="ls_9", request_id="req_1",
+                      now=NOW)
+    review(engine, egress.withhold, keep_seconds=KEEP)
+    predicate = json.loads(notice(engine).document)["statement"]["predicate"]
+    assert (predicate["task_id"], predicate["attempt"]) == ("tk_9", 2)

@@ -145,7 +145,7 @@ def keep_withheld_notice(session, keys, run_id, *, node, now=None):
     run = repo.get_run(session, run_id)
     request = repo.get_request(session, run.request_id)
     document = partial(keys, request, _recipient_key(session, request), WITHHELD,
-                       node=node)
+                       node=node, task=_task(session, request))
     row = repo.add_message(session, run_id, MessageKind.WITHHELD_RESULT,
                            decisions.canonical(document), now)
     audit.record(EVENT_NOTICE, run_id=run_id, request_id=request.request_id,
