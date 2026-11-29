@@ -56,3 +56,24 @@ def test_a_rejected_token_is_an_alert_on_the_inbox(engine, v3):  # noqa: F811
         token.state, token.error = "rejected", "invalid_token"
     text = rems_client(engine).get("/ui/inbox").text
     assert "a copy was renewed elsewhere" in text and "accept again" in text
+
+
+def test_the_alert_goes_once_the_member_accepts_again(engine, v3):  # noqa: F811
+    with db.writing(engine) as session:
+        version = repo.get_study_version(session, v3)
+        for state, sealed in (("rejected", b"old"), ("active", b"new")):
+            token = repo.add_member_token(
+                session, study_version_id=v3, member=version.proposer, ls_aai_id="x@example.org",
+                sealed_hash="sha256:" + sealed.decode(), sealed=sealed,
+                ends_at=repo.utcnow() + timedelta(days=1))
+            token.state, token.error = state, "invalid_token" if state == "rejected" else None
+    assert "accept again" not in rems_client(engine).get("/ui/inbox").text
+
+
+def test_an_expired_binding_token_says_accepting_verifies_it(engine, v3):  # noqa: F811
+    from node import identity
+    with db.writing(engine) as session:
+        version = repo.get_study_version(session, v3)
+        repo.mark_identity_failed(session, v3, version.proposer, identity.EXPIRED)
+    text = rems_client(engine).get(f"/ui/inbox/study/{v3}").text
+    assert "verified when they accept this version" in text

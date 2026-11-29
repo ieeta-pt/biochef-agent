@@ -14,11 +14,14 @@ import hashlib
 import json
 from datetime import timedelta
 
+import audit
 from node import age, identity, rems as rems_client
 from node.decisions import canonical
 from node.verify import es256_valid, parse_time
 from store import db, repo
 
+
+EVENT_APPLIED = "node.rems.applied"
 
 REMS_POLL_SECONDS = 60
 """How often a filed application's state is read again: the tick runs every few seconds."""
@@ -190,7 +193,8 @@ class Intake:
         with db.reading(self.bind) as session:
             due = []
             for row in repo.acceptances_for_rems(session):
-                if (row.rems_application_id is not None and row.rems_checked_at is not None
+                # Read again at most once a minute, and so is a failed attempt to file.
+                if (row.rems_checked_at is not None
                         and now - row.rems_checked_at < timedelta(seconds=REMS_POLL_SECONDS)):
                     continue
                 version = repo.get_study_version(session, row.study_version_id)
@@ -213,14 +217,40 @@ class Intake:
                     app_id = self.rems.apply(
                         key.ls_aai_id, values, version.digest,
                         f"{version.study_id} v{version.version}: {version.goal[:200]}",
-                        version.raw)
+                        dac_view(version))
+                    audit.record(EVENT_APPLIED, study_version_id=version_id, member=member,
+                                 application_id=app_id)
                 state = self.rems.state(key.ls_aai_id, app_id)
             except (rems_client.RemsError, rems_client.Unavailable):
-                continue    # shown as not filed yet; tried again on the next tick
+                # Shown as not filed yet, or with its last known state; tried again later.
+                with db.writing(self.bind) as session:
+                    repo.acceptance_of(session, version_id, member).rems_checked_at = now
+                continue
             with db.writing(self.bind) as session:
                 row = repo.acceptance_of(session, version_id, member)
                 row.rems_application_id, row.rems_state, row.rems_checked_at = (
                     app_id, state, now)
+
+
+def dac_view(version):
+    """What the DAC reads in REMS: the study without members' tokens or keys.
+
+    The binding tokens are credentials and the keys mean nothing to a person; the
+    digest in the application's text field names the signed version they came from.
+    """
+    document = json.loads(version.raw)
+    view = {"study_id": document.get("study_id"), "version": document.get("version"),
+            "digest": version.digest, "goal": document.get("goal"),
+            "proposer": document.get("proposer"),
+            "members": [{"member": entry.get("member"), "ls_aai_id": entry.get("ls_aai_id"),
+                         "runs_jobs": "signing_key" in entry}
+                        for entry in document.get("members") or []],
+            "nodes": [{"node": entry.get("node"), "datasets": entry.get("datasets")}
+                      for entry in document.get("nodes") or []],
+            "output_rules": document.get("output_rules"),
+            "result_recipients": document.get("result_recipients"),
+            "ends_at": document.get("ends_at")}
+    return json.dumps(view, indent=2, sort_keys=True).encode()
 
 
 def sealed_from_base64(text):

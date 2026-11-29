@@ -87,10 +87,13 @@ class RequestPath:
     """The tick's part for requests. `start` runs a workflow and returns its run id."""
 
     def __init__(self, bind, keys, *, node, vault, client, rems, visa_check, start,
-                 sda=None, local_root=None):
+                 sda=None, local_root=None, can_start=None):
         self.bind, self.keys, self.node = bind, keys, node
         self.vault, self.client, self.rems = vault, client, rems
         self.visa_check, self.start = visa_check, start
+        # Requests wait unchecked while no run could start: one accepted then would
+        # never run.
+        self.can_start = can_start or (lambda: True)
         self.sda = sda
         self.local_root = local_root
 
@@ -101,11 +104,13 @@ class RequestPath:
                 return      # held, unchecked, until the site list is current (7.4)
             waiting = [row.request_id for row in repo.unchecked_requests(session)]
         for request_id in waiting:
+            if not self.can_start():
+                return
             try:
                 self._one(request_id, now)
-            except lslogin.Unavailable:
-                continue    # LS Login or REMS is down: checked on the next tick
-            except rems_client.Unavailable:
+            except (lslogin.Unavailable, rems_client.Unavailable, rems_client.RemsError) as failure:
+                # LS Login or REMS is down or refused a call: checked on the next tick.
+                logger.warning("request %s waits: %s", request_id, type(failure).__name__)
                 continue
 
     def _subject(self, request_id):
@@ -147,7 +152,11 @@ class RequestPath:
             logger.warning("request %s: its inputs could not be listed: %s",
                            request_id, failure)
             inputs = []
-        run_id = self.start(request_id, workflow, inputs, {RequestInputs.name: source})
+        try:
+            run_id = self.start(request_id, workflow, inputs, {RequestInputs.name: source})
+        except Exception:                            # noqa: BLE001
+            logger.exception("request %s was accepted but its run did not start", request_id)
+            return
         with db.writing(self.bind) as session:
             repo.link_run(session, request_id, run_id)
 
