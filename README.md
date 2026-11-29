@@ -333,6 +333,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and renewing the tokens they seal to this node |
 | `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those tokens |
 | `BIOCHEF_TOKEN_RENEW_EVERY` | `2160000` (25 days) | renew each member's sealed LS Login token when it is older than this, in seconds; below LS Login's 31 days |
+| `BIOCHEF_COORDINATOR_OUTBOX_DIR` | *(unset)* | until the coordinator client exists: a folder where released results are written, one JSON file per request (tre-simulation); documents come in with `python -m node.deliver` |
 | `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name and reads the DAC's decision there, and the page takes `dac_confirmed` from the proposer's application instead of a tick |
 | `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key, limited to applying and reading; required with `BIOCHEF_REMS_URL`, never in the environment |
 | `BIOCHEF_REMS_BOT_USER` | | the REMS user that key belongs to; required with `BIOCHEF_REMS_URL` |

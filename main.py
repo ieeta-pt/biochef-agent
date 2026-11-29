@@ -31,6 +31,7 @@ from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
 from node import runtime as node_runtime
+from node import deliver as node_deliver
 from node import intake as node_intake
 from node import tokens as node_tokens
 from retention import Retained
@@ -952,7 +953,9 @@ def start_node_worker():
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
         node=os.getenv("BIOCHEF_NODE_NAME") or "", vault=vault,
-        intake=node_intake.Intake.from_settings(bind, vault))
+        intake=node_intake.Intake.from_settings(bind, vault),
+        # Until the coordinator client: results go to a folder (tre-simulation).
+        coordinator=node_deliver.FolderCoordinator.from_settings())
     return _NodeLoop(worker)
 
 
