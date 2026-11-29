@@ -221,8 +221,8 @@ class Workspace:
 def send(engine, coordinator=None, workspace=Workspace()):
     coordinator = coordinator or egress.FakeCoordinator()
     with db.writing(engine) as session:
-        egress.send_released(session, KEYS, coordinator, lambda run: workspace,
-                             node=NODE, now=NOW, keep_seconds=KEEP)
+        egress.seal_released(session, KEYS, lambda run: workspace, node=NODE, now=NOW)
+    egress.send_messages(engine, coordinator, keep_seconds=KEEP, now=NOW)
     return coordinator
 
 
@@ -277,9 +277,33 @@ def test_a_workspace_that_is_gone_waits_rather_than_sends(engine):
     review(engine, egress.release)
     coordinator = egress.FakeCoordinator()
     with db.writing(engine) as session:
-        egress.send_released(session, KEYS, coordinator, lambda run: None, node=NODE,
-                             now=NOW, keep_seconds=KEEP)
+        egress.seal_released(session, KEYS, lambda run: None, node=NODE, now=NOW)
+    egress.send_messages(engine, coordinator, keep_seconds=KEEP, now=NOW)
     assert coordinator.posted == [] and run_of(engine).egress_state == "released"
+
+
+def test_the_statement_names_the_ciphertext_it_carries(engine):
+    document = released(engine)
+    box = base64.b64decode(document["ciphertext"])
+    predicate = document["statement"]["predicate"]
+    assert predicate["decision"] == "released"
+    assert predicate["ciphertext_digest"] == "sha256:" + hashlib.sha256(box).hexdigest()
+    assert predicate["ciphertext_size"] == len(box)
+    assert set(document) == {"node", "attempt", "statement", "signature", "ciphertext"}
+
+
+def test_a_post_that_fails_is_tried_again_and_the_run_waits(engine):
+    review(engine, egress.release)
+
+    class Down:
+        posted = []
+
+        def post_result(self, partial):
+            raise OSError("down")
+
+    send(engine, Down())
+    assert run_of(engine).egress_state == "released"
+    assert len(send(engine).posted) == 1 and run_of(engine).egress_state == "sent"
 
 
 def test_a_withheld_statement_has_no_subject_and_no_ciphertext(engine):
@@ -288,7 +312,8 @@ def test_a_withheld_statement_has_no_subject_and_no_ciphertext(engine):
     document = egress.partial(KEYS, request, "age1x", egress.WITHHELD, node=NODE)
     assert document["ciphertext"] is None
     assert document["statement"]["subject"] == []
-    assert document["decision"] == "withheld"
+    assert document["statement"]["predicate"]["decision"] == "withheld"
+    assert document["statement"]["predicate"]["ciphertext_digest"] is None
 
 
 def test_the_fake_airlock_answers_pending_by_default():
@@ -315,13 +340,14 @@ def test_withholding_keeps_a_signed_notice_waiting_to_be_sent(engine):
     row = notice(engine)
     assert row.sent_at is None and row.created_at == NOW
     document = json.loads(row.document)
-    assert document["decision"] == "withheld" and document["ciphertext"] is None
+    assert document["statement"]["predicate"]["decision"] == "withheld"
+    assert document["ciphertext"] is None
     assert document["statement"]["subject"] == []
     statement = decisions.canonical(document["statement"])
     signature = base64.urlsafe_b64decode(document["signature"] + "==")
     KEYS.signing.public_key().verify(signature, statement)
     fingerprint = "sha256:" + hashlib.sha256(str(RESULT.to_public()).encode()).hexdigest()
-    assert document["statement"]["predicate"]["recipient_key"] == fingerprint
+    assert document["statement"]["predicate"]["recipient_keys"] == [fingerprint]
 
 
 def test_the_notice_is_the_canonical_form_of_what_was_signed(engine):

@@ -28,7 +28,10 @@ class FakeCoordinator:
 
     def __call__(self, method, url, headers, data):
         path = url.split(coordinator.API, 1)[1]
-        body = json.loads(data) if data else None
+        try:
+            body = json.loads(data) if data else None
+        except ValueError:
+            body = data     # an upload: the ciphertext's bytes
         self.calls.append((method, path, body))
         status, answer = self.answers.get((method, path), (404, {"title": "Not Found"}))
         if callable(answer):
@@ -158,3 +161,35 @@ def test_a_task_is_stored_and_its_verdict_goes_back(node):
 def test_plain_http_is_refused():
     with pytest.raises(ValueError, match="https"):
         coordinator.Client("http://coordinator.test")
+
+
+def test_a_released_partial_is_uploaded_then_committed():
+    data = b"age-encryption.org/v1 ciphertext"
+    partial = {"node": NODE, "attempt": 1, "signature": "s",
+               "ciphertext": base64.b64encode(data).decode(),
+               "statement": {"predicate": {"task_id": "tk_1", "attempt": 1,
+                                           "decision": "released"}}}
+    fake = FakeCoordinator({("PUT", "/tasks/tk_1/attempts/1/partial"): (204, None),
+                            ("POST", "/tasks/tk_1/attempts/1/commit"): (200, {})})
+    seen = []
+
+    def send(method, url, headers, body):
+        seen.append(headers)
+        return fake(method, url, headers, body)
+
+    coordinator.Results(coordinator.Client("https://coordinator.test", send=send)).post_result(
+        partial)
+    assert [path for _, path, _ in fake.calls] == ["/tasks/tk_1/attempts/1/partial",
+                                                    "/tasks/tk_1/attempts/1/commit"]
+    expected = base64.b64encode(hashlib.sha256(data).digest()).decode()
+    assert seen[0]["Content-Digest"] == f"sha-256=:{expected}:"
+    assert fake.calls[1][2] == {"statement": partial["statement"], "signature": "s"}
+
+
+def test_a_withheld_partial_is_only_committed():
+    partial = {"node": NODE, "attempt": 1, "signature": "s", "ciphertext": None,
+               "statement": {"predicate": {"task_id": "tk_1", "attempt": 1}}}
+    fake = FakeCoordinator({("POST", "/tasks/tk_1/attempts/1/commit"): (200, {})})
+    coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
+        partial)
+    assert [path for _, path, _ in fake.calls] == ["/tasks/tk_1/attempts/1/commit"]

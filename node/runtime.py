@@ -204,9 +204,10 @@ class NodeWorker:
                                     keep_seconds=self.keep_seconds)
         if self.coordinator is not None:
             with db.writing(self.bind) as session:
-                egress.send_released(session, self.keys, self.coordinator,
-                                     self.workspace_of, node=self.node, now=now,
-                                     keep_seconds=self.keep_seconds)
+                egress.seal_released(session, self.keys, self.workspace_of,
+                                     node=self.node, now=now)
+            egress.send_messages(self.bind, self.coordinator,
+                                 keep_seconds=self.keep_seconds, now=now)
         if self.vault is not None:
             self.vault.sweep(now)
         if self.intake is not None:

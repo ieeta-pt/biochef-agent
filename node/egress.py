@@ -19,15 +19,19 @@ sent: what goes out is what was decided then. Sending it is part 8.
 import base64
 import hashlib
 import io
+import json
+import logging
 import tarfile
 from typing import Protocol
 
 import audit
 from node import decisions
 from node.policy import UNVERIFIED_HERE
-from store import repo
+from store import db, repo
 from store.errors import AlreadyPosted, Conflict
 from store.states import Action, EgressState, MessageKind, SubjectType
+
+logger = logging.getLogger(__name__)
 
 AIRLOCK = "airlock"
 MANUAL = "manual"
@@ -233,29 +237,42 @@ def _bundle(names, read):
 
 
 def partial(keys, request, recipient_key, decision, *, node, names=(), read=None,
-            encrypt=None):
-    """The result document of ieeta-pt/biochef-coordinator#6, signed with the node key."""
+            encrypt=None, task=None):
+    """A `Partial` of biochef-coordinator#7, its `Statement` signed with the node key.
+
+    The decision is inside the predicate, so the signature covers it. A released
+    statement names the SHA-256 and size of the age ciphertext in its binary form,
+    which is what is uploaded. `task` is (task_id, attempt) when the coordinator
+    delivered the request; a request delivered by file uses its own id.
+    """
     subjects, ciphertext = [], None
     if decision == RELEASED:
         data, subjects = _bundle(names, read)
-        ciphertext = base64.b64encode(encrypt(data, recipient_key)).decode()
-    fingerprint = "sha256:" + hashlib.sha256(recipient_key.encode()).hexdigest()
+        ciphertext = encrypt(data, recipient_key)
+    task_id, attempt = task or (request.request_id, 1)
     statement = {
         "_type": "https://in-toto.io/Statement/v1",
         "subject": subjects,
         "predicateType": "https://biochef.app/partial/v1",
         "predicate": {
-            "request_id": request.request_id, "task_id": request.request_id,
-            "attempt": 1, "study_id": request.study_id,
-            "study_version": request.study_version,
+            "request_id": request.request_id, "task_id": task_id, "attempt": attempt,
+            "study_id": request.study_id, "study_version": request.study_version,
             "study_digest": request.study_digest,
             "workflow_digest": request.workflow_digest, "node": node,
-            "ciphertext_size": len(ciphertext) if ciphertext else None,
-            "recipient_key": fingerprint},
+            "decision": decision,
+            "ciphertext_digest": (None if ciphertext is None
+                                  else "sha256:" + hashlib.sha256(ciphertext).hexdigest()),
+            "ciphertext_size": None if ciphertext is None else len(ciphertext),
+            "recipient_keys": ["sha256:" + hashlib.sha256(recipient_key.encode()).hexdigest()]},
     }
     _, signature = decisions.sign(statement, keys)
-    return {"node": node, "attempt": 1, "decision": decision, "statement": statement,
-            "signature": signature, "ciphertext": ciphertext}
+    return {"node": node, "attempt": attempt, "statement": statement, "signature": signature,
+            "ciphertext": None if ciphertext is None else base64.b64encode(ciphertext).decode()}
+
+
+def _task(session, request):
+    found = repo.task_for_request(session, request.request_id)
+    return None if found is None else (found.task_id, found.attempt)
 
 
 def _encrypt(data, recipient_key):
@@ -263,11 +280,12 @@ def _encrypt(data, recipient_key):
     return pyrage.encrypt(data, [pyrage.x25519.Recipient.from_str(recipient_key)])
 
 
-def send_released(session, keys, coordinator, workspace_of, *, node, keep_seconds,
-                  now=None):
-    """Stages 3 and 4: encrypt for the submitter, sign, post."""
+def seal_released(session, keys, workspace_of, *, node, now=None):
+    """Stage 3, in the caller's transaction: encrypt for the submitter, sign, keep to send."""
     now = now or repo.utcnow()
     for run in repo.runs_in_egress_state(session, EgressState.RELEASED):
+        if repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT) is not None:
+            continue
         ws = workspace_of(run.run_id)
         if ws is None:
             continue
@@ -278,9 +296,33 @@ def send_released(session, keys, coordinator, workspace_of, *, node, keep_second
                 return handle.read()
 
         names = [entry["file"] for entry in passing(run)]
-        coordinator.post_result(partial(keys, request,
-                                        _recipient_key(session, request), RELEASED,
-                                        node=node, names=names, read=read,
-                                        encrypt=_encrypt))
-        repo.set_egress_state(session, run.run_id, EgressState.SENT, now,
-                              retain_seconds=keep_seconds)
+        document = partial(keys, request, _recipient_key(session, request), RELEASED,
+                           node=node, names=names, read=read, encrypt=_encrypt,
+                           task=_task(session, request))
+        repo.add_message(session, run.run_id, MessageKind.RELEASED_RESULT,
+                         decisions.canonical(document), now)
+
+
+def send_messages(bind, coordinator, *, keep_seconds, now=None):
+    """Stage 4, outside any transaction: post what waits, then mark it sent.
+
+    A released result is `sent` only once the coordinator has it, and its
+    retention clock starts then. A failed post is tried again on the next tick.
+    """
+    now = now or repo.utcnow()
+    with db.reading(bind) as session:
+        waiting = [(row.id, row.run_id, row.kind, row.document)
+                   for row in repo.unsent_messages(session)]
+    for message_id, run_id, kind, document in waiting:
+        try:
+            coordinator.post_result(json.loads(document))
+        except Exception as failure:                 # noqa: BLE001
+            logger.warning("result of run %s not sent yet: %s", run_id,
+                           type(failure).__name__)
+            continue
+        with db.writing(bind) as session:
+            repo.mark_message_sent(session, message_id, now)
+            if kind == MessageKind.RELEASED_RESULT.value:
+                repo.set_egress_state(session, run_id, EgressState.SENT, now,
+                                      retain_seconds=keep_seconds)
+

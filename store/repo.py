@@ -1064,3 +1064,9 @@ def active_tasks(session):
         if run is None or run.state not in RUN_FINISHED:
             active.append(task)
     return active
+
+
+def task_for_request(session, request_id):
+    """The newest task that carried this request, or None (delivered by file)."""
+    return session.exec(select(Task).where(Task.request_id == request_id)
+                        .order_by(Task.attempt.desc())).first()

@@ -7,6 +7,8 @@ decision is claimed and committed before its POST (SPEC.md 7.5), and marked
 posted after, so an undo either runs first or is refused.
 """
 
+import base64
+import hashlib
 import json
 import os
 import ssl
@@ -259,3 +261,27 @@ class Poller:
                 if refusal:
                     repo.mark_posted(session, refusal["decision_id"], now)
 
+
+
+class Results:
+    """egress.Coordinator for the real coordinator: upload the ciphertext, then commit.
+
+    Called from egress.send_messages, outside any transaction. The upload is the
+    exact bytes the statement's ciphertext_digest names, with its Content-Digest.
+    """
+
+    def __init__(self, client):
+        self.client = client
+
+    def post_result(self, partial):
+        predicate = partial["statement"]["predicate"]
+        path = f"/tasks/{_quote(predicate['task_id'])}/attempts/{int(predicate['attempt'])}"
+        if partial.get("ciphertext") is not None:
+            data = base64.b64decode(partial["ciphertext"])
+            digest = base64.b64encode(hashlib.sha256(data).digest()).decode()
+            self.client.call("PUT", f"{path}/partial", raw=data, ok=(204,),
+                             headers={"content-type": "application/octet-stream",
+                                      "Content-Digest": f"sha-256=:{digest}:"})
+        self.client.call("POST", f"{path}/commit", {"statement": partial["statement"],
+                                                    "signature": partial["signature"]},
+                         ok=(200,))

@@ -115,6 +115,7 @@ EGRESS_ALLOWED = {
 class MessageKind(str, Enum):
     """What waits in the outbox for the coordinator."""
     WITHHELD_RESULT = "withheld_result"
+    RELEASED_RESULT = "released_result"
 
 
 EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD})
