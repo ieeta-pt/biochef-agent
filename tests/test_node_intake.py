@@ -267,3 +267,24 @@ def test_the_dac_reads_the_study_without_tokens_or_keys(node):
     assert b"binding_token" not in fake.attached and b"signing_key" not in fake.attached
     assert view["digest"] == row.digest and view["goal"] == "Read counts"
     assert [m["runs_jobs"] for m in view["members"]] == [True, True, False]
+
+
+def test_an_application_whose_state_cannot_be_read_is_kept_and_audited_once(node, tmp_path,
+                                                                           monkeypatch):
+    engine, node_keys = node
+    trail = tmp_path / "audit.jsonl"
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(trail))
+    row = ready(engine, node_keys)
+
+    class StateDown(FakeRems):
+        def state(self, sub, app_id):
+            raise rems.Unavailable("down")
+
+    fake = StateDown()
+    step = intake.Intake(engine, rems=fake)
+    step.advance(NOW)
+    step.advance(NOW + timedelta(seconds=intake.REMS_POLL_SECONDS))
+    with db.reading(engine) as session:
+        assert repo.acceptance_of(session, row.id, "m-01").rems_application_id == 7
+    assert len(fake.applied) == 1
+    assert trail.read_text().count('"event":"node.rems.applied"') == 1
