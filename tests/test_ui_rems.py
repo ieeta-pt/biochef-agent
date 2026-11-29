@@ -12,12 +12,12 @@ from tests.test_ui_screens import engine, post, settings, state_of, trail, v3  #
 from tests.ui_support import KEYS, client_for
 
 
-def rems_client(engine):
-    return client_for(settings(rems=True), bind=engine, policy=FakePolicyEngine())
+def rems_client(bind):
+    return client_for(settings(rems=True), bind=bind, policy=FakePolicyEngine())
 
 
-def rems_state(engine, version_id, state):
-    with db.writing(engine) as session:
+def rems_state(bind, version_id, state):
+    with db.writing(bind) as session:
         version = repo.get_study_version(session, version_id)
         row = repo.put_acceptance(session, study_version_id=version_id,
                                   member=version.proposer, at=repo.utcnow(), raw=b"{}",
@@ -77,3 +77,16 @@ def test_an_expired_binding_token_says_accepting_verifies_it(engine, v3):  # noq
         repo.mark_identity_failed(session, v3, version.proposer, identity.EXPIRED)
     text = rems_client(engine).get(f"/ui/inbox/study/{v3}").text
     assert "verified when they accept this version" in text
+
+
+def test_a_member_waiting_for_their_token_is_shown_and_does_not_block(engine, v3):  # noqa: F811
+    from node import identity
+    with db.writing(engine) as session:
+        version = repo.get_study_version(session, v3)
+        others = [k.member for k in repo.member_keys(session, v3) if k.member != version.proposer]
+        for member in others:
+            repo.mark_identity_failed(session, v3, member, identity.EXPIRED)
+    text = client_for(settings(), bind=engine, policy=FakePolicyEngine()).get(
+        f"/ui/inbox/study/{v3}").text
+    assert others and "waiting for their sealed token" in text
+    assert "This version cannot be approved" not in text

@@ -168,10 +168,12 @@ def _members(session, version, approved):
         # An expired binding token is replaced by the first renewal of their sealed token.
         hint = ("It is verified when they accept this version, from their sealed token."
                 if error == EXPIRED_TOKEN else "Ask the proposer to register these keys again.")
+        # Another member waiting for that does not hold up the approval (6.2.3).
+        waiting = bool(runs and key and repo.waiting_for_token(key, version.proposer))
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
-            "runs_jobs": runs,
+            "runs_jobs": runs, "waiting": waiting,
             "verified": not runs or bool(key and key.identity_verified),
             "error": error, "hint": hint,
             "key_text": _key_text(key) if key else None,
@@ -256,7 +258,7 @@ def study_detail(session, version, settings, policy):
     if pending and current is not None and current.id != version.id:
         approved = current
     members, removed = _members(session, version, approved)
-    failed = [row for row in members if not row["verified"]]
+    failed = [row for row in members if not row["verified"] and not row["waiting"]]
     labels, _ = _labels(session, version)
 
     compared = None
