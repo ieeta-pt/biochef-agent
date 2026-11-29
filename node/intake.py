@@ -12,11 +12,16 @@ under its own name. Mapping datasets to workflow inputs is a coordinator follow-
 import base64
 import hashlib
 import json
+from datetime import timedelta
 
 from node import age, identity, rems as rems_client
 from node.decisions import canonical
 from node.verify import es256_valid, parse_time
 from store import db, repo
+
+
+REMS_POLL_SECONDS = 60
+"""How often a filed application's state is read again: the tick runs every few seconds."""
 
 
 class IntakeError(Exception):
@@ -185,6 +190,9 @@ class Intake:
         with db.reading(self.bind) as session:
             due = []
             for row in repo.acceptances_for_rems(session):
+                if (row.rems_application_id is not None and row.rems_checked_at is not None
+                        and now - row.rems_checked_at < timedelta(seconds=REMS_POLL_SECONDS)):
+                    continue
                 version = repo.get_study_version(session, row.study_version_id)
                 key = next(k for k in repo.member_keys(session, version.id)
                            if k.member == row.member)

@@ -209,7 +209,10 @@ def test_the_tick_files_the_application_in_the_members_name_and_polls_it(node):
     step.advance(NOW)
     assert fake.applied == [("ana@example.org", ["urn:biochef:demo-reads"], row.digest)]
     fake.state_now = "application.state/approved"
-    step.advance(NOW)
+    step.advance(NOW + timedelta(seconds=10))
+    with db.reading(engine) as session:
+        assert not repo.rems_approved(session, repo.get_study_version(session, row.id))
+    step.advance(NOW + timedelta(seconds=intake.REMS_POLL_SECONDS))
     with db.reading(engine) as session:
         assert repo.rems_approved(session, repo.get_study_version(session, row.id))
     assert len(fake.applied) == 1
