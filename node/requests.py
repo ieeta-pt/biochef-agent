@@ -38,7 +38,8 @@ class VisaCheck:
     and one issued to somebody else proves nothing about this one.
 
     The age counts from the visa's `asserted` time. A visa that does not say when
-    it was asserted cannot be shown to be within the limit, so it does not count.
+    it was asserted cannot be shown to be within the limit, so it does not count,
+    and neither does one asserted more than `passports.LEEWAY_SECONDS` ahead of now.
     """
 
     LINKED = "LinkedIdentities"
@@ -83,7 +84,11 @@ class VisaCheck:
         asserted = visa.get("asserted")
         if not isinstance(asserted, int) or isinstance(asserted, bool):
             return False
-        return now.timestamp() - asserted <= self.max_age
+        age = now.timestamp() - asserted
+        # A visa asserted in the future has a negative age, so a trusted issuer
+        # with a wrong clock would sidestep the maximum age entirely. The same
+        # skew passports.py allows on exp/nbf/iat is allowed here, and no more.
+        return -passports.LEEWAY_SECONDS <= age <= self.max_age
 
     def _linked(self, visas, ls_aai_id):
         """The (subject, issuer) pairs the member's LinkedIdentities visas name."""

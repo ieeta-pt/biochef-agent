@@ -238,6 +238,18 @@ def test_5_a_visa_and_a_binding_do_not_carry_a_request_across_studies(engine):
     assert result.failed_check is Code.DATASET_NOT_IN_STUDY
 
 
+def test_5_a_request_that_names_no_dataset(engine):
+    """Valid in every other way, with a visa the member holds: an empty list would
+    pass checks 5, 10 and 11 without a visa being looked at."""
+    raw = signed_request(MEMBER, RECIPIENT, now=NOW, datasets=(),
+                         visas=[VISAS.visa()])
+    with db.writing(engine) as session:
+        requests.receive(session, raw, now=NOW)
+        result = requests.check(session, KEYS, "req_1", node=NODE, visas=REQUIRED,
+                                now=NOW)
+    assert result.failed_check is Code.DATASET_NOT_IN_STUDY
+
+
 def test_5_runs_before_the_payload_is_opened(engine):
     """Nothing in the payload is needed, so a request outside its study is
     refused without decrypting it."""
@@ -538,6 +550,23 @@ def test_10_a_visa_as_old_as_the_limit_still_counts(engine):
 def test_10_a_visa_older_than_the_limit(engine):
     old = VISAS.visa(asserted=int(NOW.timestamp()) - MAX_AGE - 1)
     assert run_tokens(engine, [old]).failed_check is Code.VISA_MISSING
+
+
+def test_10_a_visa_asserted_within_the_leeway_ahead_still_counts(engine):
+    ahead = VISAS.visa(asserted=int(NOW.timestamp()) + passports.LEEWAY_SECONDS - 1)
+    assert run_tokens(engine, [ahead]).outcome is Outcome.ACCEPTED
+
+
+def test_10_a_visa_asserted_beyond_the_leeway_ahead(engine):
+    """A trusted issuer with a wrong clock would otherwise give a visa a negative
+    age, and BIOCHEF_PASSPORT_VISA_MAX_AGE would never count."""
+    ahead = VISAS.visa(asserted=int(NOW.timestamp()) + passports.LEEWAY_SECONDS + 1)
+    assert run_tokens(engine, [ahead]).failed_check is Code.VISA_MISSING
+
+
+def test_10_a_visa_asserted_a_year_ahead(engine):
+    ahead = VISAS.visa(asserted=int(NOW.timestamp()) + 365 * 24 * 3600)
+    assert run_tokens(engine, [ahead]).failed_check is Code.VISA_MISSING
 
 
 @pytest.mark.parametrize("asserted", [None, "2026-11-05", 1.5, True],
