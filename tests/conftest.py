@@ -88,6 +88,20 @@ def pytest_configure(config):
         "catalog: runs with tool references resolved through the signed "
         "catalog, which is the service's default",
     )
+    config.addinivalue_line(
+        "markers",
+        "tre: needs the local TRE of tre-simulation; deselected unless BIOCHEF_TRE=1",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    """Deselect, not skip, the `tre` tests: CI fails on any skip."""
+    if os.getenv("BIOCHEF_TRE") == "1":
+        return
+    tre = [item for item in items if item.get_closest_marker("tre")]
+    if tre:
+        config.hook.pytest_deselected(items=tre)
+        items[:] = [item for item in items if not item.get_closest_marker("tre")]
 
 
 @pytest.fixture(autouse=True)

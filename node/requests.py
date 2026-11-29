@@ -70,6 +70,7 @@ class VisaCheck:
             raise ValueError("BIOCHEF_PASSPORT_VISA_MAX_AGE must be a positive "
                              "number of seconds; there is no default, because "
                              "it is the data access committee's to set") from None
+        passports.configured_jwks()  # a malformed BIOCHEF_PASSPORT_VISA_JWKS fails here
         return cls((os.getenv("BIOCHEF_PASSPORT_REQUIRE_VISA") or "").strip() or None,
                    [item.strip() for item in issuers.split(",") if item.strip()],
                    seconds)
