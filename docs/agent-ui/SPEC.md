@@ -282,12 +282,12 @@ A request is checked in this exact order. The first failure stops the checks, re
 | 2 | `node` is this node | `wrong_node` |
 | 3 | The named study version is `approved` on this node and its digest equals `study_digest` | `study_not_approved` |
 | 4 | `workflow_digest` is `approved` for that study version | `workflow_not_approved` |
-| 5 | Every dataset the request names is in the named study version's `datasets`. A member of two studies holds visas for the datasets of both, so check 10 alone would let a request under one study read the other study's data under the first one's approval and output rules | `dataset_not_in_study` |
+| 5 | Every dataset the request names is in the named study version's `datasets`. A member of two studies holds visas for the datasets of both, so check 10 alone would let a request under one study read the other study's data under the first one's approval and output rules. The request names at least one dataset: an empty list is refused here, as `dataset_not_in_study` | `dataset_not_in_study` |
 | 6 | Not expired (`not_after` later than now) | `expired` |
 | 7 | Not seen before, by `request_id`, which the member signs. The same signed request delivered again **joins** the run if it was accepted, and gets the **same refusal** if it was refused, even when the reason has since gone. Its row keeps the first verdict and counts the repeat. A new `request_id` is a new request, even with the same payload | `replay` when the same `request_id` arrives on a different signed request |
 | 8 | Payload decrypts with this node's encryption key, and its digest equals `payload_digest` | `cannot_decrypt` |
 | 9 | Workflow digest recomputed from the decrypted tools and parameter values equals `workflow_digest` | `hash_mismatch` |
-| 10 | The member's visas allow the named datasets, on every request: for each dataset, a visa of the type in `BIOCHEF_PASSPORT_REQUIRE_VISA` whose value is exactly the binding's `visa_value` (6.6), from an issuer in `BIOCHEF_PASSPORT_VISA_ISSUERS` (reuse `passports.py` visa checking), that belongs to the member and is no older than `BIOCHEF_PASSPORT_VISA_MAX_AGE`, counted from its `asserted` time. A visa belongs to the member when its `sub` is the member's `ls_aai_id`, or a LinkedIdentities visa from one of those issuers links it to that id; without this, any valid visa for the dataset would pass. A binding with no `visa_value` matches no visa. Where the node gets the member's visas is open (section 13, item 11): inside the job, or fetched by the node with LS Login offline access. This check is the same either way | `visa_missing` |
+| 10 | The member's visas allow the named datasets, on every request: for each dataset, a visa of the type in `BIOCHEF_PASSPORT_REQUIRE_VISA` whose value is exactly the binding's `visa_value` (6.6), from an issuer in `BIOCHEF_PASSPORT_VISA_ISSUERS` (reuse `passports.py` visa checking), that belongs to the member and is no older than `BIOCHEF_PASSPORT_VISA_MAX_AGE`, counted from its `asserted` time. A visa whose `asserted` time is more than 30 seconds (`passports.LEEWAY_SECONDS`) ahead of the node's clock does not count. A visa belongs to the member when its `sub` is the member's `ls_aai_id`, or a LinkedIdentities visa from one of those issuers links it to that id; without this, any valid visa for the dataset would pass. A binding with no `visa_value` matches no visa. Where the node gets the member's visas is open (section 13, item 11): inside the job, or fetched by the node with LS Login offline access. This check is the same either way | `visa_missing` |
 | 11 | Every named dataset has a binding on this node | `dataset_not_bound` |
 
 Write this as a pure function `verify(request, store, keys, now) -> Verdict` with one test per row, plus tests for repeats. Every verdict writes an audit event. A refusal is also a signed decision posted to the coordinator, so the requester sees why.
@@ -587,8 +587,8 @@ Taken:
 | SELinux under podman | `BIOCHEF_PODMAN_SELINUX=disable\|keep`, required, no default (10) |
 | Withheld results | The signed notice is kept as an unsent message when the result is withheld; part 8 only sends it (6.5) |
 | The existing API on a node | Off. While `/convert`, `/runs` and WES are served, whoever can call them runs a workflow over a bound dataset and reads the output, without study approval, the request checks or egress (6.6). Part 8 turns them off on a node. Until then a node with dataset bindings must not let anything reach the API port |
-| Visas | Checked on every request: of the required type, from a trusted issuer, the member's own (`sub`, or a LinkedIdentities visa), and no older than `BIOCHEF_PASSPORT_VISA_MAX_AGE` (6.3, check 10) |
-| Datasets of a request | Only those of the named study version (6.3, check 5) |
+| Visas | Checked on every request: of the required type, from a trusted issuer, the member's own (`sub`, or a LinkedIdentities visa), no older than `BIOCHEF_PASSPORT_VISA_MAX_AGE`, and asserted no more than 30 seconds in the future (6.3, check 10) |
+| Datasets of a request | At least one, and only those of the named study version (6.3, check 5) |
 | Site list expiry | An expired list is refused, and requests wait unchecked while the stored list is expired (7.4) |
 | Egress without the Policy Engine | The agent checks `types` and `max_bytes` and marks `min_count` and `aggregates_only` not verified; manual release needs a signed, audited confirmation, and the airlock gets the same marking (6.5) |
 
@@ -605,6 +605,7 @@ Still open. Ask `jorgeMFS` before building anything that depends on these.
 9. Sending what waits in `outgoing_message` is part 8, and so is telling the requester which rules were not verified, if `ieeta-pt/biochef-coordinator#6` gets a field for it. `Partial` signs the statement but not its `decision`, so a withheld result is told apart by its empty `subject`.
 10. Member names from the `name` claim (7.3). The member token's scope is `openid profile`, so the token carries `name`. This depends on `ieeta-pt/biochef-coordinator#6` carrying `binding_token` as it does now, and on the test with the mock AAI.
 11. Source of visas: inside the job, or fetched by the node with LS Login offline access (pending the refresh token test). The check itself does not change. For the option where visas travel inside the job, how the editor obtains the member's Passport is also open.
+12. Synthetic data comes in as datasets with an id, named like any other. How a data manager marks a dataset as open, with no visa, is not decided: today a binding with no `visa_value` refuses every request that names it (6.3, check 10).
 
 ## 14. Runners, and how the agent meets a TRE's task engine
 
