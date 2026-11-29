@@ -17,11 +17,24 @@ from intermediate import IO, IOMode, Node, Param, Workflow
 from dotenv import load_dotenv
 
 import catalog
-import signing
 import evidence_verification
+import profiles
+import signing
 from workspace import UnsafeName, check_name
 
 load_dotenv()
+
+# After the .env file and before the first getenv below, because every setting
+# in this service is read at import. A profile that arrived later would be
+# describing a service that had already decided who may call it and whether
+# tools run in a container.
+#
+# .env is treated as something the operator set, so it wins over the profile.
+# Applied here, reported by main. Importing this module must not print: the
+# catalogue converter and the test suite both import it, and a module that
+# writes to stdout as a side effect of being imported interleaves with whatever
+# its importer was saying.
+PROFILE = profiles.apply()
 
 REGISTRY_URL = os.getenv("REGISTRY_URL", "registry.biochef.app")
 REGISTRY_USERNAME = os.getenv("REGISTRY_USERNAME", " ")
@@ -1170,11 +1183,16 @@ def convert_to_snakemake(workflow: Workflow, step_logs=None):
             if output.mode == IOMode.STDOUT:
                 redirects.append(f"> {sh_field(f'output.{output_var}')}")
             elif output.mode == IOMode.FILE:
+                # The frontend's three cases (toolUtils.js): a flag names the
+                # path, "" makes it positional, and no flag at all leaves it off
+                # the command line, because the tool picks its own file name.
                 if output.flag:
                     cmd.append(sh_literal(output.flag))
                     cmd.append(sh_field(f"output.{output_var}"))
-                else:
-                    trailing.append(sh_field(f"output.{output_var}"))
+                elif output.flag == "":
+                    trailing.append(
+                        sh_literal(output.hardcoded_file) if output.hardcoded_file
+                        else sh_field(f"output.{output_var}"))
                 if output.hardcoded_file and not output.flag:
                     extra_cms.append(
                         f"cp {sh_literal(output.hardcoded_file)} "
