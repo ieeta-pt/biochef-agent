@@ -34,12 +34,18 @@ class Unavailable(Exception):
 
 @dataclass(frozen=True)
 class Grant:
-    """What a renewal returns. The tokens stay out of repr."""
+    """What a renewal returns. The tokens stay out of repr.
+
+    `claims` are the ID token's, verified (issuer, audience, signature, expiry), or
+    None when LS Login sent no ID token and `sub` came from UserInfo. Its nonce is the
+    one of the login that got the token, so it can bind the member's keys.
+    """
 
     sub: str
     access_token: str = field(repr=False)
     refresh_token: str = field(repr=False)
     expires_in: int | None = None
+    claims: dict | None = field(default=None, repr=False)
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -132,18 +138,19 @@ class Client:
         if not isinstance(rotated, str) or not rotated:
             rotated = refresh_token  # no rotation: the old one stays valid
         expires_in = body.get("expires_in")
-        return Grant(sub=self._sub(body.get("id_token"), access), access_token=access,
-                     refresh_token=rotated,
-                     expires_in=expires_in if isinstance(expires_in, int) else None)
+        sub, claims = self._who(body.get("id_token"), access)
+        return Grant(sub=sub, access_token=access, refresh_token=rotated,
+                     expires_in=expires_in if isinstance(expires_in, int) else None,
+                     claims=claims)
 
-    def _sub(self, id_token, access_token):
-        """Who the token is for: its ID token's sub, or UserInfo's without one."""
+    def _who(self, id_token, access_token):
+        """(sub, verified claims): from the ID token, or UserInfo's sub without one."""
         if not isinstance(id_token, str):
             document = self._userinfo(access_token)
             sub = document.get("sub")
             if not isinstance(sub, str) or not sub:
                 raise Unavailable("LS Login's UserInfo names no sub")
-            return sub
+            return sub, None
         try:
             claims = passports.verify(id_token, self._verifier.keyset,
                                       issuer=self.issuer, audience=self.client_id)
@@ -153,7 +160,7 @@ class Client:
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub:
             raise TokenRejected("id_token_invalid")
-        return sub
+        return sub, claims
 
     def _userinfo(self, access_token):
         url = self._endpoint("userinfo_endpoint")

@@ -203,3 +203,23 @@ def test_a_requests_run_carries_its_request_id_and_drops_the_token(monkeypatch):
     assert ran["run"].request_id == "req_1" and ran["run"].run_id == run_id
     assert not any("SECRET" in value for value in ran["env"].values())
     assert source._token is None
+
+
+
+def test_a_rems_refusal_leaves_the_request_for_the_next_tick(engine, data):  # noqa: F811
+    deliver(engine)
+
+    class Refusing(FakeRems):
+        def entitled(self, sub, resid):
+            raise request_path.rems_client.RemsError("REMS GET /entitlements: 401 []")
+
+    path(engine, data, rems=Refusing()).tick(NOW)
+    assert verdict(engine) == (None, None, None)
+
+
+def test_requests_wait_unchecked_while_no_run_could_start(engine, data):  # noqa: F811
+    deliver(engine)
+    step = path(engine, data)
+    step.can_start = lambda: False
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None) and step.client.asked == []
