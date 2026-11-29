@@ -31,7 +31,9 @@ from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
 from node import runtime as node_runtime
+from node import coordinator as node_coordinator
 from node import deliver as node_deliver
+from node import federation as node_federation
 from node import intake as node_intake
 from node import tokens as node_tokens
 from node.request_path import RequestPath
@@ -983,9 +985,22 @@ def start_node_worker():
                             rems=intake.rems, visa_check=VisaCheck.from_settings(),
                             start=start_request_run, sda=sda,
                             local_root=os.getenv("BIOCHEF_LOCAL_ROOT"))
+    client = node_coordinator.Client.from_settings()
+    poller = None
+    if client is not None:
+        poller = node_coordinator.Poller(
+            bind, keys, client, node=node, vault=vault,
+            agent={"version": AGENT_VERSION or "dev", "profile": "tre", "runner": RUNNER.name,
+                   "signing_mode": os.getenv("BIOCHEF_SIGNING_MODE") or "off",
+                   "state": "alive"},
+            capacity=lambda: {"slots_total": MAX_CONCURRENT_RUNS,
+                              "slots_free": MAX_CONCURRENT_RUNS - slots_busy(),
+                              "accepting": RUNS.accepting() and not RETAINED.full},
+            federation_key=(node_federation.load_key()
+                            if os.getenv("BIOCHEF_FEDERATION_KEY") else None))
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
-        node=node, vault=vault, intake=intake, requests=paths,
+        node=node, vault=vault, intake=intake, requests=paths, poller=poller,
         # Until the coordinator client: results go to a folder (tre-simulation).
         coordinator=node_deliver.FolderCoordinator.from_settings())
     return _NodeLoop(worker)

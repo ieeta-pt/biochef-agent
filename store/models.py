@@ -463,3 +463,19 @@ class Acceptance(SQLModel, table=True):
     rems_state: Optional[str] = None
     rems_checked_at: Optional[datetime] = _moment(nullable=True)
     received_at: datetime = _moment(nullable=False)
+
+
+class Task(SQLModel, table=True):
+    """A task the coordinator delivered: which request it carries, under which lease.
+
+    `answered_at` is when its verdict reached the coordinator.
+    """
+
+    __tablename__ = "task"
+
+    task_id: str = Field(primary_key=True)
+    attempt: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    lease_id: str
+    request_id: str
+    received_at: datetime = _moment(nullable=False)
+    answered_at: Optional[datetime] = _moment(nullable=True)

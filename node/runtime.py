@@ -162,7 +162,7 @@ class NodeWorker:
 
     def __init__(self, bind, *, cancel, retained, keys, node, airlock=None, policy=None,
                  coordinator=None, workspace_of=None, keep_seconds=None, vault=None,
-                 intake=None, requests=None):
+                 intake=None, requests=None, poller=None):
         self.bind = bind
         # Members' LS Login tokens (node/tokens.py): None when no issuer is set.
         self.vault = vault
@@ -170,6 +170,8 @@ class NodeWorker:
         self.intake = intake
         # Check 10 with fetched visas, and starting accepted runs (node/request_path.py).
         self.requests = requests
+        # The coordinator's agent API (node/coordinator.py): None without BIOCHEF_COORDINATOR_URL.
+        self.poller = poller
         self.cancel = cancel
         self.retained = retained
         self.keys = keys
@@ -185,6 +187,8 @@ class NodeWorker:
 
     def tick(self, now=None):
         now = now or _utc()
+        if self.poller is not None:
+            self.poller.tick(now)
         self._cancellations()
         with db.writing(self.bind) as session:
             for row in repo.runs_ready_for_egress(session):

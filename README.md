@@ -326,6 +326,8 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_NODE_ENCRYPTION_KEY` | | path of the node's X25519 private key |
 | `BIOCHEF_NODE_NAME` | | this node's name, required by the UI |
 | `BIOCHEF_FEDERATION_KEY` | | path of the PEM public key that signs the site list |
+| `BIOCHEF_COORDINATOR_URL` | *(unset)* | the coordinator's agent API (https), polled over mTLS; with it the node fetches studies, acceptances, workflows and tasks and posts its decisions |
+| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | | the node's client certificate and key, and the federation CA that checks the coordinator; required with `BIOCHEF_COORDINATOR_URL` |
 | `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; three intervals with no success shows it as offline |
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |

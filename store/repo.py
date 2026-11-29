@@ -20,7 +20,7 @@ from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
                           NodeStatus, OutgoingMessage, Request, RunSummary, Study,
                           MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion,
-                          Acceptance)
+                          Acceptance, Task)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
                           EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
@@ -1020,3 +1020,47 @@ def rems_approved(session, version):
     """Whether REMS approved the proposer's application for this version: the DAC's word."""
     row = acceptance_of(session, version.id, version.proposer)
     return row is not None and row.rems_state == "application.state/approved"
+
+
+# Tasks from the coordinator (node/coordinator.py).
+
+RUN_FINISHED = ("COMPLETE", "EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELED")
+
+
+def put_task(session, *, task_id, attempt, lease_id, request_id, now=None):
+    found = session.get(Task, (task_id, attempt))
+    if found is not None:
+        found.lease_id = lease_id
+        return found
+    row = Task(task_id=task_id, attempt=attempt, lease_id=lease_id, request_id=request_id,
+               received_at=now or utcnow())
+    session.add(row)
+    session.flush()
+    return row
+
+
+def tasks_to_answer(session):
+    """Tasks whose request has a verdict that the coordinator has not had yet."""
+    rows = session.exec(select(Task, Request).where(
+        Task.answered_at.is_(None), Task.request_id == Request.request_id,
+        Request.verdict.is_not(None)).order_by(Task.received_at))
+    return [task for task, _ in rows]
+
+
+def mark_task_answered(session, task_id, attempt, now=None):
+    row = _get(session, Task, (task_id, attempt))
+    row.answered_at = now or utcnow()
+    return row
+
+
+def active_tasks(session):
+    """Accepted tasks whose run has not finished: listing them in a poll renews their lease."""
+    rows = session.exec(select(Task, Request).where(
+        Task.answered_at.is_not(None), Task.request_id == Request.request_id,
+        Request.verdict == Verdict.ACCEPTED.value))
+    active = []
+    for task, request in rows:
+        run = session.get(RunSummary, request.run_id) if request.run_id else None
+        if run is None or run.state not in RUN_FINISHED:
+            active.append(task)
+    return active
