@@ -982,7 +982,8 @@ def start_node_worker():
         paths = RequestPath(bind, keys, node=node, vault=vault, client=vault.client,
                             rems=intake.rems, visa_check=VisaCheck.from_settings(),
                             start=start_request_run, sda=sda,
-                            local_root=os.getenv("BIOCHEF_LOCAL_ROOT"))
+                            local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
+                            can_start=lambda: RUNS.accepting() and not RETAINED.full)
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
         node=node, vault=vault, intake=intake, requests=paths,
