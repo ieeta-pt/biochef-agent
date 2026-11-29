@@ -161,8 +161,10 @@ class NodeWorker:
     """The API process's side of the database channel, one pass at a time."""
 
     def __init__(self, bind, *, cancel, retained, keys, node, airlock=None, policy=None,
-                 coordinator=None, workspace_of=None, keep_seconds=None):
+                 coordinator=None, workspace_of=None, keep_seconds=None, vault=None):
         self.bind = bind
+        # Members' LS Login tokens (node/tokens.py): None when no issuer is set.
+        self.vault = vault
         self.cancel = cancel
         self.retained = retained
         self.keys = keys
@@ -196,6 +198,8 @@ class NodeWorker:
                 egress.send_released(session, self.keys, self.coordinator,
                                      self.workspace_of, node=self.node, now=now,
                                      keep_seconds=self.keep_seconds)
+        if self.vault is not None:
+            self.vault.sweep(now)
         self._clocks(now)
 
     def _cancellations(self):

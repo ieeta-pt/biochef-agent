@@ -156,3 +156,12 @@ class TesState(str, Enum):
 class BindingSource(str, Enum):
     CONFIG = "config"
     PAGE = "page"
+
+
+class TokenState(str, Enum):
+    """A member's LS Login token at this node (SPEC.md, section 6.8)."""
+
+    NEW = "new"            # sealed, as received: not opened or renewed yet
+    ACTIVE = "active"      # renewed once, its sub checked, held encrypted to the node
+    REJECTED = "rejected"  # LS Login refused it: revoked, or renewed elsewhere
+    REVOKED = "revoked"    # revoked by the node: past ends_at, or replaced

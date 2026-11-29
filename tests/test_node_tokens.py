@@ -1,0 +1,203 @@
+"""node/tokens.py: members' LS Login tokens, against a fake LS Login that rotates."""
+
+import itertools
+import threading
+from datetime import timedelta
+
+import pytest
+
+from node import age, keys, lslogin, tokens
+from store import db, repo
+from store.states import TokenState
+from tests.store_support import NOW, add_version, fresh_database
+
+ANA = "m-01@example.org"
+
+
+class FakeLsLogin:
+    """Rotates on every renewal: the token renewed stops working, as LS Login's does."""
+
+    def __init__(self, sub=ANA):
+        self.valid = {}
+        self.refreshes = 0
+        self.revoked = []
+        self.sub = sub
+        self._numbers = itertools.count()
+        self.gate = None
+
+    def issue(self):
+        token = f"rt-{next(self._numbers)}-SECRET"
+        self.valid[token] = True
+        return token
+
+    def refresh(self, token):
+        if self.gate:
+            self.gate.wait(5)
+        self.refreshes += 1
+        if not self.valid.pop(token, False):
+            raise lslogin.TokenRejected("invalid_token")
+        return lslogin.Grant(sub=self.sub, access_token=f"at-{self.refreshes}",
+                             refresh_token=self.issue(), expires_in=3600)
+
+    def revoke(self, token):
+        self.revoked.append(token)
+        self.valid.pop(token, None)
+
+
+@pytest.fixture
+def node(tmp_path):
+    url, engine = fresh_database(tmp_path)
+    with db.writing(engine) as session:
+        version = add_version(session).id
+    made = keys.generate()
+    fake = FakeLsLogin()
+    return engine, made, fake, version, tokens.Vault(engine, made, fake)
+
+
+def seal(made, fake):
+    token = fake.issue()
+    return token, age.encrypt(age.recipient(made), token.encode())
+
+
+def store(vault, version, sealed, ends_at=NOW + timedelta(days=90)):
+    with db.writing(vault.bind) as session:
+        return vault.store_sealed(session, study_version_id=version, member="m-01",
+                                  ls_aai_id=ANA, sealed=sealed,
+                                  expected_hash=tokens.sealed_hash(sealed),
+                                  ends_at=ends_at, now=NOW).id
+
+
+def row(engine, token_id):
+    with db.reading(engine) as session:
+        return repo.get_member_token(session, token_id)
+
+
+def test_a_sealed_token_is_renewed_once_and_kept_encrypted(node):
+    engine, made, fake, version, vault = node
+    original, sealed = seal(made, fake)
+    token_id = store(vault, version, sealed)
+    assert vault.access_for(version, "m-01", NOW) == "at-1"
+    stored = row(engine, token_id)
+    assert stored.state == TokenState.ACTIVE.value and stored.renewed_at == NOW
+    assert original not in fake.valid and len(fake.valid) == 1
+    raw = engine.raw_connection().execute("select token from member_token").fetchone()[0]
+    assert b"SECRET" not in raw
+    assert age.decrypt(made, raw).decode() in fake.valid
+
+
+def test_a_token_the_acceptance_does_not_name_is_refused(node):
+    engine, made, fake, version, vault = node
+    _, sealed = seal(made, fake)
+    with db.writing(engine) as session, pytest.raises(ValueError, match="acceptance"):
+        vault.store_sealed(session, study_version_id=version, member="m-01", ls_aai_id=ANA,
+                           sealed=sealed, expected_hash="sha256:" + "0" * 64,
+                           ends_at=NOW, now=NOW)
+
+
+def test_a_token_for_someone_else_is_rejected_and_revoked(node):
+    engine, made, fake, version, vault = node
+    fake.sub = "bruno@example.org"
+    token_id = store(vault, version, seal(made, fake)[1])
+    with pytest.raises(tokens.NoToken):
+        vault.access_for(version, "m-01", NOW)
+    assert row(engine, token_id).error == "wrong_member"
+    assert fake.revoked and not fake.valid
+
+
+def test_two_threads_make_one_renewal(node):
+    engine, made, fake, version, vault = node
+    store(vault, version, seal(made, fake)[1])
+    fake.gate = threading.Event()
+    got = []
+    threads = [threading.Thread(target=lambda: got.append(vault.access_for(version, "m-01", NOW)))
+               for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    fake.gate.set()
+    for thread in threads:
+        thread.join()
+    assert got == ["at-1", "at-1"] and fake.refreshes == 1
+
+
+def test_a_copy_renewed_elsewhere_rejects_the_nodes_token(node, tmp_path, monkeypatch):
+    engine, made, fake, version, vault = node
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    token_id = store(vault, version, seal(made, fake)[1])
+    vault.access_for(version, "m-01", NOW)
+    held = age.decrypt(made, row(engine, token_id).token).decode()
+    fake.refresh(held)                     # someone with a copy renews first
+    vault._access.clear()
+    with pytest.raises(tokens.NoToken):
+        vault.access_for(version, "m-01", NOW + timedelta(days=1))
+    rejected = row(engine, token_id)
+    assert (rejected.state, rejected.error, rejected.token) == ("rejected", "invalid_token", None)
+    assert '"event":"member_token_rejected"' in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_an_interrupted_renewal_says_so_when_it_is_refused(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    vault.access_for(version, "m-01", NOW)
+    fake.valid.clear()                     # the rotated token died with the crash
+    with db.writing(engine) as session:
+        repo.get_member_token(session, token_id).claimed_at = NOW
+    vault._access.clear()
+    with pytest.raises(tokens.NoToken):
+        vault.access_for(version, "m-01", NOW + timedelta(hours=1))
+    assert row(engine, token_id).error == "renewal_interrupted"
+
+
+def test_an_outage_keeps_the_token(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+
+    def down(token):
+        raise lslogin.Unavailable("down")
+
+    fake.refresh = down
+    with pytest.raises(lslogin.Unavailable):
+        vault.access_for(version, "m-01", NOW)
+    kept = row(engine, token_id)
+    assert (kept.state, kept.claimed_at) == ("new", None)
+
+
+def test_the_sweep_renews_old_tokens_and_leaves_fresh_ones(node):
+    engine, made, fake, version, vault = node
+    store(vault, version, seal(made, fake)[1])
+    vault.sweep(NOW)
+    assert fake.refreshes == 1
+    vault._access.clear()
+    vault.sweep(NOW + timedelta(days=1))
+    assert fake.refreshes == 1
+    vault.sweep(NOW + timedelta(seconds=tokens.RENEW_EVERY))
+    assert fake.refreshes == 2
+
+
+def test_the_sweep_revokes_at_ends_at(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1], ends_at=NOW + timedelta(days=2))
+    vault.sweep(NOW)
+    vault.sweep(NOW + timedelta(days=2))
+    ended = row(engine, token_id)
+    assert (ended.state, ended.error, ended.token) == ("revoked", "ends_at", None)
+    assert fake.revoked and not fake.valid
+    with pytest.raises(tokens.NoToken):
+        vault.access_for(version, "m-01", NOW + timedelta(days=2))
+
+
+def test_a_new_acceptance_replaces_the_old_token(node):
+    engine, made, fake, version, vault = node
+    old = store(vault, version, seal(made, fake)[1])
+    vault.sweep(NOW)
+    new = store(vault, version, seal(made, fake)[1])
+    vault.sweep(NOW + timedelta(minutes=1))
+    assert row(engine, old).state == "revoked" and row(engine, old).error == "replaced"
+    assert row(engine, new).state == "active"
+
+
+def test_the_renewal_interval_is_checked(monkeypatch):
+    monkeypatch.setenv("BIOCHEF_TOKEN_RENEW_EVERY", str(31 * 24 * 3600))
+    with pytest.raises(ValueError, match="31 days"):
+        tokens._renew_every()
+    monkeypatch.setenv("BIOCHEF_TOKEN_RENEW_EVERY", "86400")
+    assert tokens._renew_every() == 86400

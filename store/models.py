@@ -25,7 +25,7 @@ from store.errors import ImmutableField
 from store.types import UtcDateTime
 from store.states import (RUN_STATES, Action, BindingSource, EgressState,
                           MessageKind, RefusalCode, ResultRecipients,
-                          SubjectType, TesState,
+                          SubjectType, TesState, TokenState,
                           VersionState, Verdict)
 
 # Named constraints, because SQLite can only alter a table by rebuilding it and
@@ -413,3 +413,31 @@ __all__ = ["Decision", "DatasetBinding", "FederationList", "MemberKey",
            "NodeStatus", "Request", "RunSummary", "Study", "StudyVersion", "TesListener",
            "TesTask",
            "UtcDateTime", "WorkflowVersion"]
+
+
+class MemberToken(SQLModel, table=True):
+    """A member's refresh token for one study version (SPEC.md, section 6.8).
+
+    `token` is always age ciphertext for the node's own key: the sealed token as
+    the member sent it while `new`, then the latest renewed one. A new acceptance
+    adds a row; the older one is revoked by the sweep.
+    """
+
+    __tablename__ = "member_token"
+    __table_args__ = (
+        UniqueConstraint("study_version_id", "member", "sealed_hash"),
+        _one_of("state", TokenState),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    study_version_id: int = Field(foreign_key="study_version.id")
+    member: str
+    ls_aai_id: str
+    sealed_hash: str
+    token: Optional[bytes] = Field(default=None, sa_column=Column(LargeBinary, nullable=True))
+    state: str = TokenState.NEW.value
+    ends_at: datetime = _moment(nullable=False)
+    received_at: datetime = _moment(nullable=False)
+    renewed_at: Optional[datetime] = _moment(nullable=True)
+    claimed_at: Optional[datetime] = _moment(nullable=True)
+    error: Optional[str] = None

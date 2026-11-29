@@ -19,12 +19,12 @@ from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
                           IllegalTransition, NotFound, StaleList)
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
                           NodeStatus, OutgoingMessage, Request, RunSummary, Study,
-                          StudyVersion, TesListener, TesTask, WorkflowVersion)
+                          MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
                           EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
                           Action, MessageKind, RefusalCode, SubjectType,
-                          VersionState, Verdict)
+                          TokenState, VersionState, Verdict)
 
 
 SHORT_ID_LENGTH = 8
@@ -909,3 +909,45 @@ def latest_tes_tasks(session, limit=10):
         select(TesTask.id, TesTask.name, TesTask.owner, TesTask.image, TesTask.state,
                TesTask.created_at)
         .order_by(TesTask.created_at.desc(), TesTask.id).limit(limit)))
+
+
+# Member tokens (SPEC.md, section 6.8). node/tokens.py is the only writer.
+
+LIVE_TOKENS = (TokenState.NEW.value, TokenState.ACTIVE.value)
+
+
+def add_member_token(session, *, study_version_id, member, ls_aai_id, sealed_hash, sealed,
+                     ends_at, now=None):
+    """A sealed token as received. The same one received again changes nothing."""
+    found = session.exec(select(MemberToken).where(
+        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
+        MemberToken.sealed_hash == sealed_hash)).first()
+    if found is not None:
+        return found
+    row = MemberToken(study_version_id=study_version_id, member=member,
+                      ls_aai_id=ls_aai_id, sealed_hash=sealed_hash, token=sealed,
+                      ends_at=ends_at, received_at=now or utcnow())
+    session.add(row)
+    session.flush()
+    return row
+
+
+def get_member_token(session, token_id):
+    return _get(session, MemberToken, token_id)
+
+
+def current_token(session, study_version_id, member):
+    """The member's newest live token for the version, or None."""
+    return session.exec(select(MemberToken).where(
+        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
+        MemberToken.state.in_(LIVE_TOKENS)).order_by(MemberToken.id.desc())).first()
+
+
+def live_tokens(session):
+    return list(session.exec(select(MemberToken).where(
+        MemberToken.state.in_(LIVE_TOKENS)).order_by(MemberToken.id)))
+
+
+def rejected_tokens(session):
+    return list(session.exec(select(MemberToken).where(
+        MemberToken.state == TokenState.REJECTED.value).order_by(MemberToken.id.desc())))
