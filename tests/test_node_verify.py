@@ -552,6 +552,23 @@ def test_10_a_visa_older_than_the_limit(engine):
     assert run_tokens(engine, [old]).failed_check is Code.VISA_MISSING
 
 
+def test_10_a_visa_asserted_within_the_leeway_ahead_still_counts(engine):
+    ahead = VISAS.visa(asserted=int(NOW.timestamp()) + passports.LEEWAY_SECONDS - 1)
+    assert run_tokens(engine, [ahead]).outcome is Outcome.ACCEPTED
+
+
+def test_10_a_visa_asserted_beyond_the_leeway_ahead(engine):
+    """A trusted issuer with a wrong clock would otherwise give a visa a negative
+    age, and BIOCHEF_PASSPORT_VISA_MAX_AGE would never count."""
+    ahead = VISAS.visa(asserted=int(NOW.timestamp()) + passports.LEEWAY_SECONDS + 1)
+    assert run_tokens(engine, [ahead]).failed_check is Code.VISA_MISSING
+
+
+def test_10_a_visa_asserted_a_year_ahead(engine):
+    ahead = VISAS.visa(asserted=int(NOW.timestamp()) + 365 * 24 * 3600)
+    assert run_tokens(engine, [ahead]).failed_check is Code.VISA_MISSING
+
+
 @pytest.mark.parametrize("asserted", [None, "2026-11-05", 1.5, True],
                          ids=["absent", "text", "float", "bool"])
 def test_10_a_visa_that_does_not_say_when_it_was_asserted(engine, asserted):
