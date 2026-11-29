@@ -8,7 +8,7 @@ import pytest
 
 from node import age, deliver, tokens
 from store import db, repo
-from tests.store_support import NOW, fresh_database
+from tests.store_support import fresh_database
 from tests.test_node_intake import ANA, BRUNO, NODE, study
 
 import node.keys as node_keys
