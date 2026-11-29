@@ -6,12 +6,14 @@ from datetime import timedelta
 
 import pytest
 
-from node import age, keys, lslogin, tokens
+from node import age, identity, keys, lslogin, tokens
 from store import db, repo
 from store.states import TokenState
+from tests.fixtures.federation import Member
 from tests.store_support import NOW, add_version, fresh_database
 
 ANA = "m-01@example.org"
+ANA_SUB = "ana@example.org"
 
 
 class FakeLsLogin:
@@ -131,7 +133,7 @@ def test_a_copy_renewed_elsewhere_rejects_the_nodes_token(node, tmp_path, monkey
         vault.access_for(version, "m-01", NOW + timedelta(days=1))
     rejected = row(engine, token_id)
     assert (rejected.state, rejected.error, rejected.token) == ("rejected", "invalid_token", None)
-    assert '"event":"member_token_rejected"' in (tmp_path / "audit.jsonl").read_text()
+    assert '"event":"node.token.rejected"' in (tmp_path / "audit.jsonl").read_text()
 
 
 def test_an_interrupted_renewal_says_so_when_it_is_refused(node):
@@ -201,3 +203,50 @@ def test_the_renewal_interval_is_checked(monkeypatch):
         tokens._renew_every()
     monkeypatch.setenv("BIOCHEF_TOKEN_RENEW_EVERY", "86400")
     assert tokens._renew_every() == 86400
+
+
+
+class WithClaims(FakeLsLogin):
+    """Hands back verified ID-token claims, with the nonce of the login that got the token."""
+
+    def __init__(self, nonce):
+        super().__init__(sub=ANA_SUB)
+        self.nonce = nonce
+
+    def refresh(self, token):
+        grant = super().refresh(token)
+        return lslogin.Grant(sub=grant.sub, access_token=grant.access_token,
+                             refresh_token=grant.refresh_token, expires_in=3600,
+                             claims={"sub": ANA_SUB, "nonce": self.nonce, "name": "Ana"})
+
+
+@pytest.mark.parametrize("binds", [True, False], ids=["keys nonce", "another nonce"])
+def test_the_first_renewal_verifies_a_member_whose_binding_token_expired(tmp_path, binds):
+    _, engine = fresh_database(tmp_path)
+    made = keys.generate()
+    signing_key = Member().jwk()
+    result_key = age.recipient(keys.generate())
+    with db.writing(engine) as session:
+        version = repo.add_study_version(
+            session, study_id="st-01", version=1, digest="sha256:st-01-1", raw=b"{}",
+            goal="A study", proposer="m-01", members=[{"member": "m-01"}], nodes=[],
+            datasets=["EGAD1"], output_rules={}, now=NOW).id
+        repo.add_member_key(session, study_version_id=version, member="m-01",
+                            ls_aai_id=ANA_SUB, signing_key=signing_key,
+                            result_key=result_key, binding_token="expired")
+        session.flush()
+        repo.mark_identity_failed(session, version, "m-01", identity.EXPIRED)
+    fake = WithClaims(identity.member_keys_nonce(signing_key, result_key) if binds
+                      else "another-login")
+    vault = tokens.Vault(engine, made, fake)
+    sealed = age.encrypt(age.recipient(made), fake.issue().encode())
+    with db.writing(engine) as session:
+        vault.store_sealed(session, study_version_id=version, member="m-01", ls_aai_id=ANA_SUB,
+                           sealed=sealed, expected_hash=tokens.sealed_hash(sealed),
+                           ends_at=NOW + timedelta(days=9), now=NOW)
+    vault.access_for(version, "m-01", NOW)
+    with db.reading(engine) as session:
+        key = repo.member_keys(session, version)[0]
+    assert key.identity_verified is binds
+    assert (key.display_name, key.identity_error) == (
+        ("Ana", None) if binds else (None, identity.EXPIRED))
