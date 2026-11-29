@@ -135,11 +135,17 @@ def _workflow_approved(request, session):
 def _datasets_in_study(request, session):
     """Check 5. A member of two studies holds visas for the datasets of both, so
     without this a request under one study could read the other's data under the
-    first one's approval and output rules."""
+    first one's approval and output rules.
+
+    The request must also name at least one dataset. A request to a node exists to
+    use that node's data, and an empty list passed checks 5, 10 and 11 without a
+    single visa being looked at.
+    """
     version = repo.study_version_named(session, request.study_id,
                                        request.study_version)
     named = request.datasets
-    return (isinstance(named, list) and isinstance(version.datasets, list)
+    return (isinstance(named, list) and len(named) > 0
+            and isinstance(version.datasets, list)
             and all(dataset in version.datasets for dataset in named))
 
 
