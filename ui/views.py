@@ -751,6 +751,13 @@ EVENT_LABELS = {
     "node.runner.network_check": lambda event: (
         f'{event.get("runner") or "Runner"} network check '
         f'{"passed" if event.get("ok") else "failed"}'),
+    "node.token.active": lambda event: (
+        "Member's sealed token renewed and held"
+        + (", identity verified from it" if event.get("identity_from_token") else "")),
+    "node.token.rejected": lambda event: (
+        f'Member\'s token refused by LS Login ({event.get("error") or "?"})'),
+    "node.token.revoked": lambda event: (
+        f'Member\'s token revoked ({event.get("reason") or "?"})'),
     "tes.start": "TES API started",
     "tes.task.created": "TES task created",
     "tes.task.state": lambda event: f'TES task {str(event.get("state") or "?").lower()}',
