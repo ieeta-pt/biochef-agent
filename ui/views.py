@@ -161,12 +161,16 @@ def _members(session, version, approved):
     for entry in version.members:
         member = entry["member"]
         key = keys.get(member)
+        runs = entry.get("runs_jobs", True)
+        accepted = repo.acceptance_of(session, version.id, member)
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
-            "verified": bool(key and key.identity_verified),
+            "runs_jobs": runs,
+            "verified": not runs or bool(key and key.identity_verified),
             "error": (key.identity_error if key else "No keys were received."),
-            "key_text": _key_text(key) if key else None})
+            "key_text": _key_text(key) if key else None,
+            "rems": _rems_label(accepted) if runs else None})
     removed = []
     if approved is not None:
         old_labels, _ = _labels(session, approved)
@@ -208,8 +212,30 @@ def rules_verdict(version, policy):
             "text": verdict.text}
 
 
-def _approval_blockers(session, version, approved_row, failed):
+REMS_LABELS = {
+    "application.state/draft": "REMS application not submitted yet",
+    "application.state/submitted": "waiting for the DAC in REMS",
+    "application.state/approved": "approved by the DAC in REMS",
+    "application.state/rejected": "rejected by the DAC in REMS",
+    "application.state/closed": "REMS application closed",
+    "application.state/revoked": "access revoked in REMS",
+}
+
+
+def _rems_label(accepted):
+    if accepted is None:
+        return "has not accepted this version"
+    if accepted.rems_state is None:
+        return "REMS application not filed yet"
+    return REMS_LABELS.get(accepted.rems_state, accepted.rems_state)
+
+
+def _approval_blockers(session, version, approved_row, failed, settings=None):
     blockers = [f"{row['label']}: identity not verified" for row in failed]
+    if settings is not None and settings.rems and not repo.rems_approved(session, version):
+        accepted = repo.acceptance_of(session, version.id, version.proposer)
+        blockers.append(f"The DAC has not approved the proposer's application: "
+                        f"{_rems_label(accepted)}.")
     if not version.members:
         blockers.append("This version lists no members.")
     if approved_row is not None and approved_row.version > version.version:
@@ -259,7 +285,8 @@ def study_detail(session, version, settings, policy):
         "recipients_note": f"Unchanged from v{approved.version}" if approved else None,
         "rule_lines": lines, "rules_changed": rules_changed,
         "verdict": rules_verdict(version, policy) if pending else None,
-        "blockers": _approval_blockers(session, version, current, failed),
+        "blockers": _approval_blockers(session, version, current, failed, settings),
+        "rems": settings.rems,
         "approve_note": f"{supersedes}Only one version of a study is valid at a time.",
         "status": status_of(session, SubjectType.STUDY_VERSION, version),
     }
@@ -1112,3 +1139,26 @@ def workflow_page(session, workflow, step_index=None):
             f"each runs only the version it asked for." if base else None),
         "status": status_of(session, SubjectType.WORKFLOW_VERSION, workflow),
     }
+
+
+TOKEN_ERRORS = {
+    "invalid_token": "LS Login refused it: it was revoked, or a copy was renewed elsewhere",
+    "invalid_grant": "LS Login refused it: it was revoked, or a copy was renewed elsewhere",
+    "renewal_interrupted": "a renewal was cut short, and LS Login now refuses it",
+    "wrong_member": "it belongs to someone other than this member",
+    "cannot_open": "it does not open with this node's key",
+    "id_token_invalid": "LS Login's answer did not pass its checks",
+}
+
+
+def token_alerts(session):
+    """Members whose sealed token stopped working here: their requests are refused."""
+    alerts = []
+    for row in repo.rejected_tokens(session):
+        version = repo.get_study_version(session, row.study_version_id)
+        labels, _ = _labels(session, version)
+        alerts.append(f"{labels.get(row.member, UNKNOWN_MEMBER)}'s token for "
+                      f"{version_title(session, version)} v{version.version}: "
+                      f"{TOKEN_ERRORS.get(row.error, row.error)}. Their requests are refused "
+                      f"until they revoke it and accept again.")
+    return alerts

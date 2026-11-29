@@ -31,6 +31,7 @@ from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
 from node import runtime as node_runtime
+from node import intake as node_intake
 from node import tokens as node_tokens
 from retention import Retained
 from store import db
@@ -947,10 +948,11 @@ def start_node_worker():
         node_runtime.rebuild_retention(session, RETAINED, Workspace,
                                        retention_keep_seconds())
     keys = node_keys.load()
+    vault = node_tokens.Vault.from_settings(bind, keys)
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
-        node=os.getenv("BIOCHEF_NODE_NAME") or "",
-        vault=node_tokens.Vault.from_settings(bind, keys))
+        node=os.getenv("BIOCHEF_NODE_NAME") or "", vault=vault,
+        intake=node_intake.Intake.from_settings(bind, vault))
     return _NodeLoop(worker)
 
 

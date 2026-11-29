@@ -1,0 +1,237 @@
+"""node/intake.py: study versions, acceptances and workflows as coordinator#9 shapes them,
+and the REMS applications the tick files for them."""
+
+import base64
+import hashlib
+from datetime import timedelta
+
+import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+from node import age, intake, keys, rems, tokens
+from node.decisions import canonical
+from store import db, repo
+from store.states import BindingSource
+from tests.store_support import NOW, fresh_database
+
+NODE = "biodata-pt"
+
+
+def b64(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+class Member:
+    def __init__(self, member, sub):
+        self.member, self.sub = member, sub
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        numbers = self.key.public_key().public_numbers()
+        self.jwk = {"crv": "P-256", "kty": "EC", "x": b64(numbers.x.to_bytes(32, "big")),
+                    "y": b64(numbers.y.to_bytes(32, "big"))}
+
+    def entry(self):
+        return {"member": self.member, "ls_aai_id": self.sub, "signing_key": self.jwk,
+                "result_key": age.recipient(keys.generate()), "binding_token": "eyJ"}
+
+    def sign(self, document):
+        der = self.key.sign(canonical(document), ec.ECDSA(hashes.SHA256()))
+        r, s = decode_dss_signature(der)
+        return document | {"signature": {"alg": "ES256",
+                                         "sig": b64(r.to_bytes(32, "big") + s.to_bytes(32, "big"))}}
+
+
+ANA, BRUNO = Member("m-01", "ana@example.org"), Member("m-02", "bruno@example.org")
+RESULTS_ONLY = {"member": "m-03", "result_key": age.recipient(keys.generate())}
+ENTRIES = [ANA.entry(), BRUNO.entry(), RESULTS_ONLY]
+
+
+def study(node_keys, **changes):
+    document = {
+        "study_id": "st-01", "version": 1, "goal": "Read counts",
+        "members": ENTRIES,
+        "nodes": [{"node": NODE, "encryption_key": age.fingerprint(age.recipient(node_keys)),
+                   "datasets": ["demo-reads"]}],
+        "output_rules": {"aggregates_only": False, "min_count": 1, "types": ["tsv"],
+                         "max_bytes": 1000},
+        "result_recipients": "submitter", "ends_at": "2027-06-30T00:00:00Z",
+        "proposer": "m-01"} | changes
+    return document
+
+
+def raw(document):
+    return canonical(document)
+
+
+@pytest.fixture
+def node(tmp_path):
+    _, engine = fresh_database(tmp_path)
+    return engine, keys.generate()
+
+
+def receive(engine, node_keys, document):
+    with db.writing(engine) as session:
+        return intake.receive_study(session, raw(document), node=NODE, keys=node_keys, now=NOW)
+
+
+def test_a_signed_study_naming_this_nodes_key_is_stored(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    unsigned = study(node_keys)
+    assert row.digest == "sha256:" + hashlib.sha256(canonical(unsigned)).hexdigest()
+    assert row.members == [{"member": "m-01", "runs_jobs": True},
+                           {"member": "m-02", "runs_jobs": True},
+                           {"member": "m-03", "runs_jobs": False}]
+    assert row.datasets == ["demo-reads"] and row.ends_at.year == 2027
+    with db.reading(engine) as session:
+        assert {k.member for k in repo.member_keys(session, row.id)} == {"m-01", "m-02"}
+
+
+@pytest.mark.parametrize(("document", "message"), [
+    (lambda k: BRUNO.sign(study(k)), "signature"),
+    (lambda k: ANA.sign(study(k, proposer="m-03")), "proposer"),
+    (lambda k: ANA.sign(study(keys.generate())), "another encryption key"),
+    (lambda k: ANA.sign(study(k, nodes=[{"node": "ifb-fr", "encryption_key": "x"}])), "name"),
+    (lambda k: ANA.sign(study(k, ends_at="2027-06-30T00:00:00")), "ends_at"),
+], ids=["not the proposer", "result-only proposer", "other key", "other node", "no zone"])
+def test_a_study_that_fails_a_check_is_not_stored(node, document, message):
+    engine, node_keys = node
+    with pytest.raises(intake.IntakeError, match=message):
+        receive(engine, node_keys, document(node_keys))
+
+
+class FakeVault:
+    def __init__(self):
+        self.stored = []
+
+    def store_sealed(self, session, **fields):
+        if tokens.sealed_hash(fields["sealed"]) != fields["expected_hash"]:
+            raise ValueError("the sealed token is not the one the acceptance names")
+        self.stored.append(fields)
+
+
+def acceptance(row, member, sealed, at="2026-11-29T10:00:00Z"):
+    return raw(member.sign({"study_id": "st-01", "version": 1, "digest": row.digest,
+                            "member": member.member, "at": at,
+                            "sealed_tokens": {NODE: tokens.sealed_hash(sealed)}}))
+
+
+def test_an_acceptance_stores_its_sealed_token(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    vault, sealed = FakeVault(), b"age-sealed"
+    with db.writing(engine) as session:
+        intake.receive_acceptance(session, acceptance(row, BRUNO, sealed), sealed,
+                                  node=NODE, vault=vault, now=NOW)
+    assert vault.stored[0]["ls_aai_id"] == "bruno@example.org"
+    assert vault.stored[0]["ends_at"] == row.ends_at
+
+
+def test_an_acceptance_signed_by_someone_else_or_with_another_token_is_refused(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    forged = raw(ANA.sign({"study_id": "st-01", "version": 1, "digest": row.digest,
+                           "member": "m-02", "at": "2026-11-29T10:00:00Z",
+                           "sealed_tokens": {NODE: tokens.sealed_hash(b"t")}}))
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError, match="signature"):
+        intake.receive_acceptance(session, forged, b"t", node=NODE, vault=FakeVault())
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError, match="names"):
+        intake.receive_acceptance(session, acceptance(row, BRUNO, b"t"), b"other",
+                                  node=NODE, vault=FakeVault())
+
+
+def test_an_older_acceptance_is_ignored_and_a_newer_one_replaces_it(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    vault = FakeVault()
+    for sealed, at in [(b"new", "2026-11-29T12:00:00Z"), (b"old", "2026-11-29T10:00:00Z"),
+                       (b"newer", "2026-11-30T10:00:00Z")]:
+        with db.writing(engine) as session:
+            intake.receive_acceptance(session, acceptance(row, ANA, sealed, at), sealed,
+                                      node=NODE, vault=vault, now=NOW)
+    assert [tokens.sealed_hash(f["sealed"]) for f in vault.stored] == [
+        tokens.sealed_hash(b"new"), tokens.sealed_hash(b"newer")]
+
+
+def test_a_workflow_is_stored_by_its_digest(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    workflow = {"nodes": [{"id": "count", "type": "workflowNode",
+                           "data": {"repo": "biochef-plugins-seqkit.stats@sha256:ab",
+                                    "paramValues": {}}}], "edges": []}
+    with db.writing(engine) as session:
+        stored = intake.receive_workflow(session, raw(workflow), study_id="st-01", version=1)
+    assert stored.digest == "sha256:" + hashlib.sha256(canonical(workflow)).hexdigest()
+    assert stored.steps[0]["digest"] == "sha256:ab"
+    assert stored.study_version_id == row.id
+
+
+class FakeRems:
+    def __init__(self, state="application.state/submitted"):
+        self.applied, self.state_now, self.down = [], state, False
+
+    def ensure_user(self, sub, name, email):
+        if self.down:
+            raise rems.Unavailable("down")
+
+    def apply(self, sub, resids, digest, summary, study_bytes):
+        self.applied.append((sub, resids, digest))
+        return 7
+
+    def state(self, sub, app_id):
+        return self.state_now
+
+
+def ready(engine, node_keys, token_state="active"):
+    """Ana's study, accepted, her identity verified and her token in `token_state`."""
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="demo-reads", source=BindingSource.CONFIG,
+                          type="sda",
+                          location="urn:biochef:demo-reads", bound_by="config",
+                          visa_value="urn:biochef:demo-reads")
+        repo.mark_identity_verified(session, row.id, "m-01", {"sub": "ana@example.org"})
+        repo.put_acceptance(session, study_version_id=row.id, member="m-01", at=NOW,
+                            raw=b"{}", sealed_hash="sha256:x", now=NOW)
+        token = repo.add_member_token(session, study_version_id=row.id, member="m-01",
+                                      ls_aai_id="ana@example.org", sealed_hash="sha256:x",
+                                      sealed=b"x", ends_at=NOW + timedelta(days=9), now=NOW)
+        token.state = token_state
+    return row
+
+
+def test_the_tick_files_the_application_in_the_members_name_and_polls_it(node):
+    engine, node_keys = node
+    row = ready(engine, node_keys)
+    fake = FakeRems()
+    step = intake.Intake(engine, rems=fake)
+    step.advance(NOW)
+    assert fake.applied == [("ana@example.org", ["urn:biochef:demo-reads"], row.digest)]
+    fake.state_now = "application.state/approved"
+    step.advance(NOW)
+    with db.reading(engine) as session:
+        assert repo.rems_approved(session, repo.get_study_version(session, row.id))
+    assert len(fake.applied) == 1
+
+
+def test_no_application_before_the_token_is_active(node):
+    engine, node_keys = node
+    ready(engine, node_keys, token_state="new")
+    fake = FakeRems()
+    intake.Intake(engine, rems=fake).advance(NOW)
+    assert fake.applied == []
+
+
+def test_a_rems_outage_is_retried_on_the_next_tick(node):
+    engine, node_keys = node
+    row = ready(engine, node_keys)
+    fake = FakeRems()
+    fake.down = True
+    intake.Intake(engine, rems=fake).advance(NOW)
+    with db.reading(engine) as session:
+        assert repo.acceptance_of(session, row.id, "m-01").rems_application_id is None
+    fake.down = False
+    intake.Intake(engine, rems=fake).advance(NOW)
+    with db.reading(engine) as session:
+        assert repo.acceptance_of(session, row.id, "m-01").rems_application_id == 7

@@ -92,10 +92,18 @@ def _signed_by_member(document, request, session):
         return False
     key = next((row for row in repo.member_keys(session, version.id)
                 if row.member == request.member), None)
-    signature = document.get("signature")
-    if key is None or not isinstance(signature, dict):
+    if key is None or "job_request" not in document:
         return False
-    if signature.get("alg") != "ES256":
+    return es256_valid(key.signing_key, document.get("signature"),
+                       document["job_request"])
+
+
+def es256_valid(jwk, signature, signed):
+    """Whether `signature` ({alg: ES256, sig: r||s}) signs the RFC 8785 form of `signed`.
+
+    The form coordinator#7 and #9 use for job requests, study versions and acceptances.
+    """
+    if not isinstance(signature, dict) or signature.get("alg") != "ES256":
         return False
     try:
         raw = _b64url(signature["sig"])
@@ -103,9 +111,7 @@ def _signed_by_member(document, request, session):
             return False
         der = encode_dss_signature(int.from_bytes(raw[:32], "big"),
                                    int.from_bytes(raw[32:], "big"))
-        _public_key(key.signing_key).verify(
-            der, decisions.canonical(document["job_request"]),
-            ec.ECDSA(hashes.SHA256()))
+        _public_key(jwk).verify(der, decisions.canonical(signed), ec.ECDSA(hashes.SHA256()))
     except (KeyError, TypeError, ValueError, binascii.Error, InvalidSignature,
             AttributeError, decisions.DecisionError):
         return False

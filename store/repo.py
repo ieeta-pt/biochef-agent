@@ -19,7 +19,8 @@ from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
                           IllegalTransition, NotFound, StaleList)
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
                           NodeStatus, OutgoingMessage, Request, RunSummary, Study,
-                          MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion)
+                          MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion,
+                          Acceptance)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
                           EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
@@ -65,7 +66,7 @@ def _move(row, table, state, now):
 
 def add_study_version(session, *, study_id, version, digest, raw, goal, proposer,
                       members, nodes, datasets, output_rules,
-                      previous_digest=None, now=None):
+                      previous_digest=None, ends_at=None, now=None):
     """Record a study version as received, pending a decision.
 
     Receiving the same document twice is normal, since polling repeats itself,
@@ -92,7 +93,7 @@ def add_study_version(session, *, study_id, version, digest, raw, goal, proposer
     row = StudyVersion(
         study_id=study_id, version=version, digest=digest, raw=raw, goal=goal,
         proposer=proposer, members=members, nodes=nodes, datasets=datasets,
-        output_rules=output_rules, previous_digest=previous_digest,
+        output_rules=output_rules, previous_digest=previous_digest, ends_at=ends_at,
         received_at=now, state=state.value, state_changed_at=now)
     session.add(row)
     session.flush()
@@ -213,8 +214,10 @@ def member_label(row):
 
 def _require_verified_members(session, version):
     keys = {row.member: row for row in member_keys(session, version.id)}
-    listed = [entry["member"] for entry in version.members]
-    if not listed:
+    # A result-only member has no keys to verify: they never run anything.
+    listed = [entry["member"] for entry in version.members
+              if entry.get("runs_jobs", True)]
+    if not version.members:
         raise IdentityNotVerified(f"study version {version.id} lists no members")
     for member in listed:
         row = keys.get(member)
@@ -951,3 +954,54 @@ def live_tokens(session):
 def rejected_tokens(session):
     return list(session.exec(select(MemberToken).where(
         MemberToken.state == TokenState.REJECTED.value).order_by(MemberToken.id.desc())))
+
+
+# Acceptances and REMS applications (SPEC.md, section 6.8). node/intake.py writes them.
+
+REMS_FINAL = ("application.state/approved", "application.state/rejected",
+              "application.state/closed", "application.state/revoked")
+
+
+def unchecked_member_keys(session):
+    """Members whose ID token nobody has checked yet."""
+    return list(session.exec(select(MemberKey).where(
+        MemberKey.identity_verified.is_(False), MemberKey.identity_error.is_(None))))
+
+
+def put_acceptance(session, *, study_version_id, member, at, raw, sealed_hash, now=None):
+    """Store an acceptance. An older one than held is ignored: returns None."""
+    found = session.get(Acceptance, (study_version_id, member))
+    if found is not None:
+        if found.at > at or (found.at == at and found.raw == raw):
+            return None
+        if found.at == at:
+            raise Conflict(f"two acceptances by {member} at the same time")
+        session.delete(found)
+        session.flush()
+    row = Acceptance(study_version_id=study_version_id, member=member, at=at, raw=raw,
+                     sealed_hash=sealed_hash, received_at=now or utcnow())
+    session.add(row)
+    session.flush()
+    return row
+
+
+def acceptance_of(session, study_version_id, member):
+    return session.get(Acceptance, (study_version_id, member))
+
+
+def acceptances(session, study_version_id=None):
+    query = select(Acceptance)
+    if study_version_id is not None:
+        query = query.where(Acceptance.study_version_id == study_version_id)
+    return list(session.exec(query))
+
+
+def acceptances_for_rems(session):
+    """Acceptances whose application is not filed yet, or not decided yet."""
+    return [row for row in acceptances(session) if row.rems_state not in REMS_FINAL]
+
+
+def rems_approved(session, version):
+    """Whether REMS approved the proposer's application for this version: the DAC's word."""
+    row = acceptance_of(session, version.id, version.proposer)
+    return row is not None and row.rems_state == "application.state/approved"
