@@ -20,7 +20,7 @@
     <div role="alert" class="flex flex-col gap-1 rounded-control bg-bad-soft p-4 text-sm text-bad">
       <strong class="font-medium">This version cannot be approved</strong>
       {% for member in detail.failed %}
-      <span>{{ member.label }}: {{ member.error }}. Ask the proposer to register these keys again.</span>
+      <span>{{ member.label }}: {{ member.error }}. {{ member.hint }}</span>
       {% endfor %}
     </div>
     {% endif %}

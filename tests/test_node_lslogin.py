@@ -72,7 +72,16 @@ def test_without_rotation_the_old_token_is_kept(key):
 
 def test_without_an_id_token_the_sub_comes_from_userinfo(key):
     c = client(key, lambda url, form: (200, {"access_token": "at", "refresh_token": NEW}))
-    assert c.refresh(OLD).sub == "ana@example.org"
+    grant = c.refresh(OLD)
+    assert grant.sub == "ana@example.org" and grant.claims is None
+
+
+def test_a_renewal_hands_back_the_id_tokens_checked_claims_with_its_nonce(key):
+    c = client(key, lambda url, form: (200, {
+        "access_token": "at", "refresh_token": NEW, "id_token": id_token(key, nonce="n-keys")}))
+    grant = c.refresh(OLD)
+    assert grant.claims["nonce"] == "n-keys" and grant.claims["sub"] == grant.sub
+    assert "n-keys" not in repr(grant)
 
 
 @pytest.mark.parametrize(("status", "code"), [(400, "invalid_grant"), (401, "invalid_token")])
