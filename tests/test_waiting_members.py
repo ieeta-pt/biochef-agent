@@ -1,7 +1,8 @@
-"""A member whose binding token only expired waits for their sealed token (SPEC 6.2.3, 7.3.5).
+"""A member whose binding token expired is not verified, so the version waits (SPEC 6.2.3).
 
-They don't hold up the approval, and check 1 refuses their requests until the first
-renewal of their token has verified them. The proposer, and any real failure, still block.
+Every member who runs jobs is verified before approval. The first renewal of their sealed
+token can verify them where LS Login keeps the nonce (seen on the mock only, 7.3.5), and
+check 1 refuses the requests of anyone not verified.
 """
 
 import pytest
@@ -29,22 +30,24 @@ def approve(bind, version):
         repo.approve_study_version(session, version, now=NOW)
 
 
-def test_a_member_waiting_for_their_token_does_not_hold_up_the_approval(two):
-    bind, version = two
-    with db.writing(bind) as session:
-        repo.mark_identity_failed(session, version, "m-02", identity.EXPIRED)
-    approve(bind, version)
-
-
 @pytest.mark.parametrize(("member", "error"), [
-    ("m-01", identity.EXPIRED), ("m-02", identity.WRONG_NONCE), ("m-02", identity.NOT_VALID)],
-    ids=["expired proposer", "wrong nonce", "not valid"])
-def test_the_proposer_and_a_real_failure_still_block(two, member, error):
+    ("m-02", identity.EXPIRED), ("m-01", identity.EXPIRED), ("m-02", identity.WRONG_NONCE),
+    ("m-02", identity.NOT_VALID)],
+    ids=["expired member", "expired proposer", "wrong nonce", "not valid"])
+def test_every_member_who_runs_jobs_is_verified_before_approval(two, member, error):
     bind, version = two
     with db.writing(bind) as session:
         repo.mark_identity_failed(session, version, member, error)
     with pytest.raises(IdentityNotVerified):
         approve(bind, version)
+
+
+def test_a_member_verified_from_their_token_no_longer_holds_up_the_approval(two):
+    bind, version = two
+    with db.writing(bind) as session:
+        repo.mark_identity_failed(session, version, "m-02", identity.EXPIRED)
+        repo.mark_identity_verified(session, version, "m-02", {"sub": "m-02@example.org"})
+    approve(bind, version)
 
 
 def run(bind, request_id):
@@ -63,3 +66,16 @@ def test_check_1_refuses_a_member_until_their_token_has_verified_them(engine):  
         repo.mark_identity_verified(session, version.id, "m-01",
                                     {"sub": "m-01@lifescience-ri.eu"})
     assert run(engine, "req_after").outcome is Outcome.ACCEPTED
+
+
+def test_the_inbox_card_follows_the_same_rule(two):
+    from ui import views
+    bind, version_id = two
+    with db.writing(bind) as session:
+        version = repo.get_study_version(session, version_id)
+        # A result-only member has no keys, and holds nothing up.
+        version.members = [*version.members, {"member": "m-03", "runs_jobs": False}]
+        assert views._study_item(session, version, None)["pill"][0] != "bad"
+        repo.mark_identity_failed(session, version_id, "m-02", identity.EXPIRED)
+        assert views._study_item(session, version, None)["pill"] == (
+            "bad", "Check failed · cannot be approved")

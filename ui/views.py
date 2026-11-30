@@ -96,11 +96,10 @@ def _study_item(session, version, selected):
     replaced = repo.approved_version(session, version.study_id)
     keys = repo.member_keys(session, version.id)
     listed = {entry["member"] for entry in version.members}
-    # As rule 6.2.3: result-only members need no keys, and others may wait for their token.
+    # As rule 6.2.3: every member who runs jobs is verified; result-only members need no keys.
     runners = {entry["member"] for entry in version.members if entry.get("runs_jobs", True)}
-    ready = {row.member for row in keys
-             if row.identity_verified or repo.waiting_for_token(row, version.proposer)}
-    failed = not listed or bool(runners - ready)
+    verified = {row.member for row in keys if row.identity_verified}
+    failed = not listed or bool(runners - verified)
     if replaced is None:
         summary = (f'New study. {compare.plural(len(listed), "member")}, '
                    f'{compare.plural(len(version.nodes), "node")}.')
@@ -168,15 +167,15 @@ def _members(session, version, approved):
         runs = entry.get("runs_jobs", True)
         accepted = repo.acceptance_of(session, version.id, member)
         error = key.identity_error if key else "No keys were received."
-        # An expired binding token is replaced by the first renewal of their sealed token.
-        hint = ("It is verified when they accept this version, from their sealed token."
+        # The first renewal of their sealed token may verify them instead (6.8, 7.3.5).
+        hint = ("Their sealed token can verify them when they accept this version, if LS "
+                "Login keeps the nonce on renewal (seen on the mock only). Otherwise, ask "
+                "the proposer to register these keys again."
                 if error == EXPIRED_TOKEN else "Ask the proposer to register these keys again.")
-        # Another member waiting for that does not hold up the approval (6.2.3).
-        waiting = bool(runs and key and repo.waiting_for_token(key, version.proposer))
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
-            "runs_jobs": runs, "waiting": waiting,
+            "runs_jobs": runs,
             "verified": not runs or bool(key and key.identity_verified),
             "error": error, "hint": hint,
             "key_text": _key_text(key) if key else None,
@@ -223,7 +222,8 @@ def rules_verdict(version, policy):
 
 
 REMS_LABELS = {
-    "application.state/draft": "REMS application not submitted yet",
+    # Left as a draft when it has licenses this node may not accept for the member.
+    "application.state/draft": "REMS draft: the member accepts its licenses there and submits it",
     "application.state/submitted": "waiting for the DAC in REMS",
     "application.state/approved": "approved by the DAC in REMS",
     "application.state/rejected": "rejected by the DAC in REMS",
@@ -261,7 +261,7 @@ def study_detail(session, version, settings, policy):
     if pending and current is not None and current.id != version.id:
         approved = current
     members, removed = _members(session, version, approved)
-    failed = [row for row in members if not row["verified"] and not row["waiting"]]
+    failed = [row for row in members if not row["verified"]]
     labels, _ = _labels(session, version)
 
     compared = None

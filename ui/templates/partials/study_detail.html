@@ -33,10 +33,10 @@
       </div>
       <div class="rounded-control border border-line-soft text-sm">
         {% for member in detail.members %}
-        <div class="border-t border-line-soft px-3 py-2.5 first:border-t-0 {{ 'bg-bad-soft' if not member.verified and not member.waiting else ('bg-ok-soft' if member.new) }}">
+        <div class="border-t border-line-soft px-3 py-2.5 first:border-t-0 {{ 'bg-bad-soft' if not member.verified else ('bg-ok-soft' if member.new) }}">
           <div class="flex flex-wrap justify-between gap-3">
             <span>{% if member.new %}<span class="mr-1.5 font-bold text-ok">+</span>{% endif %}{{ member.label }}{% if member.proposer %} · proposer{% endif %}{% if member.new %} · new{% endif %}{% if not member.runs_jobs %} · results only{% endif %}</span>
-            {% if not member.runs_jobs %}<span class="text-label">no keys needed</span>{% elif member.verified %}<span class="text-ok">✓ identity verified</span>{% elif member.waiting %}<span class="text-label">waiting for their sealed token</span>{% else %}<span class="font-medium text-bad">✗ identity not verified</span>{% endif %}
+            {% if not member.runs_jobs %}<span class="text-label">no keys needed</span>{% elif member.verified %}<span class="text-ok">✓ identity verified</span>{% else %}<span class="font-medium text-bad">✗ identity not verified</span>{% endif %}
           </div>
           {% if detail.rems and member.rems %}<div class="mt-1 text-xs text-label">{{ member.rems }}</div>{% endif %}
           {% if member.key_text %}<div class="key-line mono mt-1 text-xs text-label">{{ member.key_text }}</div>{% endif %}
