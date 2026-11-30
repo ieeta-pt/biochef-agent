@@ -29,7 +29,11 @@ def test_apply_approve_entitled_and_the_bot_cannot_approve():
     dac = rems.Client(url, _key("dac-api-key"), "dac@example.org")
     digest = "sha256:" + secrets.token_hex(32)
     bot.ensure_user(ANA, "Ana", ANA)
+    # The sim's workflow has a license: by default it is left to Ana, as a draft.
     app_id = bot.apply(ANA, [DATASET], digest, "tre test", b'{"tre": "test"}')
+    assert bot.state(ANA, app_id) == rems.DRAFT
+    # Ana's acceptance would name it; here a test setup accepts it for her.
+    bot.accept_licenses = True
     try:
         assert bot.apply(ANA, [DATASET], digest, "tre test", b"{}") == app_id
         assert bot.state(ANA, app_id) == "application.state/submitted"
