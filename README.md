@@ -336,6 +336,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name and reads the DAC's decision there |
 | `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key, limited to applying and reading; required with `BIOCHEF_REMS_URL`, never in the environment |
 | `BIOCHEF_REMS_BOT_USER` | | the REMS user that key belongs to; required with `BIOCHEF_REMS_URL` |
+| `BIOCHEF_REMS_ACCEPT_LICENSES` | `false` | `true` accepts every REMS license of an application in the member's name, **for test setups only**: nobody showed the member those terms. Off, an application with licenses stays a draft that the member finishes in REMS |
 | `BIOCHEF_UI_HOST` | `127.0.0.1` | interface the UI binds to |
 | `BIOCHEF_UI_PORT` | `8081` | UI port |
 | `BIOCHEF_UI_IDENTITY` | | `header` or `dev`, no default, see [The page for a node's data manager](#the-page-for-a-nodes-data-manager) |
