@@ -967,6 +967,41 @@ def rejected_tokens(session):
         MemberToken.state == TokenState.REJECTED.value).order_by(MemberToken.id.desc())))
 
 
+def ended_for_good(session, version_ids):
+    """{id: state} for the versions among these that can no longer run here, ever.
+
+    Refused, withdrawn or superseded by a decision that has left this node, so no
+    undo can bring the version back (node/review.py). Until then its members'
+    tokens stay, and an undo finds them as they were. A version superseded while
+    it was pending has no decision of its own: the approval that replaced it
+    counts, and once any newer version's approval has left, nothing can reopen it.
+    """
+    ended = {}
+    for version_id in version_ids:
+        version = get_study_version(session, version_id)
+        state = VersionState(version.state)
+        about = decisions_about(session, SubjectType.STUDY_VERSION, version.id)
+        if state in (VersionState.REFUSED, VersionState.WITHDRAWN):
+            final = bool(about) and has_left(about[0])
+        elif state is VersionState.SUPERSEDED:
+            withdrawal = next((row for row in about
+                               if row.action == Action.WITHDRAW.value), None)
+            if withdrawal is not None:
+                final = has_left(withdrawal)
+            else:
+                final = any(
+                    row.action == Action.APPROVE.value and has_left(row)
+                    for newer in study_versions(session, version.study_id)
+                    if newer.version > version.version
+                    for row in decisions_about(session, SubjectType.STUDY_VERSION,
+                                               newer.id))
+        else:
+            final = False
+        if final:
+            ended[version_id] = state.value
+    return ended
+
+
 # Acceptances and REMS applications (SPEC.md, section 6.8). node/intake.py writes them.
 
 REMS_FINAL = ("application.state/rejected", "application.state/closed",
