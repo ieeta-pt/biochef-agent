@@ -25,7 +25,7 @@ from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
                           EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
                           Action, MessageKind, RefusalCode, SubjectType,
-                          TokenState, VersionState, Verdict, IDENTITY_EXPIRED)
+                          TokenState, VersionState, Verdict)
 
 
 SHORT_ID_LENGTH = 8
@@ -212,16 +212,6 @@ def member_label(row):
     return f"{local[:SHORT_ID_LENGTH]}…{at}{domain}"
 
 
-def waiting_for_token(row, proposer):
-    """A member other than the proposer whose binding token only expired.
-
-    Not a failure: their sealed token verifies them when it arrives, and check 1
-    refuses their requests until then. The proposer must be verified to approve.
-    """
-    return (row.member != proposer and not row.identity_verified
-            and row.identity_error == IDENTITY_EXPIRED)
-
-
 def _require_verified_members(session, version):
     keys = {row.member: row for row in member_keys(session, version.id)}
     # A result-only member has no keys to verify: they never run anything.
@@ -231,8 +221,7 @@ def _require_verified_members(session, version):
         raise IdentityNotVerified(f"study version {version.id} lists no members")
     for member in listed:
         row = keys.get(member)
-        if row is None or not (row.identity_verified
-                               or waiting_for_token(row, version.proposer)):
+        if row is None or not row.identity_verified:
             raise IdentityNotVerified(
                 f"study version {version.id}: {member} is not verified")
 
