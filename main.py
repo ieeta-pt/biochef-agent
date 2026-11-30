@@ -18,10 +18,12 @@ from pydantic import BaseModel
 import os
 import signal
 import subprocess
+import sys
 import base64
 import logging
 
 import audit
+import profiles
 from workspace import UnsafeName, Workspace, check_name, make_workspace
 from auth import AuthenticationMiddleware, NoAuth, get_auth
 from runs import (IllegalTransition, MAX_RUNS, RunCapacityError, RunState,
@@ -60,6 +62,13 @@ async def _node_lifespan(_app):
     if worker is not None:
         worker.stop()
 
+
+# The service is starting, so say what it is configured to permit. convert
+# applied the profile at import, because every setting here is read at import;
+# this is the first point at which saying so is not a side effect of somebody
+# importing a module. On stderr, with the server's own log, so stdout stays
+# clean for whatever imports main and reads it (test_liveness does).
+print(profiles.describe(PROFILE), file=sys.stderr)
 
 app = FastAPI(lifespan=_node_lifespan)
 logger = logging.getLogger(__name__)
