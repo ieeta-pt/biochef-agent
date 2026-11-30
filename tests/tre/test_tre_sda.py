@@ -27,7 +27,8 @@ def _key(name):
 
 def test_an_approved_member_stages_the_demo_reads(mock_login, tmp_path):
     url = os.getenv("BIOCHEF_TRE_REMS_URL", "https://rems.adele.test")
-    bot = rems.Client(url, _key("rems-api-key"), "bot-biochef-agent")
+    # A test setup: the sim's workflow has a license, which nobody shows Ana here.
+    bot = rems.Client(url, _key("rems-api-key"), "bot-biochef-agent", accept_licenses=True)
     dac = rems.Client(url, _key("dac-api-key"), "dac@example.org")
     app_id = bot.apply(ANA, [DATASET], "sha256:" + secrets.token_hex(32), "tre sda", b"{}")
     dac._call("POST", "/applications/approve", "dac@example.org",
