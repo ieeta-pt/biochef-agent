@@ -5,13 +5,15 @@ For each request not checked yet, the tick:
 1. renews the member's token (node/tokens.py), reads their Passport from LS Login
    and asks REMS, as the member, that they are still entitled to each dataset.
    All of it before any transaction, and the payload's own `visas` are ignored;
-2. runs the eleven checks with what it fetched, and records the verdict;
-3. for an accepted request, lists the inputs and starts the run in this process.
+2. lists the files of the request's datasets, still outside the transaction;
+3. runs the eleven checks with what it fetched, and records the verdict. Check 11
+   also refuses a workflow whose inputs those files do not give;
+4. for an accepted request, starts the run in this process with the inputs matched.
 
-Inputs follow a convention until the payload maps them (coordinator follow-up):
-each input node of the workflow takes the dataset file named after it (`reads`
-takes `reads` or `reads.fastq`), and a workflow with one input over datasets with
-one file takes that file. Folder bindings are read under BIOCHEF_LOCAL_ROOT and
+Inputs follow a provisional convention until the payload maps them (coordinator
+follow-up): each input node of the workflow takes the one dataset file named after
+it (`reads` takes `reads` or `reads.fastq`). Anything it cannot match is refused,
+never guessed. Folder bindings are read under BIOCHEF_LOCAL_ROOT and
 `sda` bindings from the archive with the member's access token, which is held in
 memory for the staging only: never in the environment, the workspace, the
 manifest or a log.
@@ -23,6 +25,7 @@ import os
 import datasource
 from datasource import DataSourceError
 from node import datasets, lslogin, rems as rems_client, requests, tokens
+from node.sda import ArchiveUnavailable
 from node.verify import Outcome
 from store import db, repo
 
@@ -69,9 +72,9 @@ def _input_names(workflow):
 
 def match_inputs(workflow, files):
     """[(slot, spec)] for `files` ({name: spec}), by the convention above."""
+    if not isinstance(workflow, dict):
+        raise DataSourceError("the workflow is not an object")
     slots = _input_names(workflow)
-    if len(slots) == 1 and len(files) == 1:
-        return [(next(iter(slots)), next(iter(files.values())))]
     matched = []
     for slot, node_id in sorted(slots.items()):
         found = [spec for name, spec in files.items()
@@ -81,6 +84,29 @@ def match_inputs(workflow, files):
                                   f"after it, and it needs exactly one")
         matched.append((slot, found[0]))
     return matched
+
+
+class Inputs:
+    """The rest of check 11: the files of the request's datasets give every input.
+
+    The files are listed before the check, outside any transaction. A listing that
+    failed is a refusal too, with its reason kept for the log.
+    """
+
+    def __init__(self, files, problem=None):
+        self.files, self.problem, self.matched = files, problem, None
+
+    def match(self, workflow):
+        if self.files is None:
+            self.problem = self.problem or "the datasets' files were not listed"
+            return False
+        try:
+            self.matched = [(RequestInputs.name, slot, spec)
+                            for slot, spec in match_inputs(workflow, self.files)]
+        except DataSourceError as failure:
+            self.problem = str(failure)
+            return False
+        return True
 
 
 class RequestPath:
@@ -108,8 +134,10 @@ class RequestPath:
                 return
             try:
                 self._one(request_id, now)
-            except (lslogin.Unavailable, rems_client.Unavailable, rems_client.RemsError) as failure:
-                # LS Login or REMS is down or refused a call: checked on the next tick.
+            except (lslogin.Unavailable, rems_client.Unavailable, rems_client.RemsError,
+                    ArchiveUnavailable) as failure:
+                # LS Login, REMS or the archive is down, or REMS refused a call:
+                # checked on the next tick.
                 logger.warning("request %s waits: %s", request_id, type(failure).__name__)
                 continue
 
@@ -127,6 +155,7 @@ class RequestPath:
     def _one(self, request_id, now):
         request, version, key, bindings = self._subject(request_id)
         visas, entitled, token = [], False, None
+        inputs = Inputs(None)
         if version is not None and key is not None:
             try:
                 token = self.vault.access_for(version.id, key.member, now)
@@ -137,28 +166,35 @@ class RequestPath:
                 values = [row.visa_value for row in bindings.values() if row is not None]
                 entitled = self.rems is None or all(
                     value and self.rems.entitled(key.ls_aai_id, value) for value in values)
+            if entitled and None not in bindings.values():
+                inputs = self._listing(bindings, token)
         with db.writing(self.bind) as session:
             result = requests.check(session, self.keys, request_id, node=self.node,
-                                    visas=Fetched(self.visa_check, visas, entitled), now=now)
+                                    visas=Fetched(self.visa_check, visas, entitled),
+                                    inputs=inputs, now=now)
+        if result is not None and inputs.problem and result.outcome is Outcome.REFUSED:
+            logger.warning("request %s: its inputs: %s", request_id, inputs.problem)
         if result is None or result.outcome is not Outcome.ACCEPTED:
             return
         workflow = result.payload["workflow"]
         source = RequestInputs(self.sda, token)
         try:
-            files = self._files(bindings, token)
-            inputs = [(RequestInputs.name, slot, spec)
-                      for slot, spec in match_inputs(workflow, files)]
-        except (DataSourceError, datasets.BindingError) as failure:
-            logger.warning("request %s: its inputs could not be listed: %s",
-                           request_id, failure)
-            inputs = []
-        try:
-            run_id = self.start(request_id, workflow, inputs, {RequestInputs.name: source})
+            run_id = self.start(request_id, workflow, inputs.matched,
+                                {RequestInputs.name: source})
         except Exception:                            # noqa: BLE001
             logger.exception("request %s was accepted but its run did not start", request_id)
             return
         with db.writing(self.bind) as session:
             repo.link_run(session, request_id, run_id)
+
+    def _listing(self, bindings, token):
+        """The datasets' files for check 11. An outage is raised: the request waits."""
+        try:
+            return Inputs(self._files(bindings, token))
+        except ArchiveUnavailable:
+            raise
+        except (DataSourceError, datasets.BindingError, OSError) as failure:
+            return Inputs(None, problem=str(failure))
 
     def _files(self, bindings, token):
         files = {}
