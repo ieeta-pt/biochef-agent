@@ -52,7 +52,18 @@ def data(engine, tmp_path):  # noqa: F811
     folder.mkdir(parents=True)
     (folder / "reads.fastq").write_text("@r\nACGT\n+\nIIII\n")
     _approve_one_input(engine)
+    rems_application(engine, "application.state/approved")
     return str(tmp_path / "root")
+
+
+def rems_application(engine, state):  # noqa: F811
+    """The member's own REMS application for study st v1, as the intake last read it."""
+    with db.writing(engine) as session:
+        version = repo.study_version_named(session, "st", 1)
+        row = repo.acceptance_of(session, version.id, "m-01") or repo.put_acceptance(
+            session, study_version_id=version.id, member="m-01", at=NOW, raw=b"{}",
+            sealed_hash="sha256:t", now=NOW)
+        row.rems_application_id, row.rems_state = 7, state
 
 
 def path(engine, data, *, vault=None, visas=None, rems=None):  # noqa: F811
@@ -280,3 +291,49 @@ def test_a_folder_the_node_cannot_read_is_refused(engine, data, monkeypatch):  #
     step = path(engine, data)
     step.tick(NOW)
     assert verdict(engine)[:2] == ("refused", "dataset_not_bound") and step.started == []
+
+
+@pytest.mark.parametrize("state", [None, "application.state/submitted",
+                                   "application.state/closed"],
+                         ids=["not filed", "waiting for the dac", "closed"])
+def test_an_entitlement_from_another_versions_application_does_not_count(engine, data, state):  # noqa: F811
+    # REMS entitles per dataset: FakeRems says yes, as it would for an approved v0.
+    rems_application(engine, state)
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing") and step.started == []
+    assert step.rems.asked == []
+
+
+def test_without_rems_no_application_is_needed(engine, data):  # noqa: F811
+    rems_application(engine, None)
+    deliver(engine)
+    step = path(engine, data)
+    step.rems = None
+    step.tick(NOW)
+    assert verdict(engine) == ("accepted", None, "run-1")
+
+
+def test_a_member_runs_on_their_own_application_not_the_proposers(engine, data):  # noqa: F811
+    from node import requests
+    from tests.fixtures.federation import Member
+    second = Member()
+    with db.writing(engine) as session:
+        version = repo.study_version_named(session, "st", 1)
+        version.members = [*version.members, {"member": "m-02"}]
+        repo.add_member_key(session, study_version_id=version.id, member="m-02",
+                            ls_aai_id=LS_AAI, signing_key=second.jwk(), result_key="age1",
+                            binding_token="t")
+        session.flush()
+        repo.mark_identity_verified(session, version.id, "m-02", {"sub": LS_AAI})
+        mine = repo.put_acceptance(session, study_version_id=version.id, member="m-02",
+                                   at=NOW, raw=b"{}", sealed_hash="sha256:u", now=NOW)
+        mine.rems_state = "application.state/submitted"
+    # The proposer's application (m-01) is approved; m-02's is not, yet.
+    raw = signed_request(second, RECIPIENT, now=NOW, workflow=ONE_INPUT, member_id="m-02",
+                         digest=workflow_digest(ONE_INPUT))
+    with db.writing(engine) as session:
+        requests.receive(session, raw, now=NOW)
+    path(engine, data).tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
