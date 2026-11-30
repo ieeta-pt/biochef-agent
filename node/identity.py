@@ -146,9 +146,25 @@ def _claims(token, verifier):
         raise IdentityError(NOT_VALID) from None
 
 
+def _check_party(claims, client_id):
+    """Issued to the editor, not only addressed to it (OIDC Core 3.1.3.7, 4 and 5).
+
+    The audience check passes a token that names the editor among other audiences.
+    Such a token must say which of them it was issued to, in azp, and an azp, when
+    there is one, must be the editor.
+    """
+    audience = claims.get("aud")
+    several = isinstance(audience, list) and len(audience) > 1
+    if "azp" not in claims and not several:
+        return
+    if claims.get("azp") != client_id:
+        raise IdentityError(NOT_VALID)
+
+
 def check_token(key, verifier):
     """The token's claims, if every check passes. Otherwise IdentityError."""
     claims = _claims(key.binding_token, verifier)
+    _check_party(claims, verifier.client_id)
     if claims.get("sub") != key.ls_aai_id:
         raise IdentityError(WRONG_PERSON)
     verifier.nonce_check(claims, key)
