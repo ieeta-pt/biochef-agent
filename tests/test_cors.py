@@ -85,6 +85,8 @@ def test_a_wildcard_refuses_to_start():
     "http://localhost:3000/editor",    # a path
     "localhost:3000",                  # no scheme
     "ftp://localhost",                 # not http(s)
+    "http://LocalHost:3000",           # a browser sends the host in lower case
+    "http://localhost:65536",          # no such port
 ])
 def test_something_that_is_not_an_origin_refuses_to_start(bad):
     """It would look configured and match nothing."""
@@ -125,6 +127,20 @@ def test_another_origin_gets_no_headers_on_an_ordinary_response():
     response = _app([ALLOWED]).get(
         "/runs/x", headers={"Origin": OTHER, "Authorization": f"Bearer {TOKEN}"})
     assert "access-control-allow-origin" not in response.headers
+
+
+def test_a_preflight_allows_only_the_methods_the_api_has():
+    response = _preflight(_app([ALLOWED]), ALLOWED)
+    allowed = {m.strip() for m in
+               response.headers["access-control-allow-methods"].split(",")}
+    assert allowed == {"GET", "HEAD", "POST"}
+
+
+def test_the_page_can_read_retry_after():
+    """The 503 at capacity says when to come back; without this the page cannot see it."""
+    response = _app([ALLOWED]).get("/runs/x", headers={"Origin": ALLOWED})
+    exposed = response.headers["access-control-expose-headers"].lower()
+    assert "retry-after" in exposed
 
 
 def test_credentials_mode_stays_off():

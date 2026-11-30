@@ -15,12 +15,14 @@ makes by name, not one it inherits from a wildcard.
 import os
 import re
 
-ORIGIN = re.compile(r"\Ahttps?://[A-Za-z0-9.-]+(:[0-9]{1,5})?\Z")
-"""scheme://host[:port] and nothing else.
+ORIGIN = re.compile(r"\Ahttps?://[a-z0-9.-]+(:([0-9]{1,5}))?\Z")
+"""scheme://host[:port] and nothing else, in lower case.
 
-A browser sends `Origin` with no path and no trailing slash, so a configured
-`http://localhost:3000/` would never match and the deployment would look
-configured while refusing every call. Refused at startup instead.
+A browser sends `Origin` with no path and no trailing slash, and with the host
+in lower case, so a configured `http://localhost:3000/` or
+`http://LocalHost:3000` would never match and the deployment would look
+configured while refusing every call. Refused at startup instead, as is a port
+no browser can send.
 """
 
 
@@ -34,11 +36,12 @@ def get_cors_origins(value=None):
                 "BIOCHEF_CORS_ORIGINS does not accept '*'. Name the origins "
                 "that may call this service, e.g. http://localhost:3000."
             )
-        if not ORIGIN.match(origin):
+        match = ORIGIN.match(origin)
+        if not match or int(match.group(2) or 0) > 65535:
             raise ValueError(
                 f"BIOCHEF_CORS_ORIGINS entry {origin!r} is not an origin. "
-                f"Use scheme://host[:port] with no path or trailing slash, "
-                f"exactly as a browser sends it."
+                f"Use scheme://host[:port] in lower case, with no path or trailing "
+                f"slash, exactly as a browser sends it."
             )
     return origins
 
