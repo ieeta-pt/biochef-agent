@@ -6,6 +6,12 @@ is the member's own. Nothing here approves: the DAC decides in REMS.
 
 The REMS form needs a text field `biochef-study` (the study digest, then a
 summary) and an attachment field `biochef-study-json` (the signed study, as .txt).
+
+Licenses: a member is bound only by terms they saw. An acceptance will name the
+licenses it accepts once the editor shows them; until then the node accepts none
+in a member's name and leaves an application with licenses as a draft, which the
+member can finish in REMS. BIOCHEF_REMS_ACCEPT_LICENSES=true accepts them all, for
+test setups only.
 """
 
 import json
@@ -36,6 +42,13 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _accept_licenses():
+    raw = (os.getenv("BIOCHEF_REMS_ACCEPT_LICENSES") or "false").strip().lower()
+    if raw not in ("true", "false"):
+        raise ValueError(f"BIOCHEF_REMS_ACCEPT_LICENSES must be true or false: {raw!r}")
+    return raw == "true"
+
+
 def _read_key(path):
     if not path:
         raise ValueError("BIOCHEF_REMS_API_KEY_FILE is required with BIOCHEF_REMS_URL")
@@ -51,7 +64,7 @@ def _read_key(path):
 class Client:
     """One REMS, through the node's bot key."""
 
-    def __init__(self, url, api_key, bot_user, *, send=None):
+    def __init__(self, url, api_key, bot_user, *, accept_licenses=False, send=None):
         if not url or not url.startswith("https://"):
             raise ValueError(f"BIOCHEF_REMS_URL must be https: {url!r}")
         if not bot_user:
@@ -59,6 +72,7 @@ class Client:
         self.url = url.rstrip("/")
         self.bot_user = bot_user
         self._key = api_key
+        self.accept_licenses = accept_licenses
         self._send = send or self._urlopen
 
     @classmethod
@@ -68,10 +82,12 @@ class Client:
         if not url:
             return None
         return cls(url, _read_key((os.getenv("BIOCHEF_REMS_API_KEY_FILE") or "").strip()),
-                   (os.getenv("BIOCHEF_REMS_BOT_USER") or "").strip())
+                   (os.getenv("BIOCHEF_REMS_BOT_USER") or "").strip(),
+                   accept_licenses=_accept_licenses())
 
     def __repr__(self):
-        return f"rems.Client({self.url!r}, bot_user={self.bot_user!r})"
+        return (f"rems.Client({self.url!r}, bot_user={self.bot_user!r}, "
+                f"accept_licenses={self.accept_licenses})")
 
     def _urlopen(self, method, url, headers, data):
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
@@ -131,7 +147,8 @@ class Client:
         """The member's application for these resources, filed and submitted once per digest.
 
         Returns its id. The study is attached under a name made from its digest,
-        which is how an application already filed for it is found again.
+        which is how an application already filed for it is found again. One with
+        licenses stays a draft unless this node may accept them (module docstring).
         """
         name = "study-" + study_digest.replace(":", "-") + ".txt"
         found = self._existing(sub, name)
@@ -153,6 +170,8 @@ class Client:
                 {"form": form, "field": STUDY_FILE_FIELD, "value": str(attachment)}]})
         licenses = [lic["license/id"] for lic in application.get("application/licenses", [])]
         if licenses:
+            if not self.accept_licenses:
+                return app_id   # a draft: the member accepts the licenses in REMS
             self._call("POST", "/applications/accept-licenses", sub,
                        {"application-id": app_id, "accepted-licenses": licenses})
         self._call("POST", "/applications/submit", sub, {"application-id": app_id})

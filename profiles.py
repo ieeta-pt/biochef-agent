@@ -171,6 +171,9 @@ CONSEQUENCES = {
         "registry traffic is plain HTTP",
     ("BIOCHEF_KEEP_WORKSPACE", "true"):
         "run directories are kept after a run finishes",
+    ("BIOCHEF_REMS_ACCEPT_LICENSES", "true"):
+        "REMS licenses are accepted in each member's name, terms they may never "
+        "have seen",
 }
 
 

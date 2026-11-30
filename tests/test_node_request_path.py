@@ -136,7 +136,9 @@ def test_inputs_are_matched_by_the_input_nodes_name():
                      {"source": "ref", "sourceHandle": "out", "target": "q"}]}
     files = {"reads.fastq": "A", "ref.fa": "B", "notes.txt": "C"}
     assert match_inputs(two, files) == [("reads-out", "A"), ("ref-out", "B")]
-    assert match_inputs(ONE_INPUT, {"anything.fq": "A"}) == [("reads-out", "A")]
+    # Never guessed: one input over one file named otherwise is not a match.
+    with pytest.raises(DataSourceError, match="'reads': 0 dataset files"):
+        match_inputs(ONE_INPUT, {"anything.fq": "A"})
     with pytest.raises(DataSourceError, match="exactly one"):
         match_inputs(two, {"reads.fastq": "A", "reads.fq": "B", "ref.fa": "C"})
 
@@ -223,3 +225,58 @@ def test_requests_wait_unchecked_while_no_run_could_start(engine, data):  # noqa
     step.can_start = lambda: False
     step.tick(NOW)
     assert verdict(engine) == (None, None, None) and step.client.asked == []
+
+
+@pytest.mark.parametrize("name", ["demo-reads.fastq", "README"], ids=["other name", "other file"])
+def test_a_workflow_whose_inputs_the_files_do_not_give_is_refused(engine, data, name):  # noqa: F811
+    import os
+    folder = os.path.join(data, "x")
+    os.rename(os.path.join(folder, "reads.fastq"), os.path.join(folder, name))
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine) == ("refused", "dataset_not_bound", None)
+    assert step.started == []
+
+
+def test_a_binding_whose_folder_is_gone_is_refused(engine, data):  # noqa: F811
+    import shutil
+    shutil.rmtree(f"{data}/x")
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "dataset_not_bound") and step.started == []
+
+
+def test_an_archive_outage_leaves_the_request_for_the_next_tick(engine, data, monkeypatch):  # noqa: F811
+    from node.sda import ArchiveUnavailable
+
+    def down(self, bindings, token):
+        raise ArchiveUnavailable("the archive could not be reached: OSError")
+
+    monkeypatch.setattr(RequestPath, "_files", down)
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None) and step.started == []
+
+
+def test_the_files_are_listed_only_for_an_entitled_member(engine, data, monkeypatch):  # noqa: F811
+    listed = []
+    real = RequestPath._files
+    monkeypatch.setattr(RequestPath, "_files",
+                        lambda self, b, t: listed.append(t) or real(self, b, t))
+    deliver(engine)
+    path(engine, data, rems=FakeRems(entitled=False)).tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing") and listed == []
+
+
+def test_a_folder_the_node_cannot_read_is_refused(engine, data, monkeypatch):  # noqa: F811
+    def unreadable(folder):
+        raise PermissionError(13, "Permission denied", folder)
+
+    monkeypatch.setattr(request_path.os, "listdir", unreadable)
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "dataset_not_bound") and step.started == []

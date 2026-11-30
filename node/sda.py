@@ -21,6 +21,13 @@ from datasource import DataSourceError
 TIMEOUT = 30
 
 
+class ArchiveUnavailable(DataSourceError):
+    """The archive could not be reached, or failed on its side (5xx). Try again later.
+
+    Any other failure is the archive's answer about this dataset or member.
+    """
+
+
 @dataclass(frozen=True)
 class SdaFile:
     file_id: str
@@ -78,11 +85,12 @@ class SdaSource:
         try:
             return self._open(self.url + path, token)
         except urllib.error.HTTPError as error:
-            raise DataSourceError(f"the archive answered {error.code} for "
-                                  f"{path.split('?')[0]}") from None
+            kind = ArchiveUnavailable if error.code >= 500 else DataSourceError
+            raise kind(f"the archive answered {error.code} for "
+                       f"{path.split('?')[0]}") from None
         except OSError as error:
-            raise DataSourceError(f"the archive could not be reached: "
-                                  f"{type(error).__name__}") from None
+            raise ArchiveUnavailable(f"the archive could not be reached: "
+                                     f"{type(error).__name__}") from None
 
     def files(self, dataset_id, token):
         """The dataset's files, with the size and SHA-256 of each once decrypted."""
