@@ -6,9 +6,9 @@ from datetime import timedelta
 
 import pytest
 
-from node import age, identity, keys, lslogin, tokens
+from node import age, identity, keys, lslogin, review, tokens
 from store import db, repo
-from store.states import TokenState
+from store.states import SubjectType, TokenState
 from tests.fixtures.federation import Member
 from tests.store_support import NOW, add_version, fresh_database
 
@@ -195,6 +195,122 @@ def test_a_new_acceptance_replaces_the_old_token(node):
     vault.sweep(NOW + timedelta(minutes=1))
     assert row(engine, old).state == "revoked" and row(engine, old).error == "replaced"
     assert row(engine, new).state == "active"
+
+
+# A version that can no longer run gives its tokens back, once no undo can reopen it.
+
+@pytest.fixture(autouse=True)
+def audit_trail(tmp_path, monkeypatch):
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+
+
+def approve(vault, version_id):
+    with db.writing(vault.bind) as session:
+        return review.approve_study(session, vault.keys, node="n", version_id=version_id,
+                                    user="dm", dac_confirmed=True, now=NOW).id
+
+
+def send(vault, decision_id):
+    with db.writing(vault.bind) as session:
+        repo.claim_for_posting(session, decision_id, NOW)
+
+
+def latest_decision(vault, version_id):
+    with db.reading(vault.bind) as session:
+        return repo.decisions_about(session, SubjectType.STUDY_VERSION, version_id)[0].id
+
+
+def newer_version(vault):
+    with db.writing(vault.bind) as session:
+        return add_version(session, 2).id
+
+
+def end_by_supersession(vault, version):
+    """v1 approved, then replaced: the decision that ended it is its withdrawal."""
+    approve(vault, version)
+    approve(vault, newer_version(vault))
+    return latest_decision(vault, version)
+
+
+def end_while_pending(vault, version):
+    """v1 never approved: it ends when v2's approval does."""
+    return approve(vault, newer_version(vault))
+
+
+def end_by_withdrawal(vault, version):
+    approve(vault, version)
+    with db.writing(vault.bind) as session:
+        return review.withdraw_study(session, vault.keys, node="n", version_id=version,
+                                     user="dm", now=NOW).id
+
+
+def end_by_refusal(vault, version):
+    with db.writing(vault.bind) as session:
+        return review.refuse_study(session, vault.keys, node="n", version_id=version,
+                                   user="dm", now=NOW).id
+
+
+@pytest.mark.parametrize(("end", "reason"), [
+    (end_by_supersession, "superseded"), (end_while_pending, "superseded"),
+    (end_by_withdrawal, "withdrawn"), (end_by_refusal, "refused")],
+    ids=["superseded", "superseded while pending", "withdrawn", "refused"])
+def test_an_ended_version_gives_its_tokens_back_once_its_decision_has_left(node, end, reason):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    vault.sweep(NOW)
+    decision = end(vault, version)
+    vault.sweep(NOW + timedelta(minutes=1))
+    assert row(engine, token_id).state == "active"     # it could still be undone
+    send(vault, decision)
+    vault.sweep(NOW + timedelta(minutes=2))
+    ended = row(engine, token_id)
+    assert (ended.state, ended.error, ended.token) == ("revoked", reason, None)
+    assert fake.revoked and not fake.valid
+
+
+def test_an_undo_before_the_decision_leaves_keeps_the_tokens(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    vault.sweep(NOW)
+    approve(vault, version)
+    replacing = approve(vault, newer_version(vault))
+    with db.writing(engine) as session:
+        review.undo(session, replacing, user="dm", now=NOW)
+    vault.sweep(NOW + timedelta(minutes=1))
+    with db.reading(engine) as session:
+        assert repo.get_study_version(session, version).state == "approved"
+        assert repo.ended_for_good(session, [version]) == {}
+    assert row(engine, token_id).state == "active" and not fake.revoked
+
+
+def test_a_version_superseded_while_pending_waits_for_the_approval_that_replaced_it(node):
+    # v1's approval has left, but only v3's can make v2 final, and it can still be undone.
+    engine, made, fake, version, vault = node
+    send(vault, approve(vault, version))
+    with db.writing(engine) as session:
+        waiting = add_version(session, 2).id
+        newest = add_version(session, 3).id
+    token_id = store(vault, waiting, seal(made, fake)[1])
+    vault.sweep(NOW)
+    replacing = approve(vault, newest)
+    vault.sweep(NOW + timedelta(minutes=1))
+    assert row(engine, token_id).state == "active"
+    send(vault, replacing)
+    vault.sweep(NOW + timedelta(minutes=2))
+    assert row(engine, token_id).error == "superseded"
+
+
+def test_the_tokens_of_the_approved_version_stay_when_an_older_one_ends(node):
+    engine, made, fake, version, vault = node
+    approve(vault, version)
+    replacing = approve(vault, newer_version(vault))
+    send(vault, replacing)
+    send(vault, latest_decision(vault, version))
+    with db.reading(engine) as session:
+        newer = repo.study_version_named(session, "st-01", 2).id
+    token_id = store(vault, newer, seal(made, fake)[1])
+    vault.sweep(NOW)
+    assert row(engine, token_id).state == "active"
 
 
 def test_the_renewal_interval_is_checked(monkeypatch):

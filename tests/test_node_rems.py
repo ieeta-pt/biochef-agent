@@ -15,14 +15,15 @@ DIGEST = "sha256:" + "a" * 64
 class FakeRems:
     """Answers like REMS 2.41 for one catalogue item, one form and one license."""
 
-    def __init__(self, existing=None, state=rems.DRAFT):
+    def __init__(self, existing=None, state=rems.DRAFT, licenses=(1,)):
         self.calls = []
         self.existing = existing or []
         self.state = state
+        self.licenses = licenses
 
     def application(self, app_id=7):
         return {"application/id": app_id, "application/state": self.state,
-                "application/licenses": [{"license/id": 1}],
+                "application/licenses": [{"license/id": i} for i in self.licenses],
                 "application/forms": [{"form/id": 3, "form/fields": [
                     {"field/id": "biochef-study", "field/value": ""},
                     {"field/id": "biochef-study-json", "field/value": ""}]}]}
@@ -50,13 +51,14 @@ class FakeRems:
         return 200, json.dumps(answers[path]).encode()
 
 
-def client(fake):
-    return rems.Client(URL, "KEY-SECRET", "bot-biochef-agent", send=fake)
+def client(fake, accept_licenses=False):
+    return rems.Client(URL, "KEY-SECRET", "bot-biochef-agent",
+                       accept_licenses=accept_licenses, send=fake)
 
 
 def test_an_application_is_filed_in_the_members_name_with_the_study():
     fake = FakeRems()
-    assert client(fake).apply(ANA, ["urn:demo"], DIGEST, "st-01 v3", b'{"study": 1}') == 7
+    assert client(fake, accept_licenses=True).apply(ANA, ["urn:demo"], DIGEST, "st-01 v3", b'{"study": 1}') == 7
     paths = [path for _, path, _, _ in fake.calls]
     assert paths == ["/my-applications", "/catalogue-items?resource=urn%3Ademo",
                      "/applications/create", "/applications/add-attachment?application-id=7",
@@ -72,6 +74,28 @@ def test_an_application_is_filed_in_the_members_name_with_the_study():
         {"form": 3, "field": "biochef-study-json", "value": "5"}]
     attachment = next(data for _, path, _, data in fake.calls if "add-attachment" in path)
     assert b'{"study": 1}' in attachment
+    accepted = json.loads(next(data for _, path, _, data in fake.calls
+                               if path == "/applications/accept-licenses"))
+    assert accepted == {"application-id": 7, "accepted-licenses": [1]}
+
+
+def test_licenses_are_left_to_the_member_by_default():
+    # Nobody showed the member these terms, so the node does not accept them in
+    # their name: the application stays a draft they can finish in REMS.
+    fake = FakeRems()
+    assert client(fake).apply(ANA, ["urn:demo"], DIGEST, "st-01 v3", b"{}") == 7
+    paths = [path for _, path, _, _ in fake.calls]
+    assert paths[-1] == "/applications/save-draft"
+    assert "/applications/accept-licenses" not in paths
+    assert "/applications/submit" not in paths
+
+
+def test_an_application_without_licenses_is_submitted_by_default():
+    fake = FakeRems(licenses=())
+    assert client(fake).apply(ANA, ["urn:demo"], DIGEST, "st-01 v3", b"{}") == 7
+    paths = [path for _, path, _, _ in fake.calls]
+    assert paths[-1] == "/applications/submit"
+    assert "/applications/accept-licenses" not in paths
 
 
 def overview(app_id, state, filename):
@@ -92,7 +116,8 @@ def test_an_application_already_submitted_for_the_digest_is_reused():
 
 def test_a_draft_left_by_a_crash_is_finished_not_filed_again():
     fake = FakeRems(existing=[overview(7, rems.DRAFT, NAME)])
-    assert client(fake).apply(ANA, ["urn:demo"], DIGEST, "st-01 v3", b"{}") == 7
+    assert client(fake, accept_licenses=True).apply(
+        ANA, ["urn:demo"], DIGEST, "st-01 v3", b"{}") == 7
     paths = [path for _, path, _, _ in fake.calls]
     assert "/applications/create" not in paths and "/applications/submit" in paths
 
@@ -146,7 +171,15 @@ def test_settings(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="owner only"):
         rems.Client.from_settings()
     key.chmod(0o600)
+    monkeypatch.delenv("BIOCHEF_REMS_ACCEPT_LICENSES", raising=False)
     assert rems.Client.from_settings().bot_user == "bot-biochef-agent"
+    assert rems.Client.from_settings().accept_licenses is False
+    monkeypatch.setenv("BIOCHEF_REMS_ACCEPT_LICENSES", "true")
+    assert rems.Client.from_settings().accept_licenses is True
+    monkeypatch.setenv("BIOCHEF_REMS_ACCEPT_LICENSES", "yes")
+    with pytest.raises(ValueError, match="true or false"):
+        rems.Client.from_settings()
+    monkeypatch.delenv("BIOCHEF_REMS_ACCEPT_LICENSES")
     monkeypatch.setenv("BIOCHEF_REMS_URL", "http://rems.test")
     with pytest.raises(ValueError, match="https"):
         rems.Client.from_settings()
