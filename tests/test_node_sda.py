@@ -8,7 +8,7 @@ import pytest
 
 import datasource
 from datasource import DataSourceError
-from node.sda import SdaSource
+from node.sda import ArchiveUnavailable, SdaSource
 from workspace import Workspace
 
 READS = b"@read0\nACGT\n+\nIIII\n"
@@ -67,6 +67,23 @@ def test_a_file_that_cannot_be_named_or_checked_is_refused(ws, entry):
 def test_two_files_with_one_name_are_refused(ws):
     with pytest.raises(DataSourceError, match="same name"):
         archive(listed=LISTED + [LISTED[0] | {"fileId": "acc-2"}]).stage(ws, "d", "at")
+
+
+@pytest.mark.parametrize(("failure", "unavailable"), [
+    (OSError("refused"), True), (503, True), (500, True), (403, False), (404, False)],
+    ids=["unreachable", "503", "500", "403", "404"])
+def test_only_an_outage_is_unavailable(failure, unavailable):
+    import urllib.error
+
+    def open_url(url, token):
+        if isinstance(failure, int):
+            raise urllib.error.HTTPError(url, failure, "no", {}, None)
+        raise failure
+
+    with pytest.raises(DataSourceError) as raised:
+        SdaSource("https://sda.test", open_url=open_url).files("d", "at-SECRET")
+    assert isinstance(raised.value, ArchiveUnavailable) is unavailable
+    assert "SECRET" not in str(raised.value)
 
 
 def test_plain_http_needs_the_explicit_flag():
