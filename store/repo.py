@@ -1052,9 +1052,14 @@ def acceptances_for_rems(session):
     return [row for row in acceptances(session) if row.rems_state not in REMS_FINAL]
 
 
-def rems_approved(session, version):
-    """Whether REMS approved the proposer's application for this version: the DAC's word."""
-    row = acceptance_of(session, version.id, version.proposer)
+def rems_approved(session, version, member=None):
+    """Whether REMS approved this member's application for this version.
+
+    The proposer's by default: the DAC's word on the study. Any other member runs
+    only once their own application for this version is approved, whatever other
+    versions' applications entitle them to.
+    """
+    row = acceptance_of(session, version.id, member or version.proposer)
     return row is not None and row.rems_state == "application.state/approved"
 
 

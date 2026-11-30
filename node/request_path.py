@@ -3,7 +3,9 @@
 For each request not checked yet, the tick:
 
 1. renews the member's token (node/tokens.py), reads their Passport from LS Login
-   and asks REMS, as the member, that they are still entitled to each dataset.
+   and asks REMS, as the member, that they are still entitled to each dataset. The
+   member's own REMS application for this version must be approved too: REMS
+   entitles per dataset, so another version's approval would count otherwise.
    All of it before any transaction, and the payload's own `visas` are ignored;
 2. lists the files of the request's datasets, still outside the transaction;
 3. runs the eleven checks with what it fetched, and records the verdict. Check 11
@@ -150,10 +152,12 @@ class RequestPath:
                 (k for k in repo.member_keys(session, version.id)
                  if k.member == request.member), None)
             bindings = {d: repo.dataset_binding(session, d) for d in request.datasets}
-        return request, version, key, bindings
+            applied = key is not None and (self.rems is None or repo.rems_approved(
+                session, version, key.member))
+        return request, version, key, applied, bindings
 
     def _one(self, request_id, now):
-        request, version, key, bindings = self._subject(request_id)
+        request, version, key, applied, bindings = self._subject(request_id)
         visas, entitled, token = [], False, None
         inputs = Inputs(None)
         if version is not None and key is not None:
@@ -164,8 +168,8 @@ class RequestPath:
             if token is not None:
                 visas = self.client.passport(token)
                 values = [row.visa_value for row in bindings.values() if row is not None]
-                entitled = self.rems is None or all(
-                    value and self.rems.entitled(key.ls_aai_id, value) for value in values)
+                entitled = self.rems is None or (applied and all(
+                    value and self.rems.entitled(key.ls_aai_id, value) for value in values))
             if entitled and None not in bindings.values():
                 inputs = self._listing(bindings, token)
         with db.writing(self.bind) as session:
