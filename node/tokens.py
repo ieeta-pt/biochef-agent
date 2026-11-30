@@ -14,8 +14,16 @@ A token LS Login refuses was revoked, or a copy was renewed somewhere else. It
 is marked rejected, audited, and the member's requests fail check 10 until they
 send a new acceptance.
 
+Tokens are given back to LS Login (revoked) at the study's `ends_at`, when a newer
+token of the same member replaces them, and when their version can no longer run
+here: refused, withdrawn or superseded by a decision that has left the node.
+
 The first renewal's ID token also verifies the member when its nonce binds their
-keys, which outlives the binding token's hour (_identity_from).
+keys, which outlives the binding token's hour (_identity_from). This was seen on
+the mock LS Login only: OpenID Connect says a refreshed ID token SHOULD NOT carry
+a nonce, so it stays open until it is tested against the real one. Where the nonce
+is missing nothing is verified this way, and the approval still waits for every
+member who runs jobs to be verified.
 """
 
 import hashlib
@@ -222,11 +230,16 @@ class Vault:
                      reason=reason)
 
     def sweep(self, now=None):
-        """From the worker's tick: open new tokens, renew old ones, revoke ended ones."""
+        """From the worker's tick: open new tokens, renew old ones, revoke ended ones.
+
+        A version that can no longer run gives its tokens back, with the state that
+        ended it as the reason: `superseded`, `withdrawn` or `refused`.
+        """
         now = now or repo.utcnow()
         with db.reading(self.bind) as session:
             rows = [(r.id, r.study_version_id, r.member, r.state, r.ends_at, r.renewed_at)
                     for r in repo.live_tokens(session)]
+            ended = repo.ended_for_good(session, {version for _, version, *_ in rows})
         newest = {}
         for token_id, version, member, *_ in rows:
             newest[(version, member)] = token_id
@@ -234,6 +247,8 @@ class Vault:
             try:
                 if now >= ends_at:
                     self._revoke(token_id, now, "ends_at")
+                elif version in ended:
+                    self._revoke(token_id, now, ended[version])
                 elif newest[(version, member)] != token_id:
                     self._revoke(token_id, now, "replaced")
                 elif (state == TokenState.NEW.value or renewed_at is None

@@ -169,5 +169,6 @@ class TokenState(str, Enum):
 
 IDENTITY_EXPIRED = ("The token has expired. Only unexpired tokens are accepted until the "
                     "federation publishes its list of past LS Login keys")
-"""A binding token past its hour. Not a failure: the member is verified when their sealed
-token arrives (node/tokens.py), and runs nothing until then (SPEC.md 6.2.3, 7.3.5)."""
+"""A binding token past its hour. The first renewal of the member's sealed token can still
+verify them where LS Login keeps the nonce (node/tokens.py, seen on the mock only). Until
+then they are not verified, and the version cannot be approved (SPEC.md 6.2.3, 7.3.5)."""

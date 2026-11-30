@@ -70,16 +70,17 @@ def test_the_alert_goes_once_the_member_accepts_again(engine, v3):  # noqa: F811
     assert "accept again" not in rems_client(engine).get("/ui/inbox").text
 
 
-def test_an_expired_binding_token_says_accepting_verifies_it(engine, v3):  # noqa: F811
+def test_an_expired_binding_token_says_what_can_still_verify_them(engine, v3):  # noqa: F811
     from node import identity
     with db.writing(engine) as session:
         version = repo.get_study_version(session, v3)
         repo.mark_identity_failed(session, v3, version.proposer, identity.EXPIRED)
     text = rems_client(engine).get(f"/ui/inbox/study/{v3}").text
-    assert "verified when they accept this version" in text
+    assert "verify them when they accept this version" in text
+    assert "seen on the mock only" in text
 
 
-def test_a_member_waiting_for_their_token_is_shown_and_does_not_block(engine, v3):  # noqa: F811
+def test_a_member_whose_binding_token_expired_holds_up_the_approval(engine, v3):  # noqa: F811
     from node import identity
     with db.writing(engine) as session:
         version = repo.get_study_version(session, v3)
@@ -88,5 +89,5 @@ def test_a_member_waiting_for_their_token_is_shown_and_does_not_block(engine, v3
             repo.mark_identity_failed(session, v3, member, identity.EXPIRED)
     text = client_for(settings(), bind=engine, policy=FakePolicyEngine()).get(
         f"/ui/inbox/study/{v3}").text
-    assert others and "waiting for their sealed token" in text
-    assert "This version cannot be approved" not in text
+    assert others and "✗ identity not verified" in text
+    assert "This version cannot be approved" in text
