@@ -142,6 +142,27 @@ def test_an_acceptance_signed_by_someone_else_or_with_another_token_is_refused(n
                                   node=NODE, vault=FakeVault())
 
 
+def test_the_licenses_an_acceptance_names_are_signed_with_it(node):
+    # biochef-coordinator#9: per node, the REMS licenses the member was shown.
+    import json
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    sealed = b"age-sealed"
+    signed = BRUNO.sign({"study_id": "st-01", "version": 1, "digest": row.digest,
+                         "member": BRUNO.member, "at": "2026-11-29T10:00:00Z",
+                         "sealed_tokens": {NODE: tokens.sealed_hash(sealed)},
+                         "licenses": {NODE: [{"id": 1, "digest": "sha256:" + "ab" * 32}]}})
+    with db.writing(engine) as session:
+        assert intake.receive_acceptance(session, raw(signed), sealed, node=NODE,
+                                         vault=FakeVault(), now=NOW) is not None
+    widened = json.loads(raw(signed))
+    widened["licenses"][NODE].append({"id": 2, "digest": "sha256:" + "cd" * 32})
+    widened["at"] = "2026-11-29T11:00:00Z"
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError, match="signature"):
+        intake.receive_acceptance(session, json.dumps(widened).encode(), sealed, node=NODE,
+                                  vault=FakeVault(), now=NOW)
+
+
 def test_an_older_acceptance_is_ignored_and_a_newer_one_replaces_it(node):
     engine, node_keys = node
     row = receive(engine, node_keys, ANA.sign(study(node_keys)))
