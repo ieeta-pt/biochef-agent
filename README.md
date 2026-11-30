@@ -384,6 +384,9 @@ and the agent still runs the workflow — only the response is withheld from the
 page. CORS is not access control: a request from an unlisted origin is still
 served, the browser only hides the reply. Who may run anything is decided by
 `BIOCHEF_AUTH`.
+Set `BIOCHEF_CORS_ORIGINS` only for the standalone stack, where the editor
+calls a local agent itself. A node in a TRE leaves it empty: there the editor
+talks only to the coordinator, never to an agent.
 
 **The audit trail records a caller only when the provider says its return names
 one.** Every provider has to declare that, and one that does not stops the
