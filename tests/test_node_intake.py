@@ -199,8 +199,8 @@ class FakeRems:
 
     def apply(self, sub, resids, digest, summary, study_bytes):
         self.applied.append((sub, resids, digest))
-        self.attached = study_bytes
-        return 7
+        self.attached, self.summary = study_bytes, summary
+        return 6 + len(self.applied)
 
     def state(self, sub, app_id):
         return self.state_now
@@ -214,14 +214,20 @@ def ready(engine, node_keys, token_state="active"):
                           type="sda",
                           location="urn:biochef:demo-reads", bound_by="config",
                           visa_value="urn:biochef:demo-reads")
-        repo.mark_identity_verified(session, row.id, "m-01", {"sub": "ana@example.org"})
-        repo.put_acceptance(session, study_version_id=row.id, member="m-01", at=NOW,
+    accepted(engine, row, ANA, token_state)
+    return row
+
+
+def accepted(engine, row, member, token_state="active"):
+    """`member` verified and accepted in the version `row`, their token in `token_state`."""
+    with db.writing(engine) as session:
+        repo.mark_identity_verified(session, row.id, member.member, {"sub": member.sub})
+        repo.put_acceptance(session, study_version_id=row.id, member=member.member, at=NOW,
                             raw=b"{}", sealed_hash="sha256:x", now=NOW)
-        token = repo.add_member_token(session, study_version_id=row.id, member="m-01",
-                                      ls_aai_id="ana@example.org", sealed_hash="sha256:x",
+        token = repo.add_member_token(session, study_version_id=row.id, member=member.member,
+                                      ls_aai_id=member.sub, sealed_hash="sha256:x",
                                       sealed=b"x", ends_at=NOW + timedelta(days=9), now=NOW)
         token.state = token_state
-    return row
 
 
 def test_the_tick_files_the_application_in_the_members_name_and_polls_it(node):
@@ -309,3 +315,79 @@ def test_an_application_whose_state_cannot_be_read_is_kept_and_audited_once(node
         assert repo.acceptance_of(session, row.id, "m-01").rems_application_id == 7
     assert len(fake.applied) == 1
     assert trail.read_text().count('"event":"node.rems.applied"') == 1
+
+
+def test_the_dac_is_told_when_the_study_ends(node):
+    engine, node_keys = node
+    row = ready(engine, node_keys)
+    fake = FakeRems()
+    intake.Intake(engine, rems=fake).advance(NOW)
+    assert fake.summary == ("st-01 v1: Read counts\n"
+                            "The study ends 2027-06-30T00:00:00Z: "
+                            "set the entitlement's end to it when approving.")
+    assert "Still open" not in fake.summary
+
+
+def version_two(engine, node_keys, first):
+    second = receive(engine, node_keys, ANA.sign(study(node_keys, version=2,
+                                                       previous_digest=first.digest)))
+    accepted(engine, second, ANA)
+    return second
+
+
+def test_a_new_version_lists_the_members_older_applications_still_open(node):
+    engine, node_keys = node
+    first = ready(engine, node_keys)
+    fake = FakeRems(state="application.state/approved")
+    step = intake.Intake(engine, rems=fake)
+    step.advance(NOW)
+    version_two(engine, node_keys, first)
+    step.advance(NOW + timedelta(seconds=intake.REMS_POLL_SECONDS))
+    assert len(fake.applied) == 2
+    assert fake.summary.startswith("st-01 v2: Read counts\n")
+    assert fake.summary.endswith(
+        "\nStill open for this member: 7 (v1, approved). Close them when approving this one.")
+
+
+@pytest.mark.parametrize("state", ["application.state/closed", "application.state/rejected",
+                                   "application.state/revoked", "application.state/draft"])
+def test_an_older_application_rems_ended_or_left_a_draft_is_not_listed(node, state):
+    engine, node_keys = node
+    first = ready(engine, node_keys)
+    fake = FakeRems(state=state)
+    step = intake.Intake(engine, rems=fake)
+    step.advance(NOW)
+    version_two(engine, node_keys, first)
+    step.advance(NOW + timedelta(seconds=intake.REMS_POLL_SECONDS))
+    assert len(fake.applied) == 2 and "Still open" not in fake.summary
+
+
+def test_only_the_members_own_older_applications_are_listed(node):
+    engine, node_keys = node
+    first = ready(engine, node_keys)
+    accepted(engine, first, BRUNO)
+    second = version_two(engine, node_keys, first)
+    with db.writing(engine) as session:
+        for member, app_id in (("m-01", 7), ("m-02", 8)):
+            row = repo.acceptance_of(session, first.id, member)
+            row.rems_application_id, row.rems_state = app_id, "application.state/submitted"
+        row = repo.acceptance_of(session, second.id, "m-01")
+        row.rems_application_id, row.rems_state = 9, "application.state/submitted"
+    with db.reading(engine) as session:
+        assert repo.open_applications_before(session, second, "m-01") == [
+            (1, 7, "application.state/submitted")]
+        assert repo.open_applications_before(session, second, "m-02") == [
+            (1, 8, "application.state/submitted")]
+        assert repo.open_applications_before(session, first, "m-01") == []
+
+
+def test_an_older_application_whose_state_was_never_read_is_listed_as_such(node):
+    engine, node_keys = node
+    first = ready(engine, node_keys)
+    second = version_two(engine, node_keys, first)
+    with db.writing(engine) as session:
+        repo.acceptance_of(session, first.id, "m-01").rems_application_id = 7
+    with db.reading(engine) as session:
+        older = repo.open_applications_before(session, second, "m-01")
+    assert older == [(1, 7, None)]
+    assert "7 (v1, state not read)" in intake.dac_note(second, older)
