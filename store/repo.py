@@ -996,6 +996,7 @@ def ended_for_good(session, version_ids):
 REMS_FINAL = ("application.state/rejected", "application.state/closed",
               "application.state/revoked")
 """An approved application is still read: REMS can close or revoke it later."""
+REMS_DRAFT = "application.state/draft"
 
 
 def unchecked_member_keys(session):
@@ -1035,6 +1036,24 @@ def acceptances(session, study_version_id=None):
 def acceptances_for_rems(session):
     """Acceptances whose application is not filed yet, or not decided yet."""
     return [row for row in acceptances(session) if row.rems_state not in REMS_FINAL]
+
+
+def open_applications_before(session, version, member):
+    """The member's REMS applications for older versions of the study still open there.
+
+    Newest first, as (version, application id, state). The DAC closes them by hand
+    when it approves this version; the node never does (SPEC.md, 6.8.3). A draft
+    is left out: it grants nothing, and the DAC cannot close it.
+    """
+    found = []
+    for older in study_versions(session, version.study_id):
+        if older.version >= version.version:
+            continue
+        row = acceptance_of(session, older.id, member)
+        if (row is not None and row.rems_application_id is not None
+                and row.rems_state not in REMS_FINAL + (REMS_DRAFT,)):
+            found.append((older.version, row.rems_application_id, row.rems_state))
+    return found
 
 
 def rems_approved(session, version):

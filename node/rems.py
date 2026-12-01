@@ -4,8 +4,10 @@ The node's API key belongs to a bot user and may only apply and read (REMS's
 `api-key allow` list). Every call names the user it acts as, so an application
 is the member's own. Nothing here approves: the DAC decides in REMS.
 
-The REMS form needs a text field `biochef-study` (the study digest, then a
-summary) and an attachment field `biochef-study-json` (the signed study, as .txt).
+The REMS form needs a text field `biochef-study` (the study digest, then a note
+for the DAC: the study, when it ends, and the member's older applications still
+open, which the DAC closes) and an attachment field `biochef-study-json` (the
+signed study, as .txt).
 
 Licenses: a member is bound only by terms they saw. An acceptance will name the
 licenses it accepts once the editor shows them; until then the node accepts none

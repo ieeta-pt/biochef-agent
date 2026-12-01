@@ -203,9 +203,11 @@ class Intake:
                 token = repo.current_token(session, version.id, row.member)
                 values = [getattr(repo.dataset_binding(session, d), "visa_value", None)
                           for d in version.datasets]
+                older = (repo.open_applications_before(session, version, row.member)
+                         if row.rems_application_id is None else [])
                 due.append((row.study_version_id, row.member, row.rems_application_id,
-                            key, version, token, values))
-        for version_id, member, app_id, key, version, token, values in due:
+                            key, version, token, values, older))
+        for version_id, member, app_id, key, version, token, values, older in due:
             try:
                 if app_id is None:
                     # Filed only for a member whose identity and token checked out,
@@ -214,10 +216,8 @@ class Intake:
                             or token.state != "active" or None in values):
                         continue
                     self.rems.ensure_user(key.ls_aai_id, key.display_name, None)
-                    app_id = self.rems.apply(
-                        key.ls_aai_id, values, version.digest,
-                        f"{version.study_id} v{version.version}: {version.goal[:200]}",
-                        dac_view(version))
+                    app_id = self.rems.apply(key.ls_aai_id, values, version.digest,
+                                             dac_note(version, older), dac_view(version))
                     # Kept at once, so a failed read of its state below does not file
                     # or audit it again.
                     with db.writing(self.bind) as session:
@@ -234,6 +234,26 @@ class Intake:
                 row = repo.acceptance_of(session, version_id, member)
                 row.rems_application_id, row.rems_state, row.rems_checked_at = (
                     app_id, state, now)
+
+
+def dac_note(version, older):
+    """The application's text after the study digest: what the DAC reads in REMS.
+
+    The node never closes an application. The DAC closes the member's older ones
+    when it approves this version, and ends the entitlement at the study's
+    `ends_at` (SPEC.md, 6.8.3). `older` is what `repo.open_applications_before`
+    found when the application was filed.
+    """
+    lines = [f"{version.study_id} v{version.version}: {version.goal[:200]}"]
+    if version.ends_at is not None:
+        lines.append(f"The study ends {version.ends_at:%Y-%m-%dT%H:%M:%SZ}: "
+                     "set the entitlement's end to it when approving.")
+    if older:
+        listed = ", ".join(f"{app_id} (v{number}, {(state or 'state not read').rsplit('/')[-1]})"
+                           for number, app_id, state in older)
+        lines.append(f"Still open for this member: {listed}. "
+                     "Close them when approving this one.")
+    return "\n".join(lines)
 
 
 def dac_view(version):
