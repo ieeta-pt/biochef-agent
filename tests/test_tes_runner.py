@@ -522,7 +522,7 @@ def test_the_step_runs_in_the_tool_locale(tmp_path):
     script = (tes.WRAPPER.replace("/in/.", f"{tmp_path}/in/.")
               .replace("/out", f"{tmp_path}/out"))
     subprocess.run(["bash", "-c", script, "biochef-step",
-                    'printf "%s %s" "$LC_ALL" "$(printf é | wc -m)" > locale.txt'],
+                    'printf "%s %s" "$LC_ALL" "$(printf é | wc -m | tr -d " ")" > locale.txt'],
                    check=True, env={**os.environ, "LC_ALL": "C"})
     assert (tmp_path / "out" / "locale.txt").read_text() == f"{TOOL_LOCALE} 1"
     assert "export LC_ALL=C\n" in tes.WRAPPER
