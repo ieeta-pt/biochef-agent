@@ -333,8 +333,8 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
 | `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and renewing the tokens they seal to this node |
 | `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those tokens |
-| `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name and reads the DAC's decision there |
-| `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key, limited to applying and reading; required with `BIOCHEF_REMS_URL`, never in the environment |
+| `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name, once per study version, and reads the DAC's decision there. A rejected or closed application is final for that version: the way back is a new version |
+| `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key. Its bot user has the user-owner role, to create each member's REMS user, so it can also change users; its allow list covers applying, reading and creating users, never approving or closing. Required with `BIOCHEF_REMS_URL`, never in the environment |
 | `BIOCHEF_REMS_BOT_USER` | | the REMS user that key belongs to; required with `BIOCHEF_REMS_URL` |
 | `BIOCHEF_REMS_ACCEPT_LICENSES` | `false` | `true` accepts every REMS license of an application in the member's name, **for test setups only**: nobody showed the member those terms. Off, an application with licenses stays a draft that the member finishes in REMS |
 | `BIOCHEF_UI_HOST` | `127.0.0.1` | interface the UI binds to |
