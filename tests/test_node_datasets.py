@@ -11,7 +11,7 @@ from node.datasets import BindingError
 from node.keys import generate
 from store import db, repo
 from store.errors import Conflict
-from store.states import BindingSource, SubjectType
+from store.states import Action, BindingSource, SubjectType
 from tests.store_support import add_version, fresh_database
 
 KEYS = generate()
@@ -202,8 +202,8 @@ def test_the_config_wins_over_the_page_and_says_so(engine, root):
                          "config": "location cohort, no visa value",
                          "bound_by": "j.silva"}]
     assert binding(engine).source == "config"
-    assert about(engine)[0].action == "unbind"
-    assert about(engine)[0].user == "config file"
+    assert [(row.action, row.user) for row in about(engine)[:2]] == [
+        ("bind", "config file"), ("unbind", "config file")]
 
 
 def test_a_config_binding_that_left_the_file_goes(engine):
@@ -218,10 +218,18 @@ def test_a_page_binding_the_file_does_not_cover_stays(engine, root):
     assert binding(engine).source == "page"
 
 
-def test_syncing_twice_changes_nothing(engine):
+def trail(tmp_path):
+    return [row for row in audit.read(str(tmp_path / "audit.jsonl"))
+            if row["event"] == decisions.EVENT_DECISION]
+
+
+def test_syncing_twice_changes_nothing(engine, tmp_path):
     sync(engine, {"EGAD1": "cohort"})
+    decided, events, bound_at = about(engine), trail(tmp_path), binding(engine).bound_at
     assert sync(engine, {"EGAD1": "cohort"}) == []
-    assert about(engine) == []
+    assert [row.id for row in about(engine)] == [row.id for row in decided]
+    assert trail(tmp_path) == events
+    assert binding(engine).bound_at == bound_at
 
 
 def test_syncing_stores_the_visa_value(engine):
@@ -246,6 +254,105 @@ def test_a_visa_value_alone_is_enough_for_the_config_to_replace_the_page(engine,
 def test_the_page_agreeing_with_the_file_loses_nothing(engine, root):
     page_bind(engine, root, "cohort", visa_value=VALUE)
     assert sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)}) == []
+
+
+# What the config file changes is signed, as the page's changes are (#151)
+
+
+def test_a_new_config_binding_is_signed(engine):
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    [decided] = about(engine)
+    assert (decided.action, decided.user) == ("bind", "config file")
+    assert decided.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert decided.reason == f"added by the config file: location cohort, visa value {VALUE}"
+
+
+def test_a_changed_visa_value_is_signed_with_both_values(engine):
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    sync(engine, {"EGAD1": datasets.Entry("cohort", OTHER_VALUE)})
+    latest = about(engine)[0]
+    assert (latest.action, latest.user) == ("bind", "config file")
+    assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE)
+    assert latest.reason == (f"changed in the config file: was location cohort, visa "
+                             f"value {VALUE}, now location cohort, visa value "
+                             f"{OTHER_VALUE}")
+
+
+def test_a_changed_location_is_signed_with_both_values(engine):
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    sync(engine, {"EGAD1": datasets.Entry("other", VALUE)})
+    latest = about(engine)[0]
+    assert latest.action == "bind"
+    assert latest.subject_hash == datasets.binding_hash("other", VALUE)
+    assert latest.reason == (f"changed in the config file: was location cohort, visa "
+                             f"value {VALUE}, now location other, visa value {VALUE}")
+    assert binding(engine).location == "other"
+
+
+def test_a_binding_that_left_the_file_is_unbound_with_what_went(engine):
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    sync(engine, {})
+    latest = about(engine)[0]
+    assert (latest.action, latest.user) == ("unbind", "config file")
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert latest.reason == f"left the config file: was location cohort, visa value {VALUE}"
+    assert binding(engine) is None
+
+
+def test_a_config_binding_stored_without_a_decision_gets_one_once(engine):
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.CONFIG,
+                          type=datasets.LOCALPATH, location="cohort", visa_value=VALUE,
+                          bound_by=datasets.CONFIG_USER)
+    bound_at = binding(engine).bound_at
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    [decided] = about(engine)
+    assert (decided.action, decided.user) == ("bind", "config file")
+    assert decided.subject_hash == datasets.binding_hash("cohort", VALUE)
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    assert len(about(engine)) == 1
+    assert binding(engine).bound_at == bound_at
+
+
+def test_a_config_binding_its_latest_bind_does_not_describe_gets_one(engine):
+    """Only a bind of these very values vouches for the row."""
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    with db.writing(engine) as session:
+        repo.dataset_binding(session, "EGAD1").visa_value = OTHER_VALUE
+    sync(engine, {"EGAD1": datasets.Entry("cohort", OTHER_VALUE)})
+    latest = about(engine)[0]
+    assert latest.action == "bind"
+    assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE)
+
+
+def test_a_config_binding_whose_latest_decision_is_an_unbind_gets_a_bind(engine):
+    config_bound_without_decision(engine)
+    with db.writing(engine) as session:
+        datasets._signed(session, KEYS, NODE, Action.UNBIND, "EGAD1",
+                         "cohort", VALUE, datasets.CONFIG_USER, repo.utcnow())
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    assert [row.action for row in about(engine)] == ["bind", "unbind"]
+
+
+def test_a_page_binding_the_file_changes_is_unbound_then_bound(engine, root):
+    page_bind(engine, root, "other")
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    bind, unbind = about(engine)[:2]
+    assert (unbind.action, unbind.subject_hash) == (
+        "unbind", datasets.binding_hash("other", None))
+    assert (bind.action, bind.user, bind.subject_hash) == (
+        "bind", "config file", datasets.binding_hash("cohort", VALUE))
+    assert unbind.id < bind.id
+
+
+def test_a_page_binding_the_file_agrees_with_changes_hands(engine, root):
+    page_bind(engine, root, "cohort", visa_value=VALUE)
+    assert sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)}) == []
+    latest = about(engine)[0]
+    assert (latest.action, latest.user) == ("bind", "config file")
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert (binding(engine).source, binding(engine).bound_by) == ("config", "config file")
+    assert len(about(engine)) == 2
 
 
 # From the page
@@ -380,7 +487,7 @@ def snapshot(engine):
         rows = []
         for row in repo.dataset_bindings(session):
             rows.append((row.dataset_id, row.source, row.location, row.visa_value,
-                         row.bound_by))
+                         row.bound_by, row.bound_at))
         for dataset in ("EGAA1", "EGAD1"):
             rows += [(row.id, row.action, row.user) for row in
                      repo.decisions_about(session, SubjectType.DATASET_BINDING,
@@ -426,3 +533,74 @@ def test_a_refused_sync_caught_and_committed_changes_nothing(engine, root,
     caught_and_committed(engine, lambda session: datasets.sync(
         session, KEYS, NODE, {"EGAD1": datasets.Entry("cohort")}))
     assert snapshot(engine) == before
+
+
+def page_bound_without_decision(engine, location, visa_value=None):
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.PAGE,
+                          type=datasets.LOCALPATH, location=location,
+                          visa_value=visa_value, bound_by="j.silva")
+
+
+def config_bound_without_decision(engine):
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.CONFIG,
+                          type=datasets.LOCALPATH, location="cohort", visa_value=VALUE,
+                          bound_by=datasets.CONFIG_USER)
+
+
+@pytest.mark.parametrize("before,entries", [
+    (None, {"EGAD1": datasets.Entry("cohort", VALUE)}),
+    ("config", {"EGAD1": datasets.Entry("cohort", OTHER_VALUE)}),
+    ("config", {"EGAD1": datasets.Entry("other", VALUE)}),
+    ("config", {}),
+    ("unvouched", {"EGAD1": datasets.Entry("cohort", VALUE)}),
+    ("page-other", {"EGAD1": datasets.Entry("cohort", VALUE)}),
+    ("page-same", {"EGAD1": datasets.Entry("cohort", VALUE)}),
+], ids=["added", "visa-value", "location", "left", "unvouched", "page-replaced",
+        "page-taken"])
+def test_a_sync_refused_before_signing_changes_nothing(engine, root, monkeypatch,
+                                                       before, entries):
+    if before == "config":
+        sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    elif before == "unvouched":
+        config_bound_without_decision(engine)
+    elif before == "page-other":
+        page_bound_without_decision(engine, "other")
+    elif before == "page-same":
+        page_bound_without_decision(engine, "cohort", VALUE)
+    snapshot_before = snapshot(engine)
+    monkeypatch.delenv("BIOCHEF_AUDIT_LOG")
+    caught_and_committed(engine, lambda session: datasets.sync(
+        session, KEYS, NODE, entries))
+    assert snapshot(engine) == snapshot_before
+
+
+@pytest.mark.parametrize("refused,before,entries", [
+    ("unbind", "config", {}),
+    ("unbind", "page-other", {"EGAD1": datasets.Entry("cohort", VALUE)}),
+    ("bind", "page-other", {"EGAD1": datasets.Entry("cohort", VALUE)}),
+    ("bind", "unvouched", {"EGAD1": datasets.Entry("cohort", VALUE)}),
+])
+def test_the_sync_asks_before_it_signs(engine, root, monkeypatch, refused, before,
+                                       entries):
+    """Each decision the sync needs is checked first, so a refusal of any one of
+    them leaves the store as it was (rule 6.2.10)."""
+    if before == "config":
+        sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    elif before == "unvouched":
+        config_bound_without_decision(engine)
+    else:
+        page_bound_without_decision(engine, "other")
+    snapshot_before = snapshot(engine)
+    check = decisions.check
+
+    def refusing(**fields):
+        if fields["action"].value == refused:
+            raise decisions.DecisionError("refused")
+        return check(**fields)
+
+    monkeypatch.setattr(decisions, "check", refusing)
+    caught_and_committed(engine, lambda session: datasets.sync(
+        session, KEYS, NODE, entries))
+    assert snapshot(engine) == snapshot_before
