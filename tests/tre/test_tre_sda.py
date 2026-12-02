@@ -11,7 +11,7 @@ import pytest
 
 from node import rems
 from node.sda import SdaSource
-from tests.tre.sim import SIM
+from tests.tre.sim import setting, sim
 from workspace import Workspace
 
 pytestmark = pytest.mark.tre
@@ -21,12 +21,12 @@ ANA = "ana@example.org"
 
 
 def _key(name):
-    with open(os.path.join(SIM, "local-agent", name)) as handle:
+    with open(os.path.join(sim(), "local-agent", name)) as handle:
         return handle.read().strip()
 
 
 def test_an_approved_member_stages_the_demo_reads(mock_login, tmp_path):
-    url = os.getenv("BIOCHEF_TRE_REMS_URL", "https://rems.adele.test")
+    url = setting("BIOCHEF_TRE_REMS_URL")
     # A test setup: the sim's workflow has a license, which nobody shows Ana here.
     bot = rems.Client(url, _key("rems-api-key"), "bot-biochef-agent", accept_licenses=True)
     dac = rems.Client(url, _key("dac-api-key"), "dac@example.org")
@@ -35,8 +35,7 @@ def test_an_approved_member_stages_the_demo_reads(mock_login, tmp_path):
               {"application-id": app_id, "comment": "tre test"})
     try:
         token = mock_login.login(ANA)["access_token"]
-        source = SdaSource(os.getenv("BIOCHEF_TRE_SDA_URL", "http://download:8443"),
-                           insecure_http=True)
+        source = SdaSource(setting("BIOCHEF_TRE_SDA_URL"), insecure_http=True)
         assert source.stage(Workspace(str(tmp_path)), DATASET, token) == ["demo-reads.fastq"]
         assert (tmp_path / "demo-reads.fastq").read_text().startswith("@read0\n")
     finally:

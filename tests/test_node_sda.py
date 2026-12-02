@@ -1,6 +1,7 @@
 """node/sda.py against a stubbed archive download service."""
 
 import hashlib
+import http.client
 import io
 import json
 
@@ -9,6 +10,7 @@ import pytest
 import datasource
 from datasource import DataSourceError
 from node.sda import ArchiveUnavailable, SdaSource
+from tests.redirect_support import redirecting
 from workspace import Workspace
 
 READS = b"@read0\nACGT\n+\nIIII\n"
@@ -94,3 +96,73 @@ def test_plain_http_needs_the_explicit_flag():
 
 def test_the_open_runs_api_cannot_reach_it():
     assert "sda" not in datasource.PROVIDERS
+
+
+class _Breaks:
+    """A body that sends `good` bytes, then fails as a connection does."""
+
+    def __init__(self, good, failure):
+        self._good, self._failure = io.BytesIO(good), failure
+
+    def read(self, amount=-1):
+        chunk = self._good.read(amount)
+        if chunk:
+            return chunk
+        raise self._failure
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def _file_body(body):
+    def open_url(url, token):
+        if url.endswith("/files"):
+            return io.BytesIO(json.dumps(LISTED).encode())
+        return body
+    return SdaSource("https://sda.test", open_url=open_url)
+
+
+@pytest.mark.parametrize("body", [
+    _Breaks(READS[:5], ConnectionResetError("reset by peer")),
+    _Breaks(READS[:5], TimeoutError("timed out")),
+    _Breaks(READS[:5], http.client.IncompleteRead(READS[:5], len(READS) - 5)),
+    io.BytesIO(READS[:5]),                              # ended early, without an error
+], ids=["reset", "timeout", "incomplete read", "short body"])
+def test_a_body_cut_off_is_an_outage_and_leaves_nothing(ws, tmp_path, body):
+    with pytest.raises(ArchiveUnavailable) as raised:
+        _file_body(body).stage(ws, "urn:biochef:demo-reads", "at-SECRET")
+    assert "SECRET" not in str(raised.value)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_bytes_past_the_size_stop_the_read_at_once(ws):
+    reads = []
+
+    class Endless:
+        def read(self, amount=-1):
+            reads.append(amount)
+            return b"x" * 4096 if len(reads) < 100 else b""
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    with pytest.raises(DataSourceError, match="more bytes"):
+        _file_body(Endless()).stage(ws, "urn:biochef:demo-reads", "at")
+    assert len(reads) == 1
+
+
+def test_a_redirect_is_not_followed_with_the_token():
+    import urllib.error
+
+    from node import sda
+
+    with redirecting() as (url, reached):
+        with pytest.raises(urllib.error.HTTPError) as raised:
+            sda._open(url, "at-SECRET")
+    assert raised.value.code == 302 and reached == []

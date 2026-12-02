@@ -174,6 +174,8 @@ CONSEQUENCES = {
     ("BIOCHEF_REMS_ACCEPT_LICENSES", "true"):
         "REMS licenses are accepted in each member's name, terms they may never "
         "have seen",
+    ("BIOCHEF_SDA_INSECURE_HTTP", "true"):
+        "members' access tokens go to the archive in plain HTTP",
 }
 
 

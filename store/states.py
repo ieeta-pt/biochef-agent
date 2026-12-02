@@ -161,7 +161,7 @@ class BindingSource(str, Enum):
 class TokenState(str, Enum):
     """A member's LS Login token at this node (SPEC.md, section 6.8)."""
 
-    NEW = "new"            # sealed, as received: not opened or renewed yet
+    NEW = "new"            # its member not checked yet: as received, or renewed once
     ACTIVE = "active"      # renewed once, its sub checked, held encrypted to the node
     REJECTED = "rejected"  # LS Login refused it: revoked, or renewed elsewhere
     REVOKED = "revoked"    # revoked by the node: past ends_at, or replaced

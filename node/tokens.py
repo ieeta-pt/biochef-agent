@@ -10,6 +10,12 @@ are single-flight: one lock per token in this process (only the API process
 renews), and a `claimed_at` mark in the database so that a renewal cut short by
 a crash shows up later. Access tokens stay in memory.
 
+Once LS Login has answered a renewal, the token renewed may be spent, so the
+rotated one is stored before anything about it is checked. If the check cannot be
+done now (LS Login's keys or UserInfo unreachable), the stored token is renewed
+again on the next try; if it fails (an ID token that does not verify, another
+`sub`), the rotated token is revoked and the member's token is rejected.
+
 A token LS Login refuses was revoked, or a copy was renewed somewhere else. It
 is marked rejected, audited, and the member's requests fail check 10 until they
 send a new acceptance.
@@ -48,7 +54,7 @@ CLAIM_SECONDS = 120
 """A claim older than this belongs to a renewal that never finished."""
 
 ACCESS_MARGIN = 60
-"""An access token is reused until this many seconds before it expires."""
+"""By default an access token is reused until this many seconds before it expires."""
 
 
 class NoToken(Exception):
@@ -94,9 +100,14 @@ def _identity_from(session, row, claims):
     return True
 
 
-def _open(keys, state, stored, expected):
-    """The refresh token as text. A sealed one is checked against its hash first."""
-    if stored is None or (state == TokenState.NEW.value and sealed_hash(stored) != expected):
+def _open(keys, state, stored, expected, renewed_at):
+    """The refresh token as text. The token as received is checked against its hash.
+
+    A new token that was renewed once already holds the rotated token, encrypted
+    here, while its member is not checked yet: it has no hash to match.
+    """
+    as_received = state == TokenState.NEW.value and renewed_at is None
+    if stored is None or (as_received and sealed_hash(stored) != expected):
         raise NoToken("the stored token does not match its hash")
     try:
         return age.decrypt(keys, stored).decode()
@@ -130,22 +141,26 @@ class Vault:
             session, study_version_id=study_version_id, member=member, ls_aai_id=ls_aai_id,
             sealed_hash=expected_hash, sealed=sealed, ends_at=ends_at, now=now)
 
-    def access_for(self, study_version_id, member, now=None):
-        """A fresh access token for the member. NoToken, or lslogin.Unavailable to retry."""
+    def access_for(self, study_version_id, member, now=None, *, valid_for=ACCESS_MARGIN):
+        """An access token for the member with at least `valid_for` seconds left.
+
+        One held in memory is reused while it has that long; otherwise the refresh
+        token is renewed. NoToken, or lslogin.Unavailable to retry.
+        """
         with db.reading(self.bind) as session:
             row = repo.current_token(session, study_version_id, member)
         if row is None:
             raise NoToken(f"{member} has no token for this study version")
-        return self._renew(row.id, now or repo.utcnow())
+        return self._renew(row.id, now or repo.utcnow(), valid_for=valid_for)
 
     def _lock(self, token_id):
         with self._guard:
             return self._locks.setdefault(token_id, threading.Lock())
 
-    def _renew(self, token_id, now):
+    def _renew(self, token_id, now, valid_for=ACCESS_MARGIN):
         with self._lock(token_id):
             cached = self._access.get(token_id)
-            if cached and cached[1] > time.monotonic():
+            if cached and cached[1] - time.monotonic() >= valid_for:
                 return cached[0]
             with db.writing(self.bind) as session:
                 row = repo.get_member_token(session, token_id)
@@ -157,13 +172,14 @@ class Vault:
                 row.claimed_at = now
                 ls_aai_id, member = row.ls_aai_id, row.member
                 state, stored, expected = row.state, row.token, row.sealed_hash
+                renewed_at = row.renewed_at
             try:
-                refresh_token = _open(self.keys, state, stored, expected)
+                refresh_token = _open(self.keys, state, stored, expected, renewed_at)
             except NoToken:
                 self._reject(token_id, member, "cannot_open", now)
                 raise
             try:
-                grant = self.client.refresh(refresh_token)
+                rotation = self.client.rotate(refresh_token)
             except lslogin.TokenRejected as refused:
                 code = "renewal_interrupted" if interrupted else str(refused)
                 self._reject(token_id, member, code, now)
@@ -171,26 +187,45 @@ class Vault:
             except lslogin.Unavailable:
                 self._unclaim(token_id)
                 raise
+            # The token renewed may be spent from here on: keep the rotated one first.
+            self._keep(token_id, rotation.refresh_token, now)
+            try:
+                grant = self.client.identify(rotation)
+            except lslogin.TokenRejected as refused:
+                self._give_back(rotation.refresh_token)
+                self._reject(token_id, member, str(refused), now)
+                raise NoToken(f"LS Login's answer for {member}'s token does not verify") from None
+            # lslogin.Unavailable goes up as it is: the kept token is tried again.
             if grant.sub != ls_aai_id:
-                try:
-                    self.client.revoke(grant.refresh_token)
-                except lslogin.Unavailable:
-                    pass
+                self._give_back(grant.refresh_token)
                 self._reject(token_id, member, "wrong_member", now)
                 raise NoToken(f"{member}'s token belongs to someone else")
             with db.writing(self.bind) as session:
                 row = repo.get_member_token(session, token_id)
-                row.token = age.encrypt(age.recipient(self.keys), grant.refresh_token.encode())
                 first = row.state == TokenState.NEW.value
                 row.state = TokenState.ACTIVE.value
-                row.renewed_at, row.claimed_at, row.error = now, None, None
+                row.error = None
                 verified = first and _identity_from(session, row, grant.claims)
             if first:
                 audit.record(EVENT_ACTIVE, study_version_id=row.study_version_id,
                              member=member, identity_from_token=verified)
-            lifetime = (grant.expires_in or 300) - ACCESS_MARGIN
-            self._access[token_id] = (grant.access_token, time.monotonic() + max(lifetime, 0))
+            expires = time.monotonic() + (grant.expires_in or 300)
+            self._access[token_id] = (grant.access_token, expires)
             return grant.access_token
+
+    def _keep(self, token_id, refresh_token, now):
+        """Store the rotated refresh token, encrypted to this node, and end the claim."""
+        with db.writing(self.bind) as session:
+            row = repo.get_member_token(session, token_id)
+            row.token = age.encrypt(age.recipient(self.keys), refresh_token.encode())
+            row.renewed_at, row.claimed_at = now, None
+
+    def _give_back(self, refresh_token):
+        """Revoke a token this node will not keep. An outage leaves it to expire."""
+        try:
+            self.client.revoke(refresh_token)
+        except lslogin.Unavailable:
+            pass
 
     def _unclaim(self, token_id):
         with db.writing(self.bind) as session:
@@ -211,10 +246,11 @@ class Vault:
             with db.reading(self.bind) as session:
                 row = repo.get_member_token(session, token_id)
                 state, stored, expected = row.state, row.token, row.sealed_hash
+                renewed_at = row.renewed_at
             if state not in repo.LIVE_TOKENS:
                 return
             try:
-                self.client.revoke(_open(self.keys, state, stored, expected))
+                self.client.revoke(_open(self.keys, state, stored, expected, renewed_at))
             except NoToken:
                 pass    # nothing that opens is nothing LS Login could renew either
             self._access.pop(token_id, None)
