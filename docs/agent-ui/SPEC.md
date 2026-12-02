@@ -301,7 +301,7 @@ Repeats, in detail:
 - Only the same signed `job_request` is a repeat. The rows are not changed by anything else delivered under the id: a `replay` is refused with a signed decision, since the member signed it, and a delivery that fails checks 1 to 6 is only audited.
 - A repeat writes the audit event of check 7 and no new decision.
 
-**Blocked on the agent API**: `ieeta-pt/biochef-coordinator#6` fixes the shape of a request, a study version and the encrypted payload, but not the agent side. Until the agent API is in `biochef-coordinator`, build and test against fixtures in `tests/fixtures/federation/` that follow those models. The payload holds the workflow and no visas (6.8). Inputs follow a convention for now: each input node takes the dataset file named after it (`reads` takes `reads` or `reads.fastq`), or the only file when there is one input and one file.
+**Blocked on the agent API**: `ieeta-pt/biochef-coordinator#6` fixes the shape of a request, a study version and the encrypted payload, but not the agent side. Until the agent API is in `biochef-coordinator`, build and test against fixtures in `tests/fixtures/federation/` that follow those models. The payload holds the workflow and no visas (6.8). Inputs follow a convention for now: each input node takes the dataset file named after it (`reads` takes `reads` or `reads.fastq`). Anything else is refused, never guessed.
 
 ### 6.4 Run states
 
