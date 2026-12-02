@@ -94,8 +94,28 @@ def pytest_configure(config):
     )
 
 
+TRE_TESTS = Path(__file__).resolve().parent / "tre"
+
+
+def misplaced_tre_tests(items):
+    """The tests whose `tre` marker and folder disagree, by node id.
+
+    The `tre` tests are deselected in CI, so a stray marker on a unit test would
+    drop it from CI without a word, and an unmarked test under tests/tre/ would
+    reach for a TRE that CI does not have.
+    """
+    return [item.nodeid for item in items
+            if (TRE_TESTS in Path(item.path).resolve().parents)
+            != (item.get_closest_marker("tre") is not None)]
+
+
 def pytest_collection_modifyitems(config, items):
     """Deselect, not skip, the `tre` tests: CI fails on any skip."""
+    wrong = misplaced_tre_tests(items)
+    if wrong:
+        raise pytest.UsageError(
+            "every `tre` test lives under tests/tre/, and every test there is "
+            "marked `tre`: " + ", ".join(wrong))
     if os.getenv("BIOCHEF_TRE") == "1":
         return
     tre = [item for item in items if item.get_closest_marker("tre")]

@@ -9,14 +9,12 @@ import sys
 
 import pytest
 
-from tests.tre.sim import SIM
+from tests.tre.sim import sim
 
 
 @pytest.fixture
 def mock_login():
-    if not SIM:
-        pytest.fail("set BIOCHEF_TRE_SIM to the tre-simulation checkout")
-    sys.path.insert(0, os.path.join(SIM, "scripts"))
+    sys.path.insert(0, os.path.join(sim(), "scripts"))
     import mock_login
 
     return mock_login
