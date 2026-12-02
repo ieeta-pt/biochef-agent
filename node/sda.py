@@ -9,6 +9,7 @@ take bearer tokens. Only the node's request path calls it.
 """
 
 import hashlib
+import http.client
 import json
 import os
 import urllib.error
@@ -22,7 +23,8 @@ TIMEOUT = 30
 
 
 class ArchiveUnavailable(DataSourceError):
-    """The archive could not be reached, or failed on its side (5xx). Try again later.
+    """The archive could not be reached, failed on its side (5xx), or stopped sending
+    mid-file (a reset, a body cut short). Try again later.
 
     Any other failure is the archive's answer about this dataset or member.
     """
@@ -56,7 +58,12 @@ class _Checked:
         self.seen, self.digest = 0, hashlib.sha256()
 
     def read(self, amount=-1):
-        chunk = self._response.read(amount)
+        try:
+            chunk = self._response.read(amount)
+        except (OSError, http.client.IncompleteRead) as failure:
+            # The connection broke, not the file: the request waits for the next tick.
+            raise ArchiveUnavailable(f"the archive stopped mid-file: "
+                                     f"{type(failure).__name__}") from None
         self.seen += len(chunk)
         if self.seen > self._size:
             raise DataSourceError("the archive sent more bytes than the file's size")
@@ -127,9 +134,12 @@ class SdaSource:
             checked = _Checked(body, file.size)
             try:
                 ws.write_stream(staged, checked)
-                if checked.seen != file.size or checked.digest.hexdigest() != file.sha256:
+                if checked.seen < file.size:
+                    raise ArchiveUnavailable(f"the archive sent {name!r} short: "
+                                             f"{checked.seen} of {file.size} bytes")
+                if checked.digest.hexdigest() != file.sha256:
                     raise DataSourceError(f"{name!r} is not the file the archive lists: "
-                                          f"its size or SHA-256 differs")
+                                          f"its SHA-256 differs")
             except BaseException:
                 try:
                     os.unlink(os.path.join(ws.path, staged))

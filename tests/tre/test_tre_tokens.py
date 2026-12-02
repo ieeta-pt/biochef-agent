@@ -8,7 +8,7 @@ from node import age, identity, keys, lslogin, tokens
 from store import db, repo
 from tests.fixtures.federation import Member
 from tests.store_support import NOW, add_version, fresh_database
-from tests.tre.sim import ISSUER
+from tests.tre.sim import issuer
 
 pytestmark = pytest.mark.tre
 
@@ -18,7 +18,7 @@ def test_the_vault_renews_and_a_copy_renewed_elsewhere_rejects_it(mock_login, tm
     with db.writing(engine) as session:
         version = add_version(session, members=("ana",)).id
     node = keys.generate()
-    client = lslogin.Client(ISSUER, mock_login.CLIENT_ID)
+    client = lslogin.Client(issuer(), mock_login.CLIENT_ID)
     vault = tokens.Vault(engine, node, client)
     copy = mock_login.login("ana@example.org")["refresh_token"]
     sealed = age.encrypt(age.recipient(node), copy.encode())
@@ -54,7 +54,7 @@ def test_a_token_got_with_the_keys_nonce_verifies_the_member(mock_login, tmp_pat
         session.flush()
         repo.mark_identity_failed(session, version, "ana", identity.EXPIRED)
     node = keys.generate()
-    vault = tokens.Vault(engine, node, lslogin.Client(ISSUER, mock_login.CLIENT_ID))
+    vault = tokens.Vault(engine, node, lslogin.Client(issuer(), mock_login.CLIENT_ID))
     nonce = identity.member_keys_nonce(signing_key, result_key)
     sealed = age.encrypt(age.recipient(node),
                          mock_login.login("ana@example.org", nonce)["refresh_token"].encode())

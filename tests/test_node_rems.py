@@ -6,6 +6,7 @@ import json
 import pytest
 
 from node import rems
+from tests.redirect_support import redirecting
 
 URL = "https://rems.test"
 ANA = "ana@example.org"
@@ -183,3 +184,49 @@ def test_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("BIOCHEF_REMS_URL", "http://rems.test")
     with pytest.raises(ValueError, match="https"):
         rems.Client.from_settings()
+
+
+@pytest.mark.parametrize("state", ["application.state/rejected", "application.state/closed",
+                                   "application.state/revoked"])
+def test_the_dacs_no_is_final_for_the_digest(state):
+    # Filing again would undo a close the DAC made on purpose (SPEC 6.8.3).
+    fake = FakeRems(existing=[overview(7, state, NAME)])
+    assert client(fake, accept_licenses=True).apply(
+        ANA, ["urn:demo"], DIGEST, "st-01 v3", b"{}") == 7
+    assert [path for _, path, _, _ in fake.calls] == ["/my-applications"]
+
+
+@pytest.mark.parametrize("read", [
+    lambda c: c.application(ANA, 7),
+    lambda c: c.state(ANA, 7),
+])
+def test_an_application_is_read_as_the_member_never_as_the_bot(read):
+    # Check 10 takes the member's own application: the bot would see anyone's.
+    fake = FakeRems()
+    read(client(fake))
+    assert [(path, user) for _, path, user, _ in fake.calls] == [("/applications/7", ANA)]
+
+
+@pytest.mark.parametrize("status", [500, 502, 503])
+def test_a_server_error_is_unavailable_not_a_refusal(status):
+    def send(method, url, headers, data):
+        return status, b'{"success": false, "errors": [{"type": "t"}]}'
+
+    with pytest.raises(rems.Unavailable, match=str(status)):
+        client(send).state(ANA, 7)
+
+
+@pytest.mark.parametrize("content", ["", "\n", "  \n\n"])
+def test_an_empty_key_file_is_refused(tmp_path, content):
+    key = tmp_path / "key"
+    key.write_text(content)
+    key.chmod(0o600)
+    with pytest.raises(ValueError, match="empty"):
+        rems._read_key(str(key))
+
+
+def test_a_redirect_is_not_followed_with_the_key():
+    with redirecting() as (url, reached):
+        status, _ = client(FakeRems())._urlopen(
+            "GET", url, {"x-rems-api-key": "KEY-SECRET", "x-rems-user-id": ANA}, None)
+    assert status == 302 and reached == []

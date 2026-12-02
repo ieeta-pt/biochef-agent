@@ -9,6 +9,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 
 import passports
 from node import identity, lslogin
+from tests.redirect_support import redirecting
 
 ISSUER = "https://login.test/oidc/"
 CLIENT = "biochef-editor"
@@ -32,11 +33,11 @@ def id_token(key, **claims):
     return jwt.encode(body, pem, algorithm="RS256", headers={"kid": "k1"})
 
 
-def client(key, answer):
+def client(key, answer, keys_fetch=None):
     """A Client whose token and revocation endpoints answer with `answer(url, form)`."""
     jwk = jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key(), as_dict=True)
     keyset = passports.KeySet("https://login.test/oidc/jwk",
-                              fetch=lambda url: {"keys": [jwk | {"kid": "k1"}]})
+                              fetch=keys_fetch or (lambda url: {"keys": [jwk | {"kid": "k1"}]}))
     calls = []
 
     def post(url, form):
@@ -142,3 +143,108 @@ def test_endpoints_on_another_host_are_refused(key):
 def test_plain_http_is_refused():
     with pytest.raises(ValueError, match="https"):
         lslogin.Client("http://login.test/oidc/", CLIENT)
+
+
+# --------------------------------------------------------------------------
+# After the rotation: the new token is handed back before anything can fail
+
+
+def _rotated(key, **extra):
+    return lambda url, form: (200, {"access_token": "at", "refresh_token": NEW,
+                                    "id_token": id_token(key)} | extra)
+
+
+def _keys_down(error):
+    def fetch(url):
+        raise error
+    return fetch
+
+
+@pytest.mark.parametrize("error", [OSError("connection reset"),
+                                   ValueError("an HTML page where JSON was expected")])
+def test_keys_that_cannot_be_fetched_are_an_outage_not_a_bad_token(key, error):
+    c = client(key, _rotated(key), keys_fetch=_keys_down(error))
+    rotation = c.rotate(OLD)
+    assert rotation.refresh_token == NEW
+    with pytest.raises(lslogin.Unavailable, match="keys"):
+        c.identify(rotation)
+
+
+def test_keys_with_no_place_to_fetch_them_from_are_an_outage_too(key, monkeypatch):
+    def nowhere(issuer, *args, **kwargs):
+        raise OSError("discovery is down")
+
+    monkeypatch.setattr(passports, "jwks_url_for", nowhere)
+    c = client(key, _rotated(key))
+    c._verifier = identity.Verifier(ISSUER, CLIENT)
+    with pytest.raises(lslogin.Unavailable, match="keys"):
+        c.refresh(OLD)
+
+
+def test_an_id_token_signed_by_another_key_is_rejected(key):
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    c = client(key, lambda url, form: (200, {
+        "access_token": "at", "refresh_token": NEW, "id_token": id_token(other)}))
+    with pytest.raises(lslogin.TokenRejected, match="id_token_invalid"):
+        c.refresh(OLD)
+
+
+@pytest.mark.parametrize("body", [
+    {"refresh_token": NEW, "id_token": "x"},           # no access token
+    {"refresh_token": NEW, "access_token": ""},
+])
+def test_a_200_always_hands_back_the_rotated_token(key, body):
+    c = client(key, lambda url, form: (200, body))
+    rotation = c.rotate(OLD)
+    assert rotation.refresh_token == NEW and "SECRET" not in repr(rotation)
+    with pytest.raises(lslogin.Unavailable, match="no access token"):
+        c.identify(rotation)
+
+
+def test_userinfo_down_after_the_rotation_is_an_outage(key):
+    c = client(key, lambda url, form: (200, {"access_token": "at", "refresh_token": NEW}))
+
+    def down(url, token):
+        raise OSError("userinfo is down")
+
+    c._userinfo_fetch = down
+    rotation = c.rotate(OLD)
+    with pytest.raises(lslogin.Unavailable, match="UserInfo"):
+        c.identify(rotation)
+
+
+# --------------------------------------------------------------------------
+# Where the tokens may go, and what leaves in an error
+
+
+def test_a_redirect_is_not_followed_with_the_token():
+    with redirecting() as (url, reached):
+        status, body = lslogin._post(url, {"refresh_token": OLD})
+    assert (status, body, reached) == (302, {}, [])
+
+
+@pytest.mark.parametrize("name", ["token_endpoint", "revocation_endpoint"])
+def test_an_endpoint_over_plain_http_is_refused(key, name):
+    c = client(key, lambda url, form: (200, {}))
+    c._discovery_fetch = lambda url: DISCOVERY | {name: DISCOVERY[name].replace(
+        "https://", "http://")}
+    with pytest.raises(lslogin.Unavailable, match="no usable"):
+        c.refresh(OLD) if name == "token_endpoint" else c.revoke(OLD)
+    assert c.calls == []
+
+
+@pytest.mark.parametrize("body", [
+    {"error": "server_error", "error_description": f"failed for {OLD}"},
+    {"error": OLD},                                     # not an error code: never quoted
+])
+def test_an_outage_never_carries_the_body(key, body):
+    with pytest.raises(lslogin.Unavailable) as down:
+        client(key, lambda url, form: (500, body)).refresh(OLD)
+    assert "SECRET" not in str(down.value)
+
+
+@pytest.mark.parametrize("status", [400, 500, 503])
+def test_a_revocation_that_did_not_happen_is_unavailable(key, status):
+    c = client(key, lambda url, form: (status, {"error": "unsupported_token_type"}))
+    with pytest.raises(lslogin.Unavailable, match=str(status)):
+        c.revoke(OLD)
