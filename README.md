@@ -351,6 +351,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_AGENT_VERSION` | *(unset)* | what this deployment reports as its version at `/capacity`; `null` when unset |
 | `BIOCHEF_AUTH` | `none` | who may call it: `none` or `bearer` |
 | `BIOCHEF_AUTH_TOKEN` | | the shared token, required when `BIOCHEF_AUTH=bearer` |
+| `BIOCHEF_CORS_ORIGINS` | *(unset)* | browser origins allowed to call the agent, comma separated; unset sends no CORS headers |
 | `BIOCHEF_PASSPORT_ISSUER` | *(unset)* | the issuer whose passports are accepted, when `BIOCHEF_AUTH=passport` |
 | `BIOCHEF_PASSPORT_AUDIENCE` | *(required)* | the audience a passport must name; `any` to accept tokens minted for other services |
 | `BIOCHEF_PASSPORT_JWKS_URL` | *(discovered)* | override the issuer's published key set URL |
@@ -410,6 +411,19 @@ not identity -- every holder is the same caller -- but it is the difference
 between an open endpoint and a closed one. Selecting `bearer` without a token
 stops the service from starting rather than letting it run with a token nobody
 has to guess.
+
+`BIOCHEF_CORS_ORIGINS` lets a page on another origin — the editor — read the
+agent's responses. It is unset by default, which sends no CORS headers. Name
+each origin exactly as a browser sends it, `scheme://host[:port]` with no path
+or trailing slash; `*` and anything else that is not an origin stop the service
+from starting. Without it, a browser calling `/convert` still sends the request
+and the agent still runs the workflow — only the response is withheld from the
+page. CORS is not access control: a request from an unlisted origin is still
+served, the browser only hides the reply. Who may run anything is decided by
+`BIOCHEF_AUTH`.
+Set `BIOCHEF_CORS_ORIGINS` only for the standalone stack, where the editor
+calls a local agent itself. A node in a TRE leaves it empty: there the editor
+talks only to the coordinator, never to an agent.
 
 **The audit trail records a caller only when the provider says its return names
 one.** Every provider has to declare that, and one that does not stops the
@@ -945,7 +959,7 @@ A binding names a folder and a run reads files: `node/datasets.file_in_binding` 
 
 ## Member identity
 
-A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID`, unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it.
+A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID` (its `aud`, and its `azp` when it has one or names several audiences), unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it.
 
 The token's nonce ties it to the member's keys. The agent builds the object `{"v": "biochef.member-keys.v1", "result_key": ..., "signing_key": ...}` from the keys the study version lists, serializes it with RFC 8785, and the nonce must be exactly the SHA-256 of those bytes in base64url without padding. `signing_key` is the public JWK with only `crv`, `kty`, `x` and `y`, the coordinates as 43 characters of base64url with their leading zeros, and `result_key` is the age recipient in lowercase. Keys in any other form are refused, not normalised. A member whose nonce does not match counts as not verified, with that reason shown on the page, and leaves no name. The test vector is in `tests/test_node_identity.py`.
 
