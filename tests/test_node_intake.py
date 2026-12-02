@@ -95,11 +95,22 @@ def test_a_signed_study_naming_this_nodes_key_is_stored(node):
     (lambda k: ANA.sign(study(keys.generate())), "another encryption key"),
     (lambda k: ANA.sign(study(k, nodes=[{"node": "ifb-fr", "encryption_key": "x"}])), "name"),
     (lambda k: ANA.sign(study(k, ends_at="2027-06-30T00:00:00")), "ends_at"),
-], ids=["not the proposer", "result-only proposer", "other key", "other node", "no zone"])
+    (lambda k: ANA.sign(study(k, result_recipients="all_members")), "result_recipients"),
+    (lambda k: ANA.sign(study(k, result_recipients=None)), "result_recipients"),
+], ids=["not the proposer", "result-only proposer", "other key", "other node", "no zone",
+        "all members", "null recipients"])
 def test_a_study_that_fails_a_check_is_not_stored(node, document, message):
     engine, node_keys = node
     with pytest.raises(intake.IntakeError, match=message):
         receive(engine, node_keys, document(node_keys))
+
+
+def test_a_study_without_result_recipients_is_for_the_submitter(node):
+    # The coordinator's default (biochef-coordinator#9 StudyVersion).
+    engine, node_keys = node
+    document = study(node_keys)
+    del document["result_recipients"]
+    assert receive(engine, node_keys, ANA.sign(document)).version == 1
 
 
 class FakeVault:
@@ -140,6 +151,28 @@ def test_an_acceptance_signed_by_someone_else_or_with_another_token_is_refused(n
     with db.writing(engine) as session, pytest.raises(intake.IntakeError, match="names"):
         intake.receive_acceptance(session, acceptance(row, BRUNO, b"t"), b"other",
                                   node=NODE, vault=FakeVault())
+
+
+def test_an_acceptance_of_another_digest_is_refused(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    vault, sealed = FakeVault(), b"age-sealed"
+    other = raw(ANA.sign({"study_id": "st-01", "version": 1, "digest": "sha256:" + "0" * 64,
+                          "member": ANA.member, "at": "2026-11-29T10:00:00Z",
+                          "sealed_tokens": {NODE: tokens.sealed_hash(sealed)}}))
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError, match="held here"):
+        intake.receive_acceptance(session, other, sealed, node=NODE, vault=vault)
+    assert row.digest != "sha256:" + "0" * 64 and vault.stored == []
+
+
+def test_an_acceptance_by_a_member_who_does_not_run_jobs_is_refused(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    results_only, vault, sealed = Member("m-03", "carla@example.org"), FakeVault(), b"s"
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError, match="runs jobs"):
+        intake.receive_acceptance(session, acceptance(row, results_only, sealed), sealed,
+                                  node=NODE, vault=vault)
+    assert vault.stored == []
 
 
 def test_the_licenses_an_acceptance_names_are_signed_with_it(node):
@@ -250,6 +283,28 @@ def test_the_tick_files_the_application_in_the_members_name_and_polls_it(node):
 def test_no_application_before_the_token_is_active(node):
     engine, node_keys = node
     ready(engine, node_keys, token_state="new")
+    fake = FakeRems()
+    intake.Intake(engine, rems=fake).advance(NOW)
+    assert fake.applied == []
+
+
+def test_no_application_for_a_member_whose_identity_is_not_verified(node):
+    engine, node_keys = node
+    row = ready(engine, node_keys)
+    with db.writing(engine) as session:
+        repo.mark_identity_failed(session, row.id, ANA.member, "expired")
+    fake = FakeRems()
+    intake.Intake(engine, rems=fake).advance(NOW)
+    assert fake.applied == []
+
+
+def test_no_application_while_a_dataset_has_no_visa_value(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="demo-reads", source=BindingSource.CONFIG,
+                          type="sda", location="urn:biochef:demo-reads", bound_by="config")
+    accepted(engine, row, ANA)
     fake = FakeRems()
     intake.Intake(engine, rems=fake).advance(NOW)
     assert fake.applied == []

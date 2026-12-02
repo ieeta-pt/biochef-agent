@@ -7,8 +7,9 @@
 
 Shapes are biochef-coordinator#9's. Each document is checked and stored, nothing
 more: the worker's tick opens tokens, files REMS applications and checks and runs
-requests. Delivering the same document again changes nothing; different bytes
-under the same name exit 1. No HTTP. This stands in for the coordinator client
+requests. Delivering the same document again changes nothing and says so;
+different bytes under the same name (a study version, an acceptance's time, a
+workflow's digest, a request_id) exit 1. No HTTP. This stands in for the coordinator client
 until that exists.
 
 FolderCoordinator is the other half: results go to BIOCHEF_COORDINATOR_OUTBOX_DIR
@@ -16,9 +17,11 @@ as files instead of to the coordinator.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from node import intake, keys as node_keys, requests, tokens
@@ -42,12 +45,21 @@ class FolderCoordinator:
 
     def post_result(self, partial):
         name = partial["statement"]["predicate"]["request_id"]
-        if not name or "/" in name or name.startswith("."):
+        if not isinstance(name, str) or not name or "/" in name or name.startswith("."):
             raise ValueError("a partial's request_id cannot name a file")
-        path = self.folder / f"{name}.json"
-        temporary = path.with_suffix(".part")
-        temporary.write_text(json.dumps(partial, indent=2, sort_keys=True))
-        os.replace(temporary, path)
+        # Written under a fresh name that mkstemp creates exclusively, so nothing
+        # already in the outbox (a link planted under a guessable name) is opened or
+        # followed. os.replace then swaps the directory entry, never a link's target.
+        handle, temporary = tempfile.mkstemp(dir=self.folder, prefix=f".{name}.",
+                                             suffix=".part")
+        try:
+            with os.fdopen(handle, "w") as out:
+                out.write(json.dumps(partial, indent=2, sort_keys=True))
+            os.replace(temporary, self.folder / f"{name}.json")
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(temporary)
+            raise
 
 
 def _canonical(path):
@@ -80,10 +92,12 @@ def deliver(kind, args, *, bind, keys, node, now=None):
             return f"workflow {row.digest} {row.state}"
         if kind == "request":
             raw = _canonical(args[0])
-            fields = json.loads(raw)["job_request"]
-            if repo.find_request(session, fields["request_id"]) is None:
-                requests.receive(session, raw, now=now)
-            return f"request {fields['request_id']} stored, checked on the next tick"
+            request_id = json.loads(raw)["job_request"]["request_id"]
+            held = repo.find_request(session, request_id) is not None
+            # Other bytes under a request_id already held are a Conflict: exit 1.
+            requests.receive(session, raw, now=now)
+            return (f"request {request_id} already stored" if held
+                    else f"request {request_id} stored, checked on the next tick")
     raise ValueError(kind)
 
 
