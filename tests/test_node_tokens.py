@@ -26,20 +26,34 @@ class FakeLsLogin:
         self.sub = sub
         self._numbers = itertools.count()
         self.gate = None
+        self.expires_in = 3600
+        self.identify_failure = None    # raised by identify, after the rotation
+        self.rotated_with = []
 
     def issue(self):
         token = f"rt-{next(self._numbers)}-SECRET"
         self.valid[token] = True
         return token
 
-    def refresh(self, token):
+    def rotate(self, token):
         if self.gate:
             self.gate.wait(5)
         self.refreshes += 1
+        self.rotated_with.append(token)
         if not self.valid.pop(token, False):
             raise lslogin.TokenRejected("invalid_token")
-        return lslogin.Grant(sub=self.sub, access_token=f"at-{self.refreshes}",
-                             refresh_token=self.issue(), expires_in=3600)
+        return lslogin.Rotation(refresh_token=self.issue(), access_token=f"at-{self.refreshes}",
+                                expires_in=self.expires_in)
+
+    def identify(self, rotation):
+        if self.identify_failure:
+            raise self.identify_failure
+        return lslogin.Grant(sub=self.sub, access_token=rotation.access_token,
+                             refresh_token=rotation.refresh_token,
+                             expires_in=rotation.expires_in)
+
+    def refresh(self, token):
+        return self.identify(self.rotate(token))
 
     def revoke(self, token):
         self.revoked.append(token)
@@ -156,7 +170,7 @@ def test_an_outage_keeps_the_token(node):
     def down(token):
         raise lslogin.Unavailable("down")
 
-    fake.refresh = down
+    fake.rotate = down
     with pytest.raises(lslogin.Unavailable):
         vault.access_for(version, "m-01", NOW)
     kept = row(engine, token_id)
@@ -313,6 +327,88 @@ def test_the_tokens_of_the_approved_version_stay_when_an_older_one_ends(node):
     assert row(engine, token_id).state == "active"
 
 
+def _held(made, engine, token_id):
+    return age.decrypt(made, row(engine, token_id).token).decode()
+
+
+@pytest.mark.parametrize("failure", [
+    lslogin.Unavailable("LS Login's keys could not be found"),
+    lslogin.Unavailable("LS Login UserInfo: URLError"),
+    lslogin.Unavailable("LS Login returned no access token"),
+], ids=["keys", "userinfo", "no access token"])
+def test_a_rotated_token_is_kept_when_it_cannot_be_checked_yet(node, failure):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    fake.identify_failure = failure
+    with pytest.raises(lslogin.Unavailable):
+        vault.access_for(version, "m-01", NOW)
+    kept = row(engine, token_id)
+    assert (kept.state, kept.claimed_at, kept.error) == ("new", None, None)
+    rotated = _held(made, engine, token_id)
+    assert rotated in fake.valid            # the token LS Login handed back, not the spent one
+    fake.identify_failure = None
+    assert vault.access_for(version, "m-01", NOW + timedelta(minutes=1)) == "at-2"
+    assert fake.rotated_with[-1] == rotated
+    assert row(engine, token_id).state == "active"
+
+
+def test_an_id_token_that_does_not_verify_gives_the_rotated_token_back(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    fake.identify_failure = lslogin.TokenRejected("id_token_invalid")
+    with pytest.raises(tokens.NoToken):
+        vault.access_for(version, "m-01", NOW)
+    rejected = row(engine, token_id)
+    assert (rejected.state, rejected.error, rejected.token) == ("rejected", "id_token_invalid", None)
+    assert fake.revoked and not fake.valid
+
+
+def test_a_renewal_under_way_elsewhere_is_waited_for(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    with db.writing(engine) as session:
+        repo.get_member_token(session, token_id).claimed_at = NOW - timedelta(
+            seconds=tokens.CLAIM_SECONDS - 1)
+    with pytest.raises(lslogin.Unavailable, match="being renewed"):
+        vault.access_for(version, "m-01", NOW)
+    assert fake.refreshes == 0
+    assert row(engine, token_id).claimed_at is not None
+
+
+def test_a_claim_past_its_time_is_taken_over(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    with db.writing(engine) as session:
+        repo.get_member_token(session, token_id).claimed_at = NOW - timedelta(
+            seconds=tokens.CLAIM_SECONDS)
+    assert vault.access_for(version, "m-01", NOW) == "at-1"
+    assert row(engine, token_id).state == "active"
+
+
+def test_a_sealed_token_that_does_not_match_its_hash_is_rejected(node):
+    engine, made, fake, version, vault = node
+    token_id = store(vault, version, seal(made, fake)[1])
+    with db.writing(engine) as session:
+        repo.get_member_token(session, token_id).token = age.encrypt(
+            age.recipient(made), fake.issue().encode())     # another token, same key
+    with pytest.raises(tokens.NoToken, match="hash"):
+        vault.access_for(version, "m-01", NOW)
+    assert row(engine, token_id).error == "cannot_open" and fake.refreshes == 0
+
+
+def test_an_access_token_is_reused_only_while_it_has_long_enough(node, monkeypatch):
+    engine, made, fake, version, vault = node
+    store(vault, version, seal(made, fake)[1])
+    clock = [1000.0]
+    monkeypatch.setattr(tokens.time, "monotonic", lambda: clock[0])
+    assert vault.access_for(version, "m-01", NOW) == "at-1"
+    clock[0] += 3600 - 200                  # 200 s left
+    assert vault.access_for(version, "m-01", NOW) == "at-1"
+    assert vault.access_for(version, "m-01", NOW, valid_for=300) == "at-2"
+    clock[0] += 3600 - 59                   # under the default margin
+    assert vault.access_for(version, "m-01", NOW) == "at-3"
+
+
 def test_the_renewal_interval_is_checked(monkeypatch):
     monkeypatch.setenv("BIOCHEF_TOKEN_RENEW_EVERY", str(31 * 24 * 3600))
     with pytest.raises(ValueError, match="31 days"):
@@ -329,8 +425,8 @@ class WithClaims(FakeLsLogin):
         super().__init__(sub=ANA_SUB)
         self.nonce = nonce
 
-    def refresh(self, token):
-        grant = super().refresh(token)
+    def identify(self, rotation):
+        grant = super().identify(rotation)
         return lslogin.Grant(sub=grant.sub, access_token=grant.access_token,
                              refresh_token=grant.refresh_token, expires_in=3600,
                              claims={"sub": ANA_SUB, "nonce": self.nonce, "name": "Ana"})
