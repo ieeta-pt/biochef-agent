@@ -975,10 +975,10 @@ def start_request_run(request_id, workflow, inputs, sources):
     """Start the run of an accepted request, from the worker's thread. Returns its id."""
     run = RUNS.create(caller=None, authenticated_by="node")
     run.request_id = request_id
-    future = asyncio.run_coroutine_threadsafe(
+    # The sources hold no token: an archive fetch asks the vault for one when it
+    # stages its file (node/request_path.RequestInputs).
+    asyncio.run_coroutine_threadsafe(
         _execute(run.run_id, json.dumps(workflow), inputs, sources=sources), API_LOOP)
-    # The member's access token lives in the source until the run is over.
-    future.add_done_callback(lambda _: [s.drop_token() for s in sources.values()])
     return run.run_id
 
 

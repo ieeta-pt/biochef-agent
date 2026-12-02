@@ -20,9 +20,10 @@ ONE_INPUT = {"nodes": [{"id": "reads", "type": "inputWorkflowNode"},
 
 class FakeVault:
     def __init__(self, token="at-SECRET"):
-        self.token = token
+        self.token, self.asked = token, []
 
-    def access_for(self, version_id, member, now=None):
+    def access_for(self, version_id, member, now=None, *, valid_for=tokens.ACCESS_MARGIN):
+        self.asked.append((member, valid_for))
         if self.token is None:
             raise tokens.NoToken("none")
         return self.token
@@ -172,27 +173,60 @@ def _approve_one_input(engine):  # noqa: F811
         repo.approve_workflow_version(session, row.id, now=NOW)
 
 
-def test_the_token_reaches_the_archive_and_nothing_else(tmp_path):
+class _Archive:
+    def __init__(self):
+        self.seen = []
+
+    def fetch(self, ws, name, file, token):
+        self.seen.append(token)
+        ws.write_bytes(name, b"reads")
+
+
+def test_the_token_is_asked_for_at_each_fetch_and_never_kept(tmp_path):
     from node.sda import SdaFile
     from workspace import Workspace
 
-    seen = []
-
-    class Archive:
-        def fetch(self, ws, name, file, token):
-            seen.append(token)
-            ws.write_bytes(name, b"reads")
-
-    source = request_path.RequestInputs(Archive(), "at-SECRET")
+    handed = iter(["at-1-SECRET", "at-2-SECRET"])
+    archive = _Archive()
+    source = request_path.RequestInputs(archive, lambda: next(handed))
+    assert archive.seen == [] and "SECRET" not in repr(vars(source))
     ws = Workspace(str(tmp_path))
     source.fetch(ws, "reads-out", ("sda", SdaFile("f1", "reads.fastq", 5, "x")))
-    assert seen == ["at-SECRET"]
+    source.fetch(ws, "ref-out", ("sda", SdaFile("f2", "ref.fa", 5, "x")))
+    assert archive.seen == ["at-1-SECRET", "at-2-SECRET"]
+    assert "SECRET" not in repr(vars(source))
     assert all(b"SECRET" not in p.read_bytes() for p in tmp_path.iterdir())
-    source.drop_token()
+
+
+@pytest.mark.parametrize("failure", [tokens.NoToken("revoked"),
+                                     request_path.lslogin.Unavailable("down")])
+def test_no_token_at_staging_fails_the_file_without_a_word_of_it(tmp_path, failure):
+    from node.sda import SdaFile
+    from workspace import Workspace
+
+    def none():
+        raise failure
+
+    archive = _Archive()
+    with pytest.raises(DataSourceError, match="no access token"):
+        request_path.RequestInputs(archive, none).fetch(
+            Workspace(str(tmp_path)), "reads-out", ("sda", SdaFile("f1", "r", 5, "x")))
+    assert archive.seen == []
+
+
+def test_the_run_asks_the_vault_with_the_staging_margin(engine, data):  # noqa: F811
+    deliver(engine)
+    vault = FakeVault()
+    step = path(engine, data, vault=vault)
+    step.tick(NOW)
+    source = step.started[0][3]["request"]
+    assert vault.asked == [("m-01", tokens.ACCESS_MARGIN)]     # the checks, at the tick
+    assert source._token_for() == "at-SECRET"
+    assert vault.asked[-1] == ("m-01", request_path.STAGING_MARGIN)
     assert "SECRET" not in repr(vars(source))
 
 
-def test_a_requests_run_carries_its_request_id_and_drops_the_token(monkeypatch):
+def test_a_requests_run_carries_its_request_id_and_no_token(monkeypatch):
     import asyncio
     import os
 
@@ -207,7 +241,7 @@ def test_a_requests_run_carries_its_request_id_and_drops_the_token(monkeypatch):
     loop = asyncio.new_event_loop()
     monkeypatch.setattr(main, "_execute", execute)
     monkeypatch.setattr(main, "API_LOOP", loop)
-    source = request_path.RequestInputs(None, "at-SECRET")
+    source = request_path.RequestInputs(None, lambda: "at-SECRET")
     try:
         run_id = main.start_request_run("req_1", {"nodes": []}, [], {"request": source})
         loop.run_until_complete(asyncio.sleep(0.05))
@@ -215,7 +249,7 @@ def test_a_requests_run_carries_its_request_id_and_drops_the_token(monkeypatch):
         loop.close()
     assert ran["run"].request_id == "req_1" and ran["run"].run_id == run_id
     assert not any("SECRET" in value for value in ran["env"].values())
-    assert source._token is None
+    assert "SECRET" not in repr(vars(source))
 
 
 
@@ -280,6 +314,45 @@ def test_the_files_are_listed_only_for_an_entitled_member(engine, data, monkeypa
     deliver(engine)
     path(engine, data, rems=FakeRems(entitled=False)).tick(NOW)
     assert verdict(engine)[:2] == ("refused", "visa_missing") and listed == []
+
+
+def test_a_link_in_a_bound_folder_cannot_lead_out_of_it(engine, data, tmp_path):  # noqa: F811
+    outside = tmp_path / "outside.fastq"
+    outside.write_text("@not\nTHE\n+\nDATA\n")
+    reads = tmp_path / "root" / "x" / "reads.fastq"
+    reads.unlink()
+    reads.symlink_to(outside)
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "dataset_not_bound") and step.started == []
+
+
+def test_two_datasets_holding_a_file_of_the_same_name_are_refused(engine, data, tmp_path):  # noqa: F811
+    from store.states import BindingSource
+    other = tmp_path / "root" / "y"
+    other.mkdir()
+    (other / "reads.fastq").write_text("@r\nTTTT\n+\nIIII\n")
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD2", source=BindingSource.CONFIG,
+                          type="localpath", location="y", visa_value=VALUE,
+                          bound_by="config", now=NOW)
+    deliver(engine, datasets=("EGAD1", "EGAD2"))
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "dataset_not_bound") and step.started == []
+
+
+def test_requests_are_held_unchecked_while_the_site_list_is_expired(engine, data):  # noqa: F811
+    from datetime import timedelta
+    with db.writing(engine) as session:
+        repo.store_federation_list(session, version=1, raw=b"{}", signature="s", nodes=[],
+                                   expires_at=NOW - timedelta(hours=1), now=NOW)
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None)
+    assert step.client.asked == [] and step.vault.asked == [] and step.started == []
 
 
 def test_a_folder_the_node_cannot_read_is_refused(engine, data, monkeypatch):  # noqa: F811
