@@ -130,6 +130,26 @@ def test_a_token_with_no_audience_is_refused():
     assert refused(LOGIN.token(aud=None)) == identity.NOT_VALID
 
 
+@pytest.mark.parametrize("claims", [
+    {"azp": EDITOR},
+    {"aud": [EDITOR]},
+    {"aud": [EDITOR, "another-client"], "azp": EDITOR},
+], ids=["azp-the-editor", "one-audience-in-a-list", "several-audiences-azp-the-editor"])
+def test_a_token_issued_to_the_editor_passes(claims):
+    assert identity.check_token(Key(LOGIN.token(**claims)), verifier())["sub"] == LS_AAI_ID
+
+
+@pytest.mark.parametrize("claims", [
+    {"azp": "another-client"},
+    {"aud": [EDITOR, "another-client"]},
+    {"aud": [EDITOR, "another-client"], "azp": "another-client"},
+], ids=["azp-another-client", "several-audiences-no-azp",
+        "several-audiences-azp-another-client"])
+def test_a_token_issued_to_another_client_is_refused(claims):
+    """OIDC Core 3.1.3.7, 4 and 5: the editor among the audiences is not enough."""
+    assert refused(LOGIN.token(**claims)) == identity.NOT_VALID
+
+
 def test_an_expired_token_says_so():
     token = LOGIN.token(exp=int(time.time()) - 3600)
     assert refused(token) == identity.EXPIRED

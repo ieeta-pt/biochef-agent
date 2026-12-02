@@ -1,9 +1,10 @@
 """The node's public document, and age encryption to a recipient."""
 
-import hashlib
 import json
+from types import SimpleNamespace
 
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
 from node import age, keys
 
@@ -17,6 +18,10 @@ def test_export_prints_public_keys_only(tmp_path, monkeypatch, capsys):
     assert keys.main(["export"]) == 0
     printed = capsys.readouterr().out
     document = json.loads(printed)
+    # Exactly these: a new field could carry key material in a form the checks
+    # below do not look for.
+    assert set(document) == {"v", "node", "encryption_key", "encryption_key_fingerprint",
+                             "signing_key"}
     assert document["v"] == "biochef.node.v1" and document["node"] == "biodata-pt"
     assert document["encryption_key"] == age.recipient(made)
     assert document["encryption_key_fingerprint"] == age.fingerprint(document["encryption_key"])
@@ -47,7 +52,15 @@ def test_what_is_sealed_to_the_recipient_opens_with_the_node_key():
 
 
 def test_the_fingerprint_is_the_coordinators():
-    # coordinator models.Fingerprint: sha256: and the SHA-256 of the recipient string.
+    # coordinator models.Fingerprint: sha256: and the SHA-256 of the recipient string,
+    # worked out once with sha256sum.
     recipient = "age1vpw3jerf7764tnxv0jvwg9umcmstqf2zxwvezp4xpeetjxwsgsdsesfryj"
     assert age.fingerprint(recipient) == (
-        "sha256:" + hashlib.sha256(recipient.encode()).hexdigest())
+        "sha256:38525fc13d909b3a9de9b91edfd0bde9014f0466d3f9b458d35e0da4d17ee379")
+
+
+def test_the_recipient_is_ages_own():
+    # age's testkit pair: the X25519 key of 32 bytes 0x42, and its recipient.
+    node = SimpleNamespace(encryption=X25519PrivateKey.from_private_bytes(b"\x42" * 32))
+    assert age.recipient(node) == (
+        "age1zvkyg2lqzraa2lnjvqej32nkuu0ues2s82hzrye869xeexvn73equnujwj")

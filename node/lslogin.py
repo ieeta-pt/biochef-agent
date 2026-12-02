@@ -5,6 +5,12 @@ sealed it to this node, so the node renews it with the editor's client id and no
 secret. LS Login rotates the token on every renewal and the old one stops working,
 which is how a copy used elsewhere shows up (biochef-infra docs/identity.md, Visas).
 
+A renewal is two steps. `rotate` asks the token endpoint, and from its 200 on the
+token passed in may be spent: the caller keeps the rotated one before anything
+else can fail. `identify` then says whose it is, from the ID token or UserInfo.
+When that cannot be told now (LS Login's keys or UserInfo unreachable, no access
+token) it is Unavailable, and the kept token is still good for the next try.
+
 Tokens never go into a log or an error: LS Login's error_description echoes the
 token it refused, so only the error code is kept.
 """
@@ -16,6 +22,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+
+import jwt
 
 import passports
 from node import identity
@@ -46,6 +54,20 @@ class Grant:
     refresh_token: str = field(repr=False)
     expires_in: int | None = None
     claims: dict | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class Rotation:
+    """What the token endpoint returned, before anything about it is checked.
+
+    `refresh_token` replaces the one renewed (or is that one, when LS Login did not
+    rotate it). The tokens stay out of repr.
+    """
+
+    refresh_token: str = field(repr=False)
+    access_token: str | None = field(default=None, repr=False)
+    id_token: str | None = field(default=None, repr=False)
+    expires_in: int | None = None
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -123,44 +145,77 @@ class Client:
         except OSError as failure:
             raise Unavailable(f"LS Login {name}: {type(failure).__name__}") from None
 
-    def refresh(self, refresh_token):
-        """Renew once. The returned refresh token replaces the one passed in."""
+    def rotate(self, refresh_token):
+        """Renew once at the token endpoint. Keep the result's refresh token first.
+
+        TokenRejected or Unavailable when LS Login refused or did not answer: then
+        nothing was rotated. After a 200 this does not raise, so the caller always
+        gets the rotated token to keep.
+        """
         status, body = self._call("token_endpoint", {
             "grant_type": "refresh_token", "refresh_token": refresh_token})
         if status in (400, 401) and _code(body) in ("invalid_grant", "invalid_token"):
             raise TokenRejected(_code(body))
         if status != 200:
             raise Unavailable(f"LS Login token endpoint: {status} {_code(body)}")
-        access = body.get("access_token")
-        if not isinstance(access, str) or not access:
-            raise Unavailable("LS Login returned no access token")
         rotated = body.get("refresh_token")
         if not isinstance(rotated, str) or not rotated:
             rotated = refresh_token  # no rotation: the old one stays valid
-        expires_in = body.get("expires_in")
-        sub, claims = self._who(body.get("id_token"), access)
-        return Grant(sub=sub, access_token=access, refresh_token=rotated,
-                     expires_in=expires_in if isinstance(expires_in, int) else None,
-                     claims=claims)
+        access, id_token, expires_in = (body.get("access_token"), body.get("id_token"),
+                                        body.get("expires_in"))
+        return Rotation(refresh_token=rotated,
+                        access_token=access if isinstance(access, str) and access else None,
+                        id_token=id_token if isinstance(id_token, str) else None,
+                        expires_in=expires_in if isinstance(expires_in, int) else None)
+
+    def identify(self, rotation):
+        """Whose the renewed token is, as a Grant.
+
+        Unavailable when that cannot be told now: no access token, UserInfo down,
+        or LS Login's keys unreachable. TokenRejected when the ID token fails its
+        checks.
+        """
+        if not rotation.access_token:
+            raise Unavailable("LS Login returned no access token")
+        sub, claims = self._who(rotation.id_token, rotation.access_token)
+        return Grant(sub=sub, access_token=rotation.access_token,
+                     refresh_token=rotation.refresh_token,
+                     expires_in=rotation.expires_in, claims=claims)
+
+    def refresh(self, refresh_token):
+        """rotate and identify in one, for a caller that keeps nothing in between."""
+        return self.identify(self.rotate(refresh_token))
 
     def _who(self, id_token, access_token):
         """(sub, verified claims): from the ID token, or UserInfo's sub without one."""
-        if not isinstance(id_token, str):
+        if id_token is None:
             document = self._userinfo(access_token)
             sub = document.get("sub")
             if not isinstance(sub, str) or not sub:
                 raise Unavailable("LS Login's UserInfo names no sub")
             return sub, None
-        try:
-            claims = passports.verify(id_token, self._verifier.keyset,
-                                      issuer=self.issuer, audience=self.client_id)
-        except (passports.PassportError, identity.IdentityError):
-            # The rotation has happened, so this token is spent: refuse it loudly.
-            raise TokenRejected("id_token_invalid") from None
+        claims = self._verified(id_token)
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub:
             raise TokenRejected("id_token_invalid")
         return sub, claims
+
+    def _verified(self, id_token):
+        """The ID token's claims. Keys LS Login could not serve are an outage, not a
+        bad token: the same split as node/identity.py's NO_KEYS."""
+        try:
+            keyset = self._verifier.keyset
+        except identity.IdentityError:
+            raise Unavailable("LS Login's keys could not be found") from None
+        try:
+            return passports.verify(id_token, keyset, issuer=self.issuer,
+                                    audience=self.client_id)
+        except passports.PassportError as failure:
+            cause = failure.__cause__
+            if isinstance(cause, (OSError, ValueError)) and not isinstance(
+                    cause, jwt.PyJWTError):
+                raise Unavailable(f"LS Login's keys: {type(cause).__name__}") from None
+            raise TokenRejected("id_token_invalid") from None
 
     def _userinfo(self, access_token):
         url = self._endpoint("userinfo_endpoint")

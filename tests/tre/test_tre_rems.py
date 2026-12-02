@@ -10,7 +10,7 @@ import secrets
 import pytest
 
 from node import rems
-from tests.tre.sim import SIM
+from tests.tre.sim import setting, sim
 
 pytestmark = pytest.mark.tre
 
@@ -19,12 +19,12 @@ ANA = "ana@example.org"
 
 
 def _key(name):
-    with open(os.path.join(SIM, "local-agent", name)) as handle:
+    with open(os.path.join(sim(), "local-agent", name)) as handle:
         return handle.read().strip()
 
 
 def test_apply_approve_entitled_and_the_bot_cannot_approve():
-    url = os.getenv("BIOCHEF_TRE_REMS_URL", "https://rems.adele.test")
+    url = setting("BIOCHEF_TRE_REMS_URL")
     bot = rems.Client(url, _key("rems-api-key"), "bot-biochef-agent")
     dac = rems.Client(url, _key("dac-api-key"), "dac@example.org")
     digest = "sha256:" + secrets.token_hex(32)
