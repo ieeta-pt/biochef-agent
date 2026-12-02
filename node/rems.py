@@ -1,8 +1,17 @@
 """REMS as a node uses it: apply in a member's name, read the decision, check entitlements.
 
-The node's API key belongs to a bot user and may only apply and read (REMS's
-`api-key allow` list). Every call names the user it acts as, so an application
-is the member's own. Nothing here approves: the DAC decides in REMS.
+The node's API key belongs to a bot user with the user-owner role, so that it can
+create each member's REMS user. That role also lets it change users. Its
+`api-key allow` list covers applying, reading and creating users, and nothing that
+approves or closes: the DAC decides in REMS. Every call names the user it acts as,
+so an application is the member's own, and is read as the member.
+
+One application per member per study version, found again by its attachment's
+name. Once it is submitted, the DAC's answer is final for that version: a
+rejected, closed or revoked application is never filed again, or the node would
+undo the DAC's close (SPEC 6.8.3). A fix the DAC wants before deciding is a
+"return" in REMS, which the member answers there. The way back from a "no" is a
+new study version, which gets a new application.
 
 The REMS form needs a text field `biochef-study` (the study digest, then a
 summary) and an attachment field `biochef-study-json` (the signed study, as .txt).
@@ -149,6 +158,8 @@ class Client:
         Returns its id. The study is attached under a name made from its digest,
         which is how an application already filed for it is found again. One with
         licenses stays a draft unless this node may accept them (module docstring).
+        One already submitted is returned as it is, whatever its state: a rejected,
+        closed or revoked one stays the answer for this digest.
         """
         name = "study-" + study_digest.replace(":", "-") + ".txt"
         found = self._existing(sub, name)

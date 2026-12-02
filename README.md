@@ -333,8 +333,8 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
 | `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and renewing the tokens they seal to this node |
 | `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those tokens |
-| `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name and reads the DAC's decision there |
-| `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key, limited to applying and reading; required with `BIOCHEF_REMS_URL`, never in the environment |
+| `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name, once per study version, and reads the DAC's decision there. A rejected or closed application is final for that version: the way back is a new version |
+| `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key. Its bot user has the user-owner role, to create each member's REMS user, so it can also change users; its allow list covers applying, reading and creating users, never approving or closing. Required with `BIOCHEF_REMS_URL`, never in the environment |
 | `BIOCHEF_REMS_BOT_USER` | | the REMS user that key belongs to; required with `BIOCHEF_REMS_URL` |
 | `BIOCHEF_REMS_ACCEPT_LICENSES` | `false` | `true` accepts every REMS license of an application in the member's name, **for test setups only**: nobody showed the member those terms. Off, an application with licenses stays a draft that the member finishes in REMS |
 | `BIOCHEF_SDA_URL` | | the GDI starter kit archive's download service, for `sda` dataset bindings; https |
@@ -357,6 +357,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_AGENT_VERSION` | *(unset)* | what this deployment reports as its version at `/capacity`; `null` when unset |
 | `BIOCHEF_AUTH` | `none` | who may call it: `none` or `bearer` |
 | `BIOCHEF_AUTH_TOKEN` | | the shared token, required when `BIOCHEF_AUTH=bearer` |
+| `BIOCHEF_CORS_ORIGINS` | *(unset)* | browser origins allowed to call the agent, comma separated; unset sends no CORS headers |
 | `BIOCHEF_PASSPORT_ISSUER` | *(unset)* | the issuer whose passports are accepted, when `BIOCHEF_AUTH=passport` |
 | `BIOCHEF_PASSPORT_AUDIENCE` | *(required)* | the audience a passport must name; `any` to accept tokens minted for other services |
 | `BIOCHEF_PASSPORT_JWKS_URL` | *(discovered)* | override the issuer's published key set URL |
@@ -416,6 +417,19 @@ not identity -- every holder is the same caller -- but it is the difference
 between an open endpoint and a closed one. Selecting `bearer` without a token
 stops the service from starting rather than letting it run with a token nobody
 has to guess.
+
+`BIOCHEF_CORS_ORIGINS` lets a page on another origin — the editor — read the
+agent's responses. It is unset by default, which sends no CORS headers. Name
+each origin exactly as a browser sends it, `scheme://host[:port]` with no path
+or trailing slash; `*` and anything else that is not an origin stop the service
+from starting. Without it, a browser calling `/convert` still sends the request
+and the agent still runs the workflow — only the response is withheld from the
+page. CORS is not access control: a request from an unlisted origin is still
+served, the browser only hides the reply. Who may run anything is decided by
+`BIOCHEF_AUTH`.
+Set `BIOCHEF_CORS_ORIGINS` only for the standalone stack, where the editor
+calls a local agent itself. A node in a TRE leaves it empty: there the editor
+talks only to the coordinator, never to an agent.
 
 **The audit trail records a caller only when the provider says its return names
 one.** Every provider has to declare that, and one that does not stops the
@@ -951,7 +965,7 @@ A binding names a folder and a run reads files: `node/datasets.file_in_binding` 
 
 ## Member identity
 
-A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID`, unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it.
+A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID` (its `aud`, and its `azp` when it has one or names several audiences), unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it.
 
 The token's nonce ties it to the member's keys. The agent builds the object `{"v": "biochef.member-keys.v1", "result_key": ..., "signing_key": ...}` from the keys the study version lists, serializes it with RFC 8785, and the nonce must be exactly the SHA-256 of those bytes in base64url without padding. `signing_key` is the public JWK with only `crv`, `kty`, `x` and `y`, the coordinates as 43 characters of base64url with their leading zeros, and `result_key` is the age recipient in lowercase. Keys in any other form are refused, not normalised. A member whose nonce does not match counts as not verified, with that reason shown on the page, and leaves no name. The test vector is in `tests/test_node_identity.py`.
 
