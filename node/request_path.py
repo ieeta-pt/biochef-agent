@@ -16,9 +16,10 @@ Inputs follow a provisional convention until the payload maps them (coordinator
 follow-up): each input node of the workflow takes the one dataset file named after
 it (`reads` takes `reads` or `reads.fastq`). Anything it cannot match is refused,
 never guessed. Folder bindings are read under BIOCHEF_LOCAL_ROOT and
-`sda` bindings from the archive with the member's access token, which is held in
-memory for the staging only: never in the environment, the workspace, the
-manifest or a log.
+`sda` bindings from the archive with the member's access token. The run's source
+holds none: each archive fetch asks the vault for one with at least
+STAGING_MARGIN seconds left, uses it for that file and lets it go. It is never in
+the environment, the workspace, the manifest or a log.
 """
 
 import logging
@@ -33,6 +34,9 @@ from store import db, repo
 
 logger = logging.getLogger(__name__)
 
+STAGING_MARGIN = 300
+"""Seconds an access token must have left when an archive fetch asks for it."""
+
 
 class Fetched:
     """Check 10 with the visas the node fetched itself, and REMS's entitlement."""
@@ -45,23 +49,29 @@ class Fetched:
 
 
 class RequestInputs(datasource.DataSource):
-    """The source a request's run reads from: folder files and archive files."""
+    """The source a request's run reads from: folder files and archive files.
+
+    It keeps no token. `token_for()` gives one at each archive fetch, when the run
+    stages that file, not when the request was checked.
+    """
 
     name = "request"
 
-    def __init__(self, sda=None, token=None):
-        self._sda, self._token = sda, token
+    def __init__(self, sda=None, token_for=None):
+        self._sda, self._token_for = sda, token_for
 
     def fetch(self, ws, name, spec):
         kind, item = spec
         if kind == datasets.SDA:
-            self._sda.fetch(ws, name, item, self._token)
+            try:
+                token = self._token_for()
+            except (tokens.NoToken, lslogin.Unavailable) as failure:
+                raise DataSourceError(f"no access token for the archive: "
+                                      f"{type(failure).__name__}") from None
+            self._sda.fetch(ws, name, item, token)
             return
         with open(item, "rb") as handle:
             ws.write_stream(name, handle)
-
-    def drop_token(self):
-        self._token = None
 
 
 def _input_names(workflow):
@@ -181,7 +191,9 @@ class RequestPath:
         if result is None or result.outcome is not Outcome.ACCEPTED:
             return
         workflow = result.payload["workflow"]
-        source = RequestInputs(self.sda, token)
+        version_id, member = version.id, key.member
+        source = RequestInputs(self.sda, lambda: self.vault.access_for(
+            version_id, member, valid_for=STAGING_MARGIN))
         try:
             run_id = self.start(request_id, workflow, inputs.matched,
                                 {RequestInputs.name: source})

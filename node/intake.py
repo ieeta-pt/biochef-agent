@@ -57,6 +57,11 @@ def _time(text, what):
         raise IntakeError(f"{what} is not a time with its zone") from None
 
 
+RESULTS_TO = "submitter"
+"""The only result_recipients a node takes until `all_members` is settled: each
+result is sealed to the member who asked for it, whatever the study says."""
+
+
 def receive_study(session, raw, *, node, keys, now=None):
     """A study version, if its proposer signed it and it names this node's key."""
     document = _object(raw, "study version")
@@ -64,6 +69,9 @@ def receive_study(session, raw, *, node, keys, now=None):
     members = document.get("members")
     if not isinstance(members, list) or not members:
         raise IntakeError("the study version lists no members")
+    if document.get("result_recipients", RESULTS_TO) != RESULTS_TO:
+        raise IntakeError("result_recipients other than submitter is not supported yet: "
+                          "each result goes to the member who asked for it")
     runners = {entry.get("member"): entry for entry in members
                if isinstance(entry, dict) and "signing_key" in entry}
     proposer = runners.get(document.get("proposer"))
