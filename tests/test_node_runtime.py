@@ -1,6 +1,9 @@
 """The API process's side of the database channel (section 3.1 and part 7)."""
 
+import hashlib
 import json
+import os
+import threading
 from datetime import timedelta
 
 import pytest
@@ -101,8 +104,63 @@ def test_a_kept_workspace_is_recorded_with_its_manifest(engine, store, tmp_path)
     row = row_of(engine, run.run_id)
     assert row.workspace_path == ws.path
     assert json.load(open(row.manifest_path)) == {"runner": "subprocess"}
-    assert row.egress_files == [{"file": "tool-out", "size": 5, "verdict": None,
-                                 "reason": None}]
+    assert row.egress_files == [{"file": "tool-out", "size": 5,
+                                 "sha256": hashlib.sha256(b"12345").hexdigest(),
+                                 "verdict": None, "reason": None}]
+
+
+LIMIT = 5
+
+
+def _listed_within_a_limit(store, run_id, ws, outputs):
+    """The listing in a thread, so one that waits fails here instead of hanging."""
+    worker = threading.Thread(target=store.observer.workspace_kept,
+                              args=(run_id, ws, {}, outputs), daemon=True)
+    worker.start()
+    worker.join(LIMIT)
+    return not worker.is_alive()
+
+
+def test_a_file_that_cannot_be_read_is_held_back_and_the_rest_carry_on(engine, store,
+                                                                     tmp_path):
+    run = store.create()
+    ws = Workspace(str(tmp_path))
+    ws.write_bytes("good.tsv", b"12345")
+    os.mkfifo(os.path.join(ws.path, "pipe.tsv"))
+    os.symlink(str(tmp_path / "elsewhere"), os.path.join(ws.path, "link.tsv"))
+    outputs = {"tool-1": {"a": "good.tsv", "b": "pipe.tsv", "c": "link.tsv",
+                          "d": "missing.tsv"}}
+    try:
+        finished = _listed_within_a_limit(store, run.run_id, ws, outputs)
+    finally:
+        # Lets a read that is still waiting finish, so no thread outlives the test.
+        try:
+            os.close(os.open(os.path.join(ws.path, "pipe.tsv"),
+                             os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    assert finished, "the listing waited on an output"
+    row = row_of(engine, run.run_id)
+    assert row.workspace_path == ws.path
+    files = {entry["file"]: entry for entry in row.egress_files}
+    assert files["good.tsv"] == {"file": "good.tsv", "size": 5,
+                                 "sha256": hashlib.sha256(b"12345").hexdigest(),
+                                 "verdict": None, "reason": None}
+    for name in ("pipe.tsv", "link.tsv", "missing.tsv"):
+        assert files[name]["verdict"] == "held_back"
+        assert files[name]["reason"].startswith("could not be read as a regular file")
+        assert files[name]["sha256"] is None and files[name]["size"] is None
+
+
+def test_a_run_with_a_linked_output_still_reaches_egress(engine, store, tmp_path):
+    seeded_run(engine, "run_1", "not_ready")
+    ws = Workspace(str(tmp_path))
+    ws.write_bytes("good.tsv", b"1")
+    os.symlink(str(tmp_path / "elsewhere"), os.path.join(ws.path, "link.tsv"))
+    store.observer.workspace_kept("run_1", ws, {}, {"t": {"a": "good.tsv",
+                                                          "b": "link.tsv"}})
+    with db.reading(engine) as session:
+        assert [row.run_id for row in repo.runs_ready_for_egress(session)] == ["run_1"]
 
 
 # Retention
@@ -176,7 +234,9 @@ def seeded_run(engine, run_id="run_1", state="awaiting_review", **fields):
         repo.set_verdict(session, "req_" + run_id, Verdict.ACCEPTED)
         repo.save_run(session, run_id, state="COMPLETE", request_id="req_" + run_id,
                       ended_at=NOW, **fields)
-        for stage in {"awaiting_review": ["rules_pending", "awaiting_review"],
+        for stage in {"not_ready": [],
+                      "awaiting_review": ["rules_pending", "awaiting_review"],
+                      "released": ["rules_pending", "awaiting_review", "released"],
                       "sent": ["rules_pending", "awaiting_review", "released", "sent"],
                       }[state]:
             repo.set_egress_state(session, run_id, EgressState(stage), NOW,
@@ -343,3 +403,71 @@ def test_a_wrong_mode_is_refused(monkeypatch):
 def test_a_plain_agent_starts_no_worker(monkeypatch):
     monkeypatch.delenv("BIOCHEF_EGRESS_MODE", raising=False)
     assert main.start_node_worker() is None
+
+
+def test_a_run_that_fails_to_send_does_not_stop_the_others(engine, tmp_path,
+                                                           monkeypatch):
+    monkeypatch.setattr(egress, "_encrypt", lambda data, key: data)
+    good = workspace(tmp_path, "good")
+    good.write_bytes("a.tsv", b"result")
+    bad = workspace(tmp_path, "bad")
+    listed = [{"file": "a.tsv", "size": 6, "sha256": hashlib.sha256(b"result").hexdigest(),
+               "verdict": "pass", "reason": "allowed type"}]
+    seeded_run(engine, "run_1", "released", workspace_path=good.path, egress_files=listed)
+    seeded_run(engine, "run_2", "released", workspace_path=bad.path, egress_files=listed)
+    coordinator = egress.FakeCoordinator()
+    failing = {"run_1": good, "run_2": object()}    # no open_read: sending it raises
+    chosen = worker(engine, coordinator=coordinator, workspace_of=failing.get,
+                    keep_seconds=3600)
+    chosen.retained.keep("run_1", good, now=0, hold=True)
+    chosen.tick(now=NOW)
+    chosen.tick(now=NOW)
+    assert len(coordinator.posted) == 1
+    assert row_of(engine, "run_1").egress_state == "sent"
+    assert row_of(engine, "run_2").egress_state == "released"
+    far = (NOW + timedelta(days=3)).timestamp()
+    assert chosen.retained.workspace("run_1", now=far) is None, "the clock did not start"
+
+
+def test_sending_does_not_wait_on_a_file_that_is_not_regular(engine, tmp_path,
+                                                             monkeypatch):
+    monkeypatch.setattr(egress, "_encrypt", lambda data, key: data)
+    ws = workspace(tmp_path, "pipe")
+    path = os.path.join(ws.path, "a.tsv")
+    os.mkfifo(path)
+    listed = [{"file": "a.tsv", "size": 6, "sha256": hashlib.sha256(b"result").hexdigest(),
+               "verdict": "pass", "reason": "allowed type"}]
+    seeded_run(engine, "run_1", "released", workspace_path=ws.path, egress_files=listed)
+    coordinator = egress.FakeCoordinator()
+    chosen = worker(engine, coordinator=coordinator, workspace_of={"run_1": ws}.get,
+                    keep_seconds=3600)
+    ticking = threading.Thread(target=chosen.tick, kwargs={"now": NOW}, daemon=True)
+    ticking.start()
+    ticking.join(LIMIT)
+    try:
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+    except OSError:
+        pass
+    assert not ticking.is_alive(), "sending waited on a file"
+    assert coordinator.posted == []
+    assert row_of(engine, "run_1").egress_state == "withheld"
+
+
+def test_a_run_that_fails_half_way_leaves_nothing_half_done(engine, tmp_path,
+                                                            monkeypatch):
+    """Withholding writes the state and then the notice. If the notice fails, the
+    state goes back too, and the run is tried again."""
+    ws = workspace(tmp_path, "changed")
+    ws.write_bytes("a.tsv", b"not what was released")
+    listed = [{"file": "a.tsv", "size": 6, "sha256": hashlib.sha256(b"result").hexdigest(),
+               "verdict": "pass", "reason": "allowed type"}]
+    seeded_run(engine, "run_1", "released", workspace_path=ws.path, egress_files=listed)
+
+    def no_notice(*args, **kwargs):
+        raise RuntimeError("the notice could not be signed")
+    monkeypatch.setattr(egress, "keep_withheld_notice", no_notice)
+    chosen = worker(engine, coordinator=egress.FakeCoordinator(),
+                    workspace_of={"run_1": ws}.get, keep_seconds=3600)
+    chosen.tick(now=NOW)
+    row = row_of(engine, "run_1")
+    assert row.egress_state == "released" and row.retain_until is None
