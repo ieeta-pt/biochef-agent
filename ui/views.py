@@ -14,8 +14,8 @@ from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
 from store.models import Decision
-from store.states import (Action, MessageKind, ResultRecipients, SubjectType,
-                          Verdict, VersionState)
+from store.states import (FAILED_RUN_STATES, Action, MessageKind, ResultRecipients,
+                          SubjectType, Verdict, VersionState)
 from ui import compare, format as fmt
 
 UNKNOWN_MEMBER = "unknown member"
@@ -680,6 +680,10 @@ def run_page(session, run, tab, settings, log="run"):
                               fmt.short_digest(request.workflow_digest))
         member = labels.get(request.member, UNKNOWN_MEMBER)
     files = run.egress_files
+    # A request's run that ended with an error has nothing to send: it waits for
+    # no egress, and its workspace follows the retention setting from its end.
+    failed = (run.request_id is not None and run.state in FAILED_RUN_STATES
+              and run.egress_state == "not_ready")
     held = sum(row.get("verdict") == "held_back" for row in files)
     good = sum(row.get("verdict") == "pass" for row in files)
     decision = _egress_decision(session, run.run_id)
@@ -693,7 +697,10 @@ def run_page(session, run, tab, settings, log="run"):
         "started": fmt.minute(run.started_at) if run.started_at else None,
         "ended": fmt.minute(run.ended_at) if run.ended_at else None,
         "state": run.state, "state_pill": RUN_PILLS.get(run.state, "mute"),
-        "egress": EGRESS_LABELS[run.egress_state], "egress_state": run.egress_state,
+        "egress": (("mute", "Nothing leaves, the run failed") if failed
+                   else EGRESS_LABELS[run.egress_state]),
+        "egress_state": run.egress_state, "failed": failed,
+        "kept_until": fmt.minute(run.retain_until) if run.retain_until else None,
         "mode": settings.egress_mode,
         "steps": [{"id": row["id"], "state": row["state"],
                    "pill": STEP_PILLS.get(row["state"], "mute"),
@@ -748,6 +755,8 @@ AUDIT_ROWS = 50
 
 EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
+    "node.egress.sent": "Result encrypted, signed and sent",
+    "node.egress.not_sent": "Result withheld, the files no longer match the release",
     "node.runner.isolation_not_required": lambda event: (
         f'Network isolation turned off for the {event.get("runner") or "runner"} runner'),
     "node.runner.network_check": lambda event: (
