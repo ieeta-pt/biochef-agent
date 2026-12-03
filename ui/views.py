@@ -645,6 +645,8 @@ LIVE_STATES = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")
 
 
 def _size(bytes_):
+    if bytes_ is None:
+        return "unknown"
     if bytes_ >= 1_000_000:
         return f"{bytes_ / 1_000_000:.1f} MB"
     if bytes_ >= 1_000:
