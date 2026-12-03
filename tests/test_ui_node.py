@@ -308,6 +308,8 @@ def test_an_undo_with_no_decision_event_before_it_still_has_a_subject(bare, trai
 
 @pytest.mark.parametrize("name,words", [
     ("node.egress.notice", "Notice of a withheld result signed"),
+    ("node.egress.sent", "Result encrypted, signed and sent"),
+    ("node.egress.not_sent", "Result withheld, the files no longer match the release"),
     ("node.something.new_kind", "Node something new kind"),
     ("a_plain_name", "A plain name"),
 ])
