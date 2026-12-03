@@ -15,6 +15,7 @@ from node.policy import FakePolicyEngine
 from retention import Retained
 from runs import RunState, RunStore
 from store import db, repo
+from store.errors import Conflict
 from store.states import EgressState, Verdict
 from tests.store_support import NOW, add_version, fresh_database
 from workspace import Workspace
@@ -471,3 +472,125 @@ def test_a_run_that_fails_half_way_leaves_nothing_half_done(engine, tmp_path,
     chosen.tick(now=NOW)
     row = row_of(engine, "run_1")
     assert row.egress_state == "released" and row.retain_until is None
+
+
+# A request's run that ended with an error
+
+
+def ended_run(engine, run_id, state, path, *, request=True, ended_at=NOW):
+    with db.writing(engine) as session:
+        fields = {}
+        if request:
+            version = (repo.study_version_named(session, "st-01", 1)
+                       or add_version(session))
+            repo.add_request(session, request_id="req_" + run_id,
+                             study_id=version.study_id, study_version=1,
+                             study_digest=version.digest, workflow_digest="sha256:w",
+                             member="m-01", node="n", datasets=[], not_after=NOW,
+                             payload_digest="sha256:" + run_id, raw=b"{}", now=NOW)
+            repo.set_verdict(session, "req_" + run_id, Verdict.ACCEPTED)
+            fields["request_id"] = "req_" + run_id
+        repo.save_run(session, run_id, state=state, ended_at=ended_at,
+                      workspace_path=path, **fields)
+
+
+FAILED = ["EXECUTOR_ERROR", "SYSTEM_ERROR"]
+
+
+@pytest.mark.parametrize("state", FAILED)
+def test_a_failed_runs_clock_starts_when_it_ends(engine, tmp_path, state):
+    ws = workspace(tmp_path, "failed")
+    ended_run(engine, "run_1", state, ws.path)
+    chosen = worker(engine, keep_seconds=3600)
+    chosen.retained = Retained(keep_seconds=3600, max_retained=4)
+    chosen.retained.keep("run_1", ws, now=0, hold=True)
+    for _ in range(3):
+        chosen.tick(now=NOW)
+    row = row_of(engine, "run_1")
+    assert row.retain_until == NOW + timedelta(seconds=3600)
+    assert row.egress_state == "not_ready"
+    soon = (NOW + timedelta(minutes=59)).timestamp()
+    late = (NOW + timedelta(minutes=61)).timestamp()
+    assert chosen.retained.workspace("run_1", now=soon) is ws
+    assert chosen.retained.workspace("run_1", now=late) is None
+
+
+def test_failed_runs_do_not_fill_the_node(engine, tmp_path):
+    chosen = worker(engine, keep_seconds=3600)
+    chosen.retained = Retained(keep_seconds=3600, max_retained=2)
+    for number, state in enumerate(FAILED):
+        ws = workspace(tmp_path, f"failed-{number}")
+        ended_run(engine, f"run_{number}", state, ws.path)
+        chosen.retained.keep(f"run_{number}", ws, now=0, hold=True)
+    assert chosen.retained.full
+    chosen.tick(now=NOW)
+    assert not chosen.retained.full
+
+
+@pytest.mark.parametrize("state", FAILED)
+def test_after_a_restart_a_failed_run_keeps_what_is_left_of_its_clock(engine, tmp_path,
+                                                                      state):
+    ended_run(engine, "run_1", state, workspace(tmp_path, "failed").path)
+    kept = Retained(keep_seconds=3600, max_retained=4)
+    with db.reading(engine) as session:
+        runtime.rebuild_retention(session, kept, Workspace, 3600,
+                                  now=NOW + timedelta(minutes=10))
+    assert not kept.full
+    assert kept.workspace("run_1", now=(NOW + timedelta(minutes=59)).timestamp())
+    assert kept.workspace("run_1", now=(NOW + timedelta(minutes=61)).timestamp()) is None
+
+
+def test_a_run_lost_in_a_restart_with_a_workspace_gets_a_clock(engine, tmp_path):
+    ws = workspace(tmp_path, "lost")
+    ended_run(engine, "run_1", "RUNNING", ws.path, ended_at=None)
+    with db.writing(engine) as session:
+        runtime.settle_lost_runs(session, now=NOW)
+    chosen = worker(engine, keep_seconds=3600)
+    with db.reading(engine) as session:
+        runtime.rebuild_retention(session, chosen.retained, Workspace, 3600, now=NOW)
+    chosen.tick(now=NOW)
+    assert row_of(engine, "run_1").retain_until == NOW + timedelta(seconds=3600)
+    assert not chosen.retained.full
+
+
+def test_a_complete_run_still_waits_for_egress(engine, tmp_path):
+    ws = workspace(tmp_path, "complete")
+    ended_run(engine, "run_1", "COMPLETE", ws.path)
+    chosen = worker(engine, keep_seconds=3600)
+    chosen.retained.keep("run_1", ws, now=0, hold=True)
+    chosen.tick(now=NOW)
+    assert row_of(engine, "run_1").retain_until is None
+    far = (NOW + timedelta(days=30)).timestamp()
+    assert chosen.retained.workspace("run_1", now=far) is ws
+
+
+def test_a_failed_run_with_no_request_is_left_as_it_was(engine, tmp_path):
+    ws = workspace(tmp_path, "plain")
+    ended_run(engine, "run_1", "EXECUTOR_ERROR", ws.path, request=False)
+    chosen = worker(engine, keep_seconds=3600)
+    chosen.retained.keep("run_1", ws, now=NOW.timestamp())
+    chosen.tick(now=NOW)
+    assert row_of(engine, "run_1").retain_until is None
+    assert chosen.retained.workspace("run_1", now=NOW.timestamp() + 59) is ws
+    assert chosen.retained.workspace("run_1", now=NOW.timestamp() + 61) is None
+
+
+def test_only_a_failed_requests_run_gets_this_clock(engine, tmp_path):
+    ended_run(engine, "run_1", "COMPLETE", workspace(tmp_path, "c").path)
+    with pytest.raises(Conflict):
+        with db.writing(engine) as session:
+            repo.start_clock_of_failed_run(session, "run_1", NOW, retain_seconds=60)
+
+
+def test_the_first_clock_of_a_failed_run_stays(engine, tmp_path):
+    ended_run(engine, "run_1", "SYSTEM_ERROR", workspace(tmp_path, "f").path)
+    with db.writing(engine) as session:
+        repo.start_clock_of_failed_run(session, "run_1", NOW, retain_seconds=60)
+        repo.start_clock_of_failed_run(session, "run_1", NOW, retain_seconds=600)
+    assert row_of(engine, "run_1").retain_until == NOW + timedelta(seconds=60)
+
+
+def test_a_failed_runs_clock_counts_from_its_end_not_from_the_pass(engine, tmp_path):
+    ended_run(engine, "run_1", "EXECUTOR_ERROR", workspace(tmp_path, "f").path)
+    worker(engine, keep_seconds=3600).tick(now=NOW + timedelta(minutes=10))
+    assert row_of(engine, "run_1").retain_until == NOW + timedelta(seconds=3600)
