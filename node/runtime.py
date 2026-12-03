@@ -18,7 +18,7 @@ import retention
 from node import egress
 from node.policy import LocalRules
 from store import db, repo
-from store.states import EGRESS_FINISHED, EgressState
+from store.states import EGRESS_FINISHED, FAILED_RUN_STATES, EgressState
 from workspace import UnsafeName
 
 logger = logging.getLogger(__name__)
@@ -154,14 +154,17 @@ def rebuild_retention(session, retained, workspace_type, keep_seconds, now=None)
     """Workspaces are held in memory, so a restarted process reads them back here.
 
     A run still waiting for egress is held. One whose clock has started keeps what
-    is left of it. A run with no egress keeps the clock it started at the run's end.
+    is left of it. A run with no egress keeps the clock it started at the run's end,
+    and so does a request's run that ended with an error: it has nothing to send.
     """
     now = now or _utc()
     kept = 0
     for row in repo.runs_with_workspaces(session):
         finished = EgressState(row.egress_state) in EGRESS_FINISHED
         waiting = row.egress_state != EgressState.NOT_READY.value and not finished
-        if row.request_id is not None and row.egress_state == EgressState.NOT_READY.value:
+        if (row.request_id is not None
+                and row.egress_state == EgressState.NOT_READY.value
+                and row.state not in FAILED_RUN_STATES):
             waiting = True
         if row.retain_until is not None:
             kept_at = row.retain_until - timedelta(seconds=keep_seconds)
@@ -203,6 +206,7 @@ class NodeWorker:
     def tick(self, now=None):
         now = now or _utc()
         self._cancellations()
+        self._failed_runs(now)
         with db.writing(self.bind) as session:
             for row in repo.runs_ready_for_egress(session):
                 needs_airlock = mode() == egress.AIRLOCK
@@ -228,11 +232,21 @@ class NodeWorker:
         for run_id in wanted:
             self.cancel(run_id)
 
+    def _failed_runs(self, now):
+        """A request's run that ended with an error waits for nothing: nothing
+        leaves, and its clock starts from when it ended."""
+        with db.writing(self.bind) as session:
+            for row in repo.failed_runs_without_clock(session):
+                repo.start_clock_of_failed_run(session, row.run_id, now,
+                                               retain_seconds=self.keep_seconds)
+
     def _clocks(self, now):
         with db.reading(self.bind) as session:
             finished = [(row.run_id, row.retain_until)
                         for row in repo.runs_with_workspaces(session)
-                        if EgressState(row.egress_state) in EGRESS_FINISHED]
+                        if EgressState(row.egress_state) in EGRESS_FINISHED
+                        or (row.request_id is not None
+                            and row.state in FAILED_RUN_STATES)]
         for run_id, until in finished:
             if until is not None:
                 self.retained.start_clock(

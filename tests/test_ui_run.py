@@ -339,3 +339,30 @@ def test_files_listed_without_a_digest_cannot_be_released_from_the_page(engine):
     assert "no recorded sha256" in response.text
     with db.reading(engine) as session:
         assert repo.get_run(session, "run_8e90").egress_state == "awaiting_review"
+
+
+@pytest.mark.parametrize("state", ["EXECUTOR_ERROR", "SYSTEM_ERROR"])
+def test_a_failed_run_says_nothing_leaves_and_until_when_it_is_kept(engine, state):
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state=state)
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "Nothing leaves, the run failed" in text and "Egress not started" not in text
+    assert f"Nothing leaves this node: the run ended with {state}" in text
+    assert "counted from the end of the run" in text
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state=state, ended_at=mock_time())
+        repo.start_clock_of_failed_run(session, "run_8e90", retain_seconds=3600)
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "The workspace is kept until" in text and "then removed" in text
+
+
+def mock_time():
+    from tests.store_support import NOW
+    return NOW
+
+
+def test_a_failed_run_with_no_request_shows_egress_as_before(engine):
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_plain", state="EXECUTOR_ERROR")
+    text = web(engine, "manual").get("/ui/runs/run_plain").text
+    assert "Egress not started" in text and "Nothing leaves, the run failed" not in text
