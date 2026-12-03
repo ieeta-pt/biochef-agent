@@ -758,6 +758,8 @@ AUDIT_ROWS = 50
 
 EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
+    "node.egress.sent": "Result encrypted, signed and sent",
+    "node.egress.not_sent": "Result withheld, the files no longer match the release",
 }
 """Words for the events that are not a decision, a request check or a run state. A text
 or a function of the event. An event with no entry here is shown by `_humanise`, so
