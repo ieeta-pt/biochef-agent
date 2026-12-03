@@ -8,6 +8,7 @@ The mirror never decides anything about a run. A run must not depend on the page
 being up, so a failure here is logged and the run carries on.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -18,10 +19,12 @@ from node import egress
 from node.policy import LocalRules
 from store import db, repo
 from store.states import EGRESS_FINISHED, EgressState
+from workspace import UnsafeName
 
 logger = logging.getLogger(__name__)
 
 MANIFEST_FILE = "run.json"
+CHUNK = 1024 * 1024
 
 def mode():
     """`airlock`, `manual`, or None on an agent that is not a node."""
@@ -105,14 +108,35 @@ def _json_bytes(document):
 
 
 def _listing(ws, outputs):
-    """The output files of a run, with their sizes. Nothing has judged them yet."""
+    """The output files of a run, with their sizes and sha256.
+
+    Nothing has judged a readable file yet. One that cannot be read as a regular
+    file is held back here, with the reason, and the others carry on: a tool
+    decides what its outputs are, and one of them must not keep the rest from
+    review.
+    """
     names = sorted({name for handles in outputs.values() for name in handles.values()})
-    rows = []
-    for name in names:
-        with ws.open_read(name) as handle:
-            rows.append({"file": name, "size": os.fstat(handle.fileno()).st_size,
-                         "verdict": None, "reason": None})
-    return rows
+    return [_listed(ws, name) for name in names]
+
+
+def _listed(ws, name):
+    try:
+        # The size and the digest come from the descriptor that was checked, so
+        # they describe the file that was opened and not whatever the name
+        # points to later.
+        with ws.open_read(name, regular_only=True) as handle:
+            size = os.fstat(handle.fileno()).st_size
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(CHUNK), b""):
+                digest.update(chunk)
+    except (OSError, UnsafeName) as failure:
+        cause = failure.strerror if isinstance(failure, OSError) and failure.strerror \
+            else str(failure)
+        return {"file": name, "size": None, "sha256": None,
+                "verdict": egress.HELD_BACK,
+                "reason": f"could not be read as a regular file: {cause}"}
+    return {"file": name, "size": size, "sha256": digest.hexdigest(),
+            "verdict": None, "reason": None}
 
 
 def settle_lost_runs(session, now=None):
