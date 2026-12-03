@@ -236,7 +236,7 @@ Field names follow `ieeta-pt/biochef-coordinator#6` wherever a field comes from 
 | `workflow_version` | `id`, `study_id`, `study_version_id`, `digest`, `raw`, `name`, `version` and `workflowhub_id` (null unless a library workflow), `steps` (json: id, `repo`, digest, signature status, `paramValues`), `received_at`, `state`, `state_changed_at` |
 | `decision` | `id`, `subject_type` (`study_version`, `workflow_version`, `request`, `run`, `egress`, `dataset_binding`), `subject_id`, `subject_hash`, `action` (`approve`, `refuse`, `withdraw`, `release`, `withhold`, `bind`, `unbind`, `cancel`), `user`, `comment`, `dac_confirmed`, `reason`, `at`, `object_raw`, `signature`, `posting_started_at` (set before the POST, 8.1), `posted_to_coordinator_at`. Both go from null to a moment once and never back |
 | `request` | `request_id`, `study_id`, `study_version` (int, as named, because it may not exist here), `study_digest`, `workflow_digest`, `member`, `node`, `datasets` (json), `not_after`, `payload_digest`, `raw`, `received_at`, `verdict` (`accepted`, `refused`; null until checked), `failed_check` (6.3 code), `run_id`, `repeats`, `last_repeat_at` (the same `request_id` delivered again, 6.3) |
-| `run_summary` | `run_id`, `request_id`, `state` (existing WES states), `steps` (json: id, state, `started_at`, `ended_at`), `started_at`, `ended_at`, `exit_code`, `workspace_path`, `manifest_path`, `log_stdout`, `log_stderr`, `node_logs` (json), `cancel_requested`, `egress_state` (6.5), `egress_files` (json: file, size, verdict, reason), `airlock_ticket`, `airlock_at`, `retain_until`. `state` is checked against the WES states in the database. The files, ticket and time are fixed once `egress_state` leaves `rules_pending`, and `retain_until` is set only on reaching `sent` or `withheld` |
+| `run_summary` | `run_id`, `request_id`, `state` (existing WES states), `steps` (json: id, state, `started_at`, `ended_at`), `started_at`, `ended_at`, `exit_code`, `workspace_path`, `manifest_path`, `log_stdout`, `log_stderr`, `node_logs` (json), `cancel_requested`, `egress_state` (6.5), `egress_files` (json: file, size, sha256, verdict, reason; 6.5), `airlock_ticket`, `airlock_at`, `retain_until`. `state` is checked against the WES states in the database. The files, ticket and time are fixed once `egress_state` leaves `rules_pending`, and `retain_until` is set only on reaching `sent` or `withheld` |
 | `dataset_binding` | `dataset_id`, `source` (`config` or `page`), `type` (`localpath` or `sda`), `location` (relative to `BIOCHEF_LOCAL_ROOT`, or the archive's dataset id for `sda`), `visa_value` (6.6), `bound_by`, `bound_at` |
 | `acceptance` | `study_version_id`, `member`, `at`, `raw`, `sealed_hash` (this node's entry), `rems_application_id`, `rems_state` (as REMS writes it, `application.state/approved`), `rems_checked_at`. The latest `at` per member wins (6.8) |
 | `member_token` | `study_version_id`, `member`, `ls_aai_id`, `sealed_hash`, `ends_at`, `token` (the refresh token, encrypted with age to the node's own key), `state` (`new`, `active`, `rejected`, `revoked`), `renewed_at`, `claimed_at` (single-flight renewal, 6.8), `error` (a code, never LS Login's text) |
@@ -315,6 +315,10 @@ Keep the eight WES states the agent already has (`QUEUED`, `INITIALIZING`, `RUNN
 COMPLETE run
    │
    ▼
+0 listing: each output read as a regular file, with its size and sha256;
+           one that cannot be read is held back with the reason
+   │
+   ▼
 1 output rules (Policy Engine verdict per file: pass or held back, with reason;
                  until it is connected, the agent's own check, see below)
    │
@@ -324,7 +328,8 @@ COMPLETE run
    └── manual mode:  2b wait for the data manager: Release (passing files) or Withhold
                      egress_state: awaiting_review → released | withheld (signed decision)
    ▼
-3 released: encrypt with `age-x25519` for the study's result recipients, sign the ciphertext with the node key, bind it to the request
+3 released: check each passing file against its listed sha256, encrypt with `age-x25519` for the study's result recipients, sign the ciphertext with the node key, bind it to the request
+   │         a file that changed or cannot be read: nothing is sent, egress_state: withheld
    ▼
 4 post to the coordinator    egress_state: sent
 
@@ -334,6 +339,9 @@ withheld: at the moment of withholding, a signed notice with no files is kept in
 
 - `egress_state` values: `not_ready`, `rules_pending`, `awaiting_airlock`, `awaiting_review`, `released`, `withheld`, `sent`.
 - Files held back by the output rules never leave, in either mode.
+- **Listing**: when a run of a request ends and its workspace is kept, each output is opened as a regular file, without waiting, and its size and SHA-256 (hex, read in blocks through the descriptor that was opened) go into `egress_files`. A file that cannot be read that way (not a regular file, a link, missing, a refused name) is listed as `held_back` with the reason and no size or SHA-256, and the others carry on. The output rules cannot pass a file held back here. A run with any output that is not a regular file also ends with an error when its results are collected, and its manifest records that file as unreadable.
+- **Release decision**: `subject_hash` is `sha256:` plus the SHA-256 of the canonical form (7.2) of `{"files": [{"file", "sha256"}, ...]}`, the passing files sorted by name. Passing files with no SHA-256 (listed before it was recorded) cannot be released; the page says so and the result can be withheld.
+- **Sending**: each passing file is read as a regular file and compared with its listed SHA-256 before anything is encrypted. If all match, the result is posted and the audit event `node.egress.sent` records `run_id`, `request_id`, the `files` posted (name and SHA-256) and `signed_by`, never contents, keys or tokens. If one changed or cannot be read, nothing is sent: `egress_state` goes from `released` to `withheld`, the signed notice is kept as for any withholding, and `node.egress.not_sent` records `run_id`, `request_id` and the reason. The same holds in manual and airlock mode. Each run is sent on its own: one that fails is logged and tried again on the next pass, without stopping the others, undoing what was recorded for them, or keeping the retention clocks from starting.
 - **Result document**: follow `Partial` and its in-toto `Statement` in `ieeta-pt/biochef-coordinator#7`. The decision, and the SHA-256 and size of the age ciphertext in its binary form, are in the predicate, so the node's signature covers them. `result_recipients` says who a result is encrypted for: `submitter` (the member who submitted the request) or `all_members` (every member of the study version). Implement only `submitter` for now: #6 has only the submitter, and `all_members` is being raised there. A study version with any other value is refused when it is stored.
 - **Retention changes**: today `retention.py` starts the `BIOCHEF_KEEP_OUTPUTS` clock (default 3600 s) when the run ends, and `BIOCHEF_MAX_RETAINED_RUNS` evicts by age. An airlock review can take longer, so outputs would be deleted before egress. Change it so the clock starts when `egress_state` reaches `sent` or `withheld`. A run waiting for egress counts as active: it is never evicted, and when every slot is active new runs get 503, as the store already does. Retained workspaces are in memory, so after a restart the API process rebuilds them from `run_summary.workspace_path`.
 - **Withheld results**: the requester is told. The `Partial` with `decision: withheld`, an empty `subject` and no ciphertext is built and signed when the result is withheld, by a person or by the airlock, and stored as an `outgoing_message`, so what goes out is what was decided then. Undo of a withholding deletes the notice while it is unsent, and is refused once it has gone. `egress_state` stays `withheld`.
