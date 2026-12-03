@@ -107,7 +107,8 @@ EGRESS_ALLOWED = {
                                 EgressState.AWAITING_REVIEW},
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
-    EgressState.RELEASED: {EgressState.SENT},
+    # Withheld after a release when the files are no longer what was released.
+    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD},
     EgressState.WITHHELD: set(),
     EgressState.SENT: set(),
 }
