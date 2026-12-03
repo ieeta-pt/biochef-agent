@@ -326,3 +326,16 @@ def test_a_run_listed_before_digests_were_recorded_still_shows(engine):
         repo.save_run(session, "run_8e90", state="COMPLETE", egress_files=older)
     response = web(engine, "manual").get("/ui/runs/run_8e90")
     assert response.status_code == 200 and "assoc_summary.tsv" in response.text
+
+
+def test_files_listed_without_a_digest_cannot_be_released_from_the_page(engine):
+    older = [{**row, "sha256": None} for row in mock.OUTPUT_FILES]
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state="COMPLETE", egress_files=older)
+        repo.set_egress_state(session, "run_8e90", EgressState.RULES_PENDING)
+        repo.set_egress_state(session, "run_8e90", EgressState.AWAITING_REVIEW)
+    response = post(web(engine, "manual"), "/ui/_/runs/run_8e90/release")
+    assert response.status_code == 409
+    assert "no recorded sha256" in response.text
+    with db.reading(engine) as session:
+        assert repo.get_run(session, "run_8e90").egress_state == "awaiting_review"
