@@ -191,7 +191,7 @@ class NodeWorker:
                  coordinator=None, workspace_of=None, keep_seconds=None, vault=None,
                  intake=None):
         self.bind = bind
-        # Members' LS Login tokens (node/tokens.py): None when no issuer is set.
+        # The node's own LS Login tokens (node/tokens.py): None unless in `own` mode.
         self.vault = vault
         # Identity checks and REMS applications (node/intake.py).
         self.intake = intake

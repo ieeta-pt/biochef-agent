@@ -802,12 +802,12 @@ EVENT_LABELS = {
         f'{"passed" if event.get("ok") else "failed"}'),
     "node.rems.applied": "REMS application filed in the member's name",
     "node.token.active": lambda event: (
-        "Member's sealed token renewed and held"
-        + (", identity verified from it" if event.get("identity_from_token") else "")),
+        f'Node\'s own token for a member held, from request {event.get("request_id") or "?"}'),
     "node.token.rejected": lambda event: (
-        f'Member\'s token refused by LS Login ({event.get("error") or "?"})'),
+        f'Node\'s own token for a member refused ({event.get("error") or "?"}); '
+        "the member's next request is exchanged again"),
     "node.token.revoked": lambda event: (
-        f'Member\'s token revoked ({event.get("reason") or "?"})'),
+        f'Node\'s own token for a member revoked ({event.get("reason") or "?"})'),
     "tes.start": "TES API started",
     "tes.task.created": "TES task created",
     "tes.task.state": lambda event: f'TES task {str(event.get("state") or "?").lower()}',

@@ -947,17 +947,15 @@ def latest_tes_tasks(session, limit=10):
 LIVE_TOKENS = (TokenState.NEW.value, TokenState.ACTIVE.value)
 
 
-def add_member_token(session, *, study_version_id, member, ls_aai_id, sealed_hash, sealed,
+def add_member_token(session, *, study_version_id, member, ls_aai_id, request_id, token,
                      ends_at, now=None):
-    """A sealed token as received. The same one received again changes nothing."""
-    found = session.exec(select(MemberToken).where(
-        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
-        MemberToken.sealed_hash == sealed_hash)).first()
-    if found is not None:
-        return found
+    """The node's own token, as exchanged from a request's token (`token` encrypted)."""
+    if token_from_request(session, study_version_id, member, request_id) is not None:
+        raise Conflict(f"{member} already has a token from request {request_id}")
+    now = now or utcnow()
     row = MemberToken(study_version_id=study_version_id, member=member,
-                      ls_aai_id=ls_aai_id, sealed_hash=sealed_hash, token=sealed,
-                      ends_at=ends_at, received_at=now or utcnow())
+                      ls_aai_id=ls_aai_id, request_id=request_id, token=token,
+                      ends_at=ends_at, received_at=now, renewed_at=now)
     session.add(row)
     session.flush()
     return row
@@ -965,6 +963,13 @@ def add_member_token(session, *, study_version_id, member, ls_aai_id, sealed_has
 
 def get_member_token(session, token_id):
     return _get(session, MemberToken, token_id)
+
+
+def token_from_request(session, study_version_id, member, request_id):
+    """The node's token exchanged from this request's token, in any state, or None."""
+    return session.exec(select(MemberToken).where(
+        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
+        MemberToken.request_id == request_id)).first()
 
 
 def current_token(session, study_version_id, member):
