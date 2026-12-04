@@ -465,7 +465,6 @@ class Acceptance(SQLModel, table=True):
     member: str = Field(primary_key=True)
     at: datetime = _moment(nullable=False)
     raw: bytes = _raw()
-    sealed_hash: str
     rems_application_id: Optional[int] = None
     rems_state: Optional[str] = None
     rems_checked_at: Optional[datetime] = _moment(nullable=True)

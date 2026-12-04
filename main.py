@@ -978,7 +978,7 @@ def start_node_worker():
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
         node=os.getenv("BIOCHEF_NODE_NAME") or "", vault=vault,
-        intake=node_intake.Intake.from_settings(bind, vault))
+        intake=node_intake.Intake.from_settings(bind))
     return _NodeLoop(worker)
 
 

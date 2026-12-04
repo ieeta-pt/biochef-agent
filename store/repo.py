@@ -1038,7 +1038,7 @@ def unchecked_member_keys(session):
         MemberKey.identity_verified.is_(False), MemberKey.identity_error.is_(None))))
 
 
-def put_acceptance(session, *, study_version_id, member, at, raw, sealed_hash, now=None):
+def put_acceptance(session, *, study_version_id, member, at, raw, now=None):
     """Store an acceptance. An older one than held is ignored: returns None."""
     found = session.get(Acceptance, (study_version_id, member))
     if found is not None:
@@ -1049,7 +1049,7 @@ def put_acceptance(session, *, study_version_id, member, at, raw, sealed_hash, n
         session.delete(found)
         session.flush()
     row = Acceptance(study_version_id=study_version_id, member=member, at=at, raw=raw,
-                     sealed_hash=sealed_hash, received_at=now or utcnow())
+                     received_at=now or utcnow())
     session.add(row)
     session.flush()
     return row

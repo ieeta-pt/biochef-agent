@@ -12,6 +12,7 @@ under its own name. Mapping datasets to workflow inputs is a coordinator follow-
 import base64
 import hashlib
 import json
+import os
 from datetime import timedelta
 
 import audit
@@ -106,8 +107,12 @@ def receive_study(session, raw, *, node, keys, now=None):
     return row
 
 
-def receive_acceptance(session, raw, sealed, *, node, vault, now=None):
-    """A member's acceptance and this node's sealed token. None if an older one."""
+def receive_acceptance(session, raw, *, now=None):
+    """A member's signed acceptance. None if an older one than held.
+
+    It carries no token (SPEC 6.8): a node that needs the member's token gets it
+    with each of their job requests.
+    """
     document = _object(raw, "acceptance")
     version = repo.study_version_named(session, document.get("study_id"),
                                        document.get("version"))
@@ -119,23 +124,8 @@ def receive_acceptance(session, raw, sealed, *, node, vault, now=None):
         raise IntakeError("the acceptance is not by a member who runs jobs")
     if not es256_valid(key.signing_key, document.get("signature"), _unsigned(document)):
         raise IntakeError("the member's signature on the acceptance does not verify")
-    expected = (document.get("sealed_tokens") or {}).get(node)
-    if not isinstance(expected, str):
-        raise IntakeError(f"the acceptance names no token for {node}")
-    if version.ends_at is None:
-        raise IntakeError("the study version has no ends_at")
-    row = repo.put_acceptance(session, study_version_id=version.id, member=key.member,
-                              at=_time(document.get("at"), "at"), raw=raw,
-                              sealed_hash=expected, now=now)
-    if row is None:
-        return None
-    try:
-        vault.store_sealed(session, study_version_id=version.id, member=key.member,
-                           ls_aai_id=key.ls_aai_id, sealed=sealed, expected_hash=expected,
-                           ends_at=version.ends_at, now=now)
-    except ValueError as refused:
-        raise IntakeError(str(refused)) from None
-    return row
+    return repo.put_acceptance(session, study_version_id=version.id, member=key.member,
+                               at=_time(document.get("at"), "at"), raw=raw, now=now)
 
 
 def receive_workflow(session, raw, *, study_id, version, now=None):
@@ -158,17 +148,17 @@ def receive_workflow(session, raw, *, study_id, version, now=None):
 class Intake:
     """The tick's part: identity checks, then REMS applications and their state."""
 
-    def __init__(self, bind, *, verifier=None, rems=None, vault=None):
+    def __init__(self, bind, *, verifier=None, rems=None):
         self.bind = bind
         self.verifier = verifier
         self.rems = rems
-        self.vault = vault
 
     @classmethod
-    def from_settings(cls, bind, vault):
-        verifier = identity.Verifier.from_settings() if vault is not None else None
-        return cls(bind, verifier=verifier, rems=rems_client.Client.from_settings(),
-                   vault=vault)
+    def from_settings(cls, bind):
+        """Identity checks with an LS Login issuer set, REMS with BIOCHEF_REMS_URL."""
+        issuer = (os.getenv("BIOCHEF_LS_LOGIN_ISSUER") or "").strip()
+        verifier = identity.Verifier.from_settings() if issuer else None
+        return cls(bind, verifier=verifier, rems=rems_client.Client.from_settings())
 
     def advance(self, now=None):
         now = now or repo.utcnow()
@@ -208,20 +198,19 @@ class Intake:
                 version = repo.get_study_version(session, row.study_version_id)
                 key = next(k for k in repo.member_keys(session, version.id)
                            if k.member == row.member)
-                token = repo.current_token(session, version.id, row.member)
                 values = [getattr(repo.dataset_binding(session, d), "visa_value", None)
                           for d in version.datasets]
                 older = (repo.open_applications_before(session, version, row.member)
                          if row.rems_application_id is None else [])
                 due.append((row.study_version_id, row.member, row.rems_application_id,
-                            key, version, token, values, older))
-        for version_id, member, app_id, key, version, token, values, older in due:
+                            key, version, values, older))
+        for version_id, member, app_id, key, version, values, older in due:
             try:
                 if app_id is None:
-                    # Filed only for a member whose identity and token checked out,
-                    # and for datasets bound here with a visa value (the REMS resid).
-                    if (not key.identity_verified or token is None
-                            or token.state != "active" or None in values):
+                    # Filed only for a member whose identity checked out, and for
+                    # datasets bound here with a visa value (the REMS resid). No
+                    # token is needed: the node's REMS key applies in their name.
+                    if not key.identity_verified or None in values:
                         continue
                     self.rems.ensure_user(key.ls_aai_id, key.display_name, None)
                     app_id = self.rems.apply(key.ls_aai_id, values, version.digest,
@@ -286,7 +275,7 @@ def dac_view(version):
 
 
 def sealed_from_base64(text):
-    """A SealedToken's ciphertext, as coordinator#9 carries it."""
+    """A sealed token's ciphertext, as the coordinator carries it next to a job request."""
     try:
         return base64.b64decode(text, validate=True)
     except (TypeError, ValueError):
