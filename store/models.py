@@ -257,7 +257,11 @@ class OutgoingMessage(SQLModel, table=True):
     """A signed document for the coordinator, kept until something sends it.
 
     Signed when the decision is made, so what goes out is what was decided then,
-    whenever the sending happens.
+    whenever the sending happens. A released result's age ciphertext is kept
+    beside it, in `ciphertext`, and cleared once it is sent or given up: the
+    signed statement names its digest and size, and stays as the record. A
+    message is given up (`abandoned_at`, with the reason) when the coordinator
+    no longer holds its task or refuses it for good; nothing more is tried.
     """
 
     __tablename__ = "outgoing_message"
@@ -270,6 +274,10 @@ class OutgoingMessage(SQLModel, table=True):
     document: bytes = _raw()
     created_at: datetime = _moment(nullable=False)
     sent_at: Optional[datetime] = _moment(nullable=True)
+    ciphertext: Optional[bytes] = Field(default=None,
+                                        sa_column=Column(LargeBinary, nullable=True))
+    abandoned_at: Optional[datetime] = _moment(nullable=True)
+    abandoned_reason: Optional[str] = None
 
 
 class TesTask(SQLModel, table=True):
@@ -381,6 +389,12 @@ Setting `posted_to_coordinator_at` back to null would make a decision the
 coordinator already holds look undoable.
 """
 
+CLEAR_ONLY = {
+    OutgoingMessage: ("ciphertext",),
+}
+"""Fields that may be cleared and never changed to anything else: a result's
+ciphertext is what its signed statement names."""
+
 EGRESS_FIELDS = ("egress_files", "airlock_ticket", "airlock_at")
 """What a run's review is about. Written while the rules run, then fixed:
 release reads the passing files back from `egress_files`, so a later write
@@ -407,6 +421,10 @@ def _refuse_changes_to_immutable_fields(session, _context, _instances):
             history = state.attrs[name].history
             if history.has_changes() and _before(history) is not None:
                 raise ImmutableField(f"{kind.__name__}.{name} is already set")
+        for name in CLEAR_ONLY.get(kind, ()):
+            if (state.attrs[name].history.has_changes()
+                    and getattr(instance, name) is not None):
+                raise ImmutableField(f"{kind.__name__}.{name} may only be cleared")
         if kind is RunSummary:
             egress = state.attrs["egress_state"].history
             stages = {_before(egress), instance.egress_state}

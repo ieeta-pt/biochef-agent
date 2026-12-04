@@ -99,6 +99,9 @@ class EgressState(str, Enum):
     RELEASED = "released"
     WITHHELD = "withheld"
     SENT = "sent"
+    # Released, and given up on: the coordinator let go of the task (its lease,
+    # a cancel, a 404) or refused the result for good. Nothing more is tried.
+    UNDELIVERED = "undelivered"
 
 
 EGRESS_ALLOWED = {
@@ -108,9 +111,11 @@ EGRESS_ALLOWED = {
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
     # Withheld after a release when the files are no longer what was released.
-    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD},
+    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD,
+                           EgressState.UNDELIVERED},
     EgressState.WITHHELD: set(),
     EgressState.SENT: set(),
+    EgressState.UNDELIVERED: set(),
 }
 
 class MessageKind(str, Enum):
@@ -119,7 +124,8 @@ class MessageKind(str, Enum):
     RELEASED_RESULT = "released_result"
 
 
-EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD})
+EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD,
+                             EgressState.UNDELIVERED})
 """Where the retention clock starts. Before this, outputs are still needed."""
 
 TES_LEASE_SECONDS = 30

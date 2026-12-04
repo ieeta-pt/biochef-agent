@@ -708,7 +708,8 @@ def test_a_checked_task_whose_answer_has_not_left_is_not_held(node, verdict, sta
 @pytest.mark.parametrize(("run", "egress", "state"), [
     ("QUEUED", "not_ready", "queued"), ("RUNNING", "not_ready", "running"),
     ("COMPLETE", "awaiting_review", "barrier_1"), ("COMPLETE", "awaiting_airlock", "barrier_1"),
-    ("COMPLETE", "released", "barrier_1"), ("COMPLETE", "sent", None)])
+    ("COMPLETE", "released", "barrier_1"), ("COMPLETE", "sent", None),
+    ("COMPLETE", "undelivered", None)])
 def test_the_lease_is_kept_until_the_result_has_left(node, run, egress, state):
     engine, keys = node
     step = _held_task(engine, keys)
@@ -732,6 +733,17 @@ def test_a_withheld_result_keeps_its_lease_until_its_notice_has_left(node):
     with db.writing(engine) as session:
         repo.message_of(session, "run_1", MessageKind.WITHHELD_RESULT).sent_at = NOW
     assert states(step) == []
+
+
+def test_a_withheld_result_whose_notice_was_given_up_keeps_no_lease(node):
+    from store.states import MessageKind
+    engine, keys = node
+    step = _held_task(engine, keys)
+    _run(engine, "COMPLETE", "withheld")
+    with db.writing(engine) as session:
+        message = repo.add_message(session, "run_1", MessageKind.WITHHELD_RESULT, b"{}", NOW)
+        repo.abandon_message(session, message.id, "result_409", NOW)
+    assert task_row(engine).lost_at is None and states(step) == []
 
 
 @pytest.mark.parametrize(("run", "event"), [
@@ -868,3 +880,23 @@ def test_a_withheld_partial_is_only_committed():
     coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
         partial)
     assert [path for _, path, _ in fake.calls] == ["/tasks/tk_1/attempts/1/commit"]
+
+
+@pytest.mark.parametrize("attempt", ["1/../../approvals", "one", None])
+def test_an_attempt_that_is_not_a_number_sends_nothing(attempt):
+    partial = {"node": NODE, "attempt": 1, "signature": "s", "ciphertext": None,
+               "statement": {"predicate": {"task_id": "tk_1", "attempt": attempt}}}
+    fake = FakeCoordinator({})
+    with pytest.raises((TypeError, ValueError)):
+        coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
+            partial)
+    assert fake.calls == []
+
+
+def test_a_task_id_cannot_leave_its_path():
+    partial = {"node": NODE, "attempt": 1, "signature": "s", "ciphertext": None,
+               "statement": {"predicate": {"task_id": "../approvals", "attempt": 1}}}
+    fake = FakeCoordinator({("POST", "/tasks/..%2Fapprovals/attempts/1/commit"): (200, {})})
+    coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
+        partial)
+    assert fake.paths() == ["/tasks/..%2Fapprovals/attempts/1/commit"]
