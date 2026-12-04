@@ -6,6 +6,7 @@ know. Nothing is carried over from the mocks.
 
 import hashlib
 import json
+import os
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -758,6 +759,11 @@ EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
     "node.egress.sent": "Result encrypted, signed and sent",
     "node.egress.not_sent": "Result withheld, the files no longer match the release",
+    "node.workspace.orphan_found": "Run directory left by a restart found, kept for now",
+    "node.workspace.orphan_removed": "Run directory left by a restart removed",
+    "node.workspace.orphan_kept": "Run directory left by a restart not removed",
+    "node.workspace.orphan_not_removed": "Run directory left by a restart still on disk",
+    "node.workspace.orphan_not_finished": "What a lost run left could not be ended",
     "node.runner.isolation_not_required": lambda event: (
         f'Network isolation turned off for the {event.get("runner") or "runner"} runner'),
     "node.runner.network_check": lambda event: (
@@ -987,6 +993,28 @@ def _tes_card(session, now):
             "total": sum(counts.values()), "tasks": tasks}
 
 
+def _left_behind(session, settings):
+    """Run directories a restart left behind, as the API process found them (6.5)."""
+    if not settings.run_root:
+        return ("text-muted", "Not looked for: BIOCHEF_RUN_ROOT is not set, so run "
+                "directories are in the system's shared temporary directory")
+    rows = repo.leftover_workspace_dirs(session)
+    waiting = [row for row in rows if row.removal_failed_at is None]
+    if not waiting:
+        return ("", "None waiting to be removed")
+    last = fmt.minute(max(row.remove_at for row in waiting))
+    count = f"{len(waiting)} found" if len(waiting) > 1 else "1 found"
+    return ("text-warn", f"{count} at the last start, removed by {last}")
+
+
+def _not_removed(session, settings):
+    """Left-behind directories that stayed on disk when removed (6.5)."""
+    if not settings.run_root:
+        return []
+    return [os.path.basename(row.path) for row in repo.leftover_workspace_dirs(session)
+            if row.removal_failed_at is not None]
+
+
 def node_page(session, settings, keys, events, now):
     orphans = events_without_decision(session, events)
     rows = _audit_rows(session, events)
@@ -1009,6 +1037,8 @@ def node_page(session, settings, keys, events, now):
         if settings.bindings_from_ui
         else ("Config file only", "config file and this page"),
         "root": settings.local_root or "Not set",
+        "left_behind": _left_behind(session, settings),
+        "not_removed": _not_removed(session, settings),
         "retention": (f"Kept {_span(settings.keep_outputs_seconds)}, at most "
                       f"{settings.max_retained_runs} runs, then deleted"),
         "signatures": SIGNING_TEXT.get(settings.signing_mode, settings.signing_mode),
