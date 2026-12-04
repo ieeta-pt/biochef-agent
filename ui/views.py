@@ -6,13 +6,16 @@ know. Nothing is carried over from the mocks.
 
 import hashlib
 import json
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from node import review
+from node import egress, review
+from node.keys import short_fingerprint
 from store import repo
-from store.states import (Action, ResultRecipients, SubjectType, Verdict,
-                          VersionState)
+from store.errors import NotFound
+from store.models import Decision
+from store.states import (FAILED_RUN_STATES, Action, MessageKind, ResultRecipients,
+                          SubjectType, Verdict, VersionState)
 from ui import compare, format as fmt
 
 UNKNOWN_MEMBER = "unknown member"
@@ -494,7 +497,9 @@ def request_rows(session, study_id, offset=0):
                 request.member, UNKNOWN_MEMBER),
             "workflow": titles.get(request.workflow_digest,
                                    fmt.short_digest(request.workflow_digest)),
-            "check": _check_pill(request), "run": _run_text(session, request)})
+            "check": _check_pill(request), "run": _run_text(session, request),
+            "run_id": (request.run_id if request.verdict == Verdict.ACCEPTED.value
+                       else None)})
     total = repo.count_requests_of_study(session, study_id)
     shown = offset + len(rows)
     return {"rows": rows, "older": max(0, total - shown), "next_offset": shown,
@@ -624,6 +629,304 @@ def requests_page(session, now, shown="all", selected=None, required_visa=None):
             "rows": [_request_row(session, row) for row in rows],
             "panel": (_request_panel(session, chosen, required_visa) if chosen
                       else None)}
+
+
+# Run
+
+STEP_PILLS = {"COMPLETE": "ok", "RUNNING": "info", "FAILED": "bad", "PENDING": "mute"}
+RUN_PILLS = {"COMPLETE": "ok", "RUNNING": "info", "QUEUED": "mute",
+             "INITIALIZING": "info", "CANCELING": "warn", "CANCELED": "mute",
+             "EXECUTOR_ERROR": "bad", "SYSTEM_ERROR": "bad"}
+EGRESS_LABELS = {
+    "not_ready": ("mute", "Egress not started"),
+    "rules_pending": ("mute", "Checking output rules"),
+    "awaiting_airlock": ("warn", "Waiting for the airlock"),
+    "awaiting_review": ("warn", "Waiting for your review"),
+    "released": ("ok", "Released"), "withheld": ("bad", "Withheld"),
+    "sent": ("ok", "Result sent")}
+LIVE_STATES = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")
+
+
+def _size(bytes_):
+    if bytes_ is None:
+        return "unknown"
+    if bytes_ >= 1_000_000:
+        return f"{bytes_ / 1_000_000:.1f} MB"
+    if bytes_ >= 1_000:
+        return f"{bytes_ // 1_000} KB"
+    return f"{bytes_} B"
+
+
+def _duration(step):
+    if not step.get("started_at") or not step.get("ended_at"):
+        return None
+    start = datetime.fromisoformat(step["started_at"])
+    end = datetime.fromisoformat(step["ended_at"])
+    return f"{max(1, round((end - start).total_seconds() / 60))} min"
+
+
+def _egress_decision(session, run_id):
+    about = repo.decisions_about(session, SubjectType.EGRESS, run_id)
+    return about[0] if about else None
+
+
+def run_page(session, run, tab, settings, log="run"):
+    request = (repo.get_request(session, run.request_id)
+               if run.request_id else None)
+    study = workflow = member = None
+    if request is not None:
+        study, titles, labels = _titles_of_study(session, request)
+        workflow = titles.get(request.workflow_digest,
+                              fmt.short_digest(request.workflow_digest))
+        member = labels.get(request.member, UNKNOWN_MEMBER)
+    files = run.egress_files
+    # A request's run that ended with an error has nothing to send: it waits for
+    # no egress, and its workspace follows the retention setting from its end.
+    failed = (run.request_id is not None and run.state in FAILED_RUN_STATES
+              and run.egress_state == "not_ready")
+    held = sum(row.get("verdict") == "held_back" for row in files)
+    good = sum(row.get("verdict") == "pass" for row in files)
+    decision = _egress_decision(session, run.run_id)
+    notice = repo.message_of(session, run.run_id, MessageKind.WITHHELD_RESULT)
+    can_undo = bool(decision and not repo.has_left(decision)
+                    and run.egress_state in ("released", "withheld"))
+    return {
+        "id": run.run_id, "tab": tab, "log": log,
+        "request_id": run.request_id, "study": study, "workflow": workflow,
+        "member": member,
+        "started": fmt.minute(run.started_at) if run.started_at else None,
+        "ended": fmt.minute(run.ended_at) if run.ended_at else None,
+        "state": run.state, "state_pill": RUN_PILLS.get(run.state, "mute"),
+        "egress": (("mute", "Nothing leaves, the run failed") if failed
+                   else EGRESS_LABELS[run.egress_state]),
+        "egress_state": run.egress_state, "failed": failed,
+        "kept_until": fmt.minute(run.retain_until) if run.retain_until else None,
+        "mode": settings.egress_mode,
+        "steps": [{"id": row["id"], "state": row["state"],
+                   "pill": STEP_PILLS.get(row["state"], "mute"),
+                   "time": _duration(row)} for row in run.steps],
+        "files": [{"file": row["file"], "size": _size(row["size"]),
+                   "pass": row.get("verdict") == "pass",
+                   "judged": row.get("verdict") is not None,
+                   "reason": row.get("reason"),
+                   "unverified": row.get("unverified", [])} for row in files],
+        "good": good, "held": held,
+        "unverified": egress.unverified(run),
+        "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
+        "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
+                              else None},
+        "review_open": (run.egress_state == "awaiting_review"
+                        and settings.egress_mode == "manual"),
+        "decision": decision and {
+            "id": decision.id, "by": decision.user, "at": fmt.minute(decision.at),
+            "action": decision.action, "can_undo": can_undo},
+        "live": run.state in LIVE_STATES,
+        "can_cancel": run.state in ("QUEUED", "INITIALIZING", "RUNNING")
+        and not run.cancel_requested,
+        "cancel_requested": run.cancel_requested,
+        "log_tabs": ["run"] + [row["id"] for row in run.steps],
+        "log_text": _log_text(run, log), "node_logs_ready": not run.state in LIVE_STATES,
+        "has_manifest": run.manifest_path is not None,
+        "exit_code": run.exit_code,
+    }
+
+
+def _log_text(run, log):
+    if log == "run":
+        return (run.log_stdout + run.log_stderr) or "Nothing logged yet."
+    entry = run.node_logs.get(log)
+    if entry is None:
+        return "This step has no log. Per step logs exist only after the run ends."
+    return (entry.get("stdout", "") + entry.get("stderr", "")) or "Nothing logged."
+
+
+# Node
+
+ISOLATED_RUNNERS = ()
+"""Runners whose steps have no network. None yet (parts 9 and 9b)."""
+
+SIGNING_TEXT = {"strict": "strict · unsigned tools never run",
+                "warn": "warn · unsigned tools run, with a warning",
+                "off": "off · tool signatures are not checked"}
+ACTIONS = {"approve": "approved", "refuse": "refused", "withdraw": "withdrawn",
+           "release": "released", "withhold": "withheld", "bind": "bound",
+           "unbind": "unbound", "cancel": "cancelled"}
+SUBJECTS = {"study_version": "Study version", "workflow_version": "Workflow version",
+            "request": "Request", "run": "Run", "egress": "Egress",
+            "dataset_binding": "Dataset"}
+AUDIT_ROWS = 50
+
+EVENT_LABELS = {
+    "node.egress.notice": "Notice of a withheld result signed",
+    "node.egress.sent": "Result encrypted, signed and sent",
+    "node.egress.not_sent": "Result withheld, the files no longer match the release",
+}
+"""Words for the events that are not a decision, a request check or a run state. A text
+or a function of the event. An event with no entry here is shown by `_humanise`, so
+a new kind of event is readable before anyone has written its line."""
+
+
+def _humanise(name):
+    words = name.replace(".", " ").replace("_", " ").strip()
+    return words[:1].upper() + words[1:] if words else "Unnamed event"
+
+
+def _coordinator_card(session, settings, now):
+    status = repo.node_status(session)
+    if status is None or status.last_poll_at is None:
+        return {"kind": "mute", "headline": "Not connected yet", "detail": None}
+    last = fmt.ago(status.last_poll_at, now)
+    success = status.last_success_at
+    limit = timedelta(seconds=3 * settings.poll_seconds)
+    if success is None or now - success > limit:
+        since = fmt.minute(success) if success else "the first poll"
+        return {"kind": "bad", "headline": f"Offline since {since}",
+                "detail": f"Last poll {last}"}
+    return {"kind": "ok", "headline": "Online", "detail": f"Last poll {last}"}
+
+
+def _federation_card(session):
+    latest = repo.latest_federation_list(session)
+    if latest is None:
+        return {"kind": "mute", "headline": "No signed site list yet", "detail": None}
+    return {"kind": "ok", "headline": "Up to date",
+            "detail": f'{compare.plural(len(latest.nodes), "node")} · list v{latest.version}'}
+
+
+def _span(seconds):
+    if seconds % 3600 == 0:
+        return compare.plural(seconds // 3600, "hour")
+    if seconds % 60 == 0:
+        return compare.plural(seconds // 60, "minute")
+    return compare.plural(seconds, "second")
+
+
+def _event_text(event):
+    name = event.get("event", "")
+    if name == "node.decision":
+        subject = SUBJECTS.get(event.get("subject_type"), "Subject")
+        return f'{subject} {ACTIONS.get(event.get("action"), event.get("action"))}'
+    if name == "node.decision.undone":
+        return "Decision undone"
+    if name == "node.request.checked":
+        if event.get("verdict") == "refused":
+            return f'Request refused, {CHECK_LABELS.get(event.get("failed_check"), "")}'
+        if event.get("verdict") == "joined":
+            return "Repeated request joined existing run"
+        return "Request accepted"
+    if name == "run.state":
+        return f'Run {event.get("state")}'
+    if name == "unreadable":
+        return f'Unreadable line {event.get("line")}'
+    label = EVENT_LABELS.get(name)
+    if label is not None:
+        return label(event) if callable(label) else label
+    return _humanise(name)
+
+
+def _subject_name(session, subject_type, subject_id):
+    """What a person calls a version, where the trail has only its number."""
+    try:
+        number = int(subject_id)
+    except (TypeError, ValueError):
+        return None
+    try:
+        if subject_type == "study_version":
+            return version_title(session, repo.get_study_version(session, number))
+        if subject_type == "workflow_version":
+            return workflow_title(repo.get_workflow_version(session, number))
+    except NotFound:
+        pass            # a trail outlives the rows it names: say the number
+    return None
+
+
+def _audit_row(session, event, undone=None):
+    """One line of the trail. `undone` is the decision event an undo takes back."""
+    kind, subject_id = event.get("subject_type"), event.get("subject_id")
+    if undone is not None:
+        kind, subject_id = undone.get("subject_type"), undone.get("subject_id")
+    subject = (_subject_name(session, kind, subject_id) or subject_id
+               or event.get("request_id") or event.get("run_id")
+               or (f'decision {event["decision_id"]}' if event.get("decision_id")
+                   else None) or "n/a")
+    when = event.get("at")
+    try:
+        when = fmt.minute(datetime.fromisoformat(when))
+    except (TypeError, ValueError):
+        when = "n/a"
+    return {"when": when, "event": _event_text(event), "subject": str(subject),
+            "by": event.get("user") or event.get("caller") or "agent",
+            "signed": "node key" if event.get("signed") else "n/a",
+            "bad": event.get("event") == "unreadable"}
+
+
+def _audit_rows(session, events):
+    """The rows of the trail in its own order. An undo names the subject of the
+    decision it takes back, which it does not carry, from the event that made it."""
+    decided, rows = {}, []
+    for event in events:
+        undone = None
+        if event.get("event") == "node.decision":
+            decided[event.get("decision_id")] = event
+        elif event.get("event") == "node.decision.undone":
+            undone = decided.get(event.get("decision_id"))
+        rows.append(_audit_row(session, event, undone))
+    return rows
+
+
+def events_without_decision(session, events):
+    """Decision events with no decision behind them (section 8.7).
+
+    An event is written before its transaction commits, so a commit that fails
+    leaves one. Matched on more than the id, because SQLite gives the id of a
+    rolled back row to the next decision. An undone event cancels the latest
+    decision event with that id, since that decision was deleted on purpose.
+    """
+    open_events = []
+    for event in events:
+        if event.get("event") == "node.decision":
+            open_events.append(event)
+        elif event.get("event") == "node.decision.undone":
+            for index in range(len(open_events) - 1, -1, -1):
+                if open_events[index].get("decision_id") == event.get("decision_id"):
+                    del open_events[index]
+                    break
+    missing = []
+    for event in open_events:
+        row = session.get(Decision, event.get("decision_id"))
+        if row is None or (row.subject_type, row.subject_id, row.action, row.user) != (
+                event.get("subject_type"), event.get("subject_id"),
+                event.get("action"), event.get("user")):
+            missing.append(event)
+    return missing
+
+
+def node_page(session, settings, keys, events, now):
+    orphans = events_without_decision(session, events)
+    isolated = settings.runner in ISOLATED_RUNNERS
+    rows = _audit_rows(session, events)
+    return {
+        "signing": keys.signing_fingerprint, "encryption": keys.encryption_fingerprint,
+        "signing_short": short_fingerprint(keys.signing_fingerprint),
+        "encryption_short": short_fingerprint(keys.encryption_fingerprint),
+        "federation": _federation_card(session),
+        "coordinator": _coordinator_card(session, settings, now),
+        "runner": settings.runner, "busy": repo.count_busy_runs(session),
+        "slots": settings.max_concurrent_runs, "isolated": isolated,
+        "egress": ("Through the TRE airlock", "review in the agent")
+        if settings.egress_mode == "airlock"
+        else ("Review in the agent", "through the TRE airlock"),
+        "bindings": ("Config file and this page", "config file only")
+        if settings.bindings_from_ui
+        else ("Config file only", "config file and this page"),
+        "root": settings.local_root or "Not set",
+        "retention": (f"Kept {_span(settings.keep_outputs_seconds)}, at most "
+                      f"{settings.max_retained_runs} runs, then deleted"),
+        "signatures": SIGNING_TEXT.get(settings.signing_mode, settings.signing_mode),
+        "events": list(reversed(rows))[:AUDIT_ROWS],
+        "orphans": [_audit_row(session, event) for event in orphans],
+        "orphan_ids": [event.get("decision_id") for event in orphans],
+    }
 
 
 # Datasets

@@ -10,7 +10,7 @@ waiting for it.
 """
 
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, update
 from sqlmodel import select
@@ -18,13 +18,14 @@ from sqlmodel import select
 from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
                           IllegalTransition, NotFound, StaleList)
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
-                          NodeStatus, Request, RunSummary, Study, StudyVersion,
-                          WorkflowVersion)
+                          NodeStatus, OutgoingMessage, Request, RunSummary, Study,
+                          StudyVersion, WorkflowVersion)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
-                          EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
+                          EGRESS_ALLOWED, EGRESS_FINISHED, FAILED_RUN_STATES,
+                          STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
-                          Action, RefusalCode, SubjectType, VersionState,
-                          Verdict)
+                          Action, MessageKind, RefusalCode, SubjectType,
+                          VersionState, Verdict)
 
 
 SHORT_ID_LENGTH = 8
@@ -671,6 +672,101 @@ def set_egress_state(session, run_id, state, now=None, *, retain_seconds=None):
         moment = (now or utcnow()).timestamp() + retain_seconds
         row.retain_until = datetime.fromtimestamp(moment, timezone.utc)
     return row
+
+
+def runs_in_egress_state(session, state):
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.egress_state == state.value)))
+
+
+def runs_not_finished(session):
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state.in_(("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")))))
+
+
+def runs_ready_for_egress(session):
+    """Finished runs of a request that no output rule has looked at yet."""
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state == "COMPLETE",
+        RunSummary.request_id.is_not(None),
+        RunSummary.workspace_path.is_not(None),
+        RunSummary.egress_state == EgressState.NOT_READY.value)))
+
+
+def failed_runs_without_clock(session):
+    """Runs of a request that ended with an error, kept and with no clock yet."""
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state.in_(FAILED_RUN_STATES),
+        RunSummary.request_id.is_not(None),
+        RunSummary.workspace_path.is_not(None),
+        RunSummary.retain_until.is_(None),
+        RunSummary.egress_state == EgressState.NOT_READY.value)))
+
+
+def start_clock_of_failed_run(session, run_id, now=None, *, retain_seconds):
+    """The retention clock of a request's run that ended with an error.
+
+    It has nothing to send, so it does not wait for egress: it is kept for the
+    usual time, counted from when it ended, as a run with no egress is. The first
+    clock stays.
+    """
+    row = get_run(session, run_id)
+    if (row.request_id is None or row.state not in FAILED_RUN_STATES
+            or row.egress_state != EgressState.NOT_READY.value):
+        raise Conflict(f"run {run_id} is not a request's run that ended with an error")
+    if row.retain_until is None:
+        start = row.ended_at or now or utcnow()
+        row.retain_until = start + timedelta(seconds=retain_seconds)
+    return row
+
+
+def reopen_review(session, run_id):
+    """Undo of a person's release or withholding, and the only way back."""
+    row = get_run(session, run_id)
+    row.egress_state = EgressState.AWAITING_REVIEW.value
+    row.retain_until = None
+    return row
+
+
+def add_message(session, run_id, kind, document, now=None):
+    """Keep a signed document for the coordinator. One of each kind per run."""
+    get_run(session, run_id)
+    row = OutgoingMessage(run_id=run_id, kind=MessageKind(kind).value,
+                          document=document, created_at=now or utcnow())
+    session.add(row)
+    session.flush()
+    return row
+
+
+def message_of(session, run_id, kind):
+    return session.exec(select(OutgoingMessage).where(
+        OutgoingMessage.run_id == run_id,
+        OutgoingMessage.kind == MessageKind(kind).value)).first()
+
+
+def unsent_messages(session):
+    """What is waiting for the coordinator, oldest first. Sending it is part 8."""
+    return list(session.exec(select(OutgoingMessage)
+                             .where(OutgoingMessage.sent_at.is_(None))
+                             .order_by(OutgoingMessage.created_at, OutgoingMessage.id)))
+
+
+def mark_message_sent(session, message_id, now=None):
+    row = _get(session, OutgoingMessage, message_id)
+    if row.sent_at is not None:
+        raise AlreadyPosted(f"message {message_id} was already sent")
+    row.sent_at = now or utcnow()
+    return row
+
+
+def delete_unsent_message(session, run_id, kind):
+    """Undo of what the message says. Refused once it has gone, in one statement."""
+    result = session.exec(delete(OutgoingMessage).where(
+        OutgoingMessage.run_id == run_id,
+        OutgoingMessage.kind == MessageKind(kind).value,
+        OutgoingMessage.sent_at.is_(None)))
+    if result.rowcount == 0 and message_of(session, run_id, kind) is not None:
+        raise AlreadyPosted(f"the {kind} message of {run_id} was already sent")
 
 
 def runs_with_workspaces(session):
