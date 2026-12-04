@@ -5,7 +5,12 @@
     <button type="button" role="tab" aria-selected="{{ 'true' if detail.tab == name else 'false' }}" class="tab-button {{ 'tab-on' if detail.tab == name }}" hx-get="/ui/_/runs/{{ detail.id }}/tab/{{ name }}" hx-target="#run-tabs" hx-swap="outerHTML">{{ label }}</button>
     {% endfor %}
   </div>
-  {% if detail.tab == 'egress' %}
+  {% if detail.tab == 'egress' and detail.failed %}
+  <section aria-label="Egress" class="card flex flex-col gap-1 p-4 text-[13px]">
+    <span>Nothing leaves this node: the run ended with {{ detail.state }}, so there is no result to review or send.</span>
+    <span class="text-muted">{% if detail.kept_until %}The workspace is kept until {{ detail.kept_until }}, then removed.{% else %}The workspace is kept for the retention setting on the Node page, counted from the end of the run.{% endif %}</span>
+  </section>
+  {% elif detail.tab == 'egress' %}
   <section aria-label="Egress steps" class="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3">
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">1 · Output rules</span>
