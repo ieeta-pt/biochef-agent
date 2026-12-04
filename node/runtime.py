@@ -190,7 +190,7 @@ class NodeWorker:
     def __init__(self, bind, *, cancel, retained, keys, node, airlock=None, policy=None,
                  coordinator=None, workspace_of=None, keep_seconds=None, vault=None):
         self.bind = bind
-        # Members' LS Login tokens (node/tokens.py): None when no issuer is set.
+        # The node's own LS Login tokens (node/tokens.py): None unless in `own` mode.
         self.vault = vault
         self.cancel = cancel
         self.retained = retained
