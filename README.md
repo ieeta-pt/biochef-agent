@@ -339,6 +339,8 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key. Its bot user has the user-owner role, to create each member's REMS user, so it can also change users; its allow list covers applying, reading and creating users, never approving or closing. Required with `BIOCHEF_REMS_URL`, never in the environment |
 | `BIOCHEF_REMS_BOT_USER` | | the REMS user that key belongs to; required with `BIOCHEF_REMS_URL` |
 | `BIOCHEF_REMS_ACCEPT_LICENSES` | `false` | `true` accepts every REMS license of an application in the member's name, **for test setups only**: nobody showed the member those terms. Off, an application with licenses stays a draft that the member finishes in REMS |
+| `BIOCHEF_SDA_URL` | | the GDI starter kit archive's download service, for `sda` dataset bindings; https |
+| `BIOCHEF_SDA_INSECURE_HTTP` | `false` | `true` allows an http `BIOCHEF_SDA_URL`, only for a private network such as tre-simulation's; the member's token travels in the clear |
 | `BIOCHEF_UI_HOST` | `127.0.0.1` | interface the UI binds to |
 | `BIOCHEF_UI_PORT` | `8081` | UI port |
 | `BIOCHEF_UI_IDENTITY` | | `header` or `dev`, no default, see [The page for a node's data manager](#the-page-for-a-nodes-data-manager) |
