@@ -305,6 +305,28 @@ class TesTask(SQLModel, table=True):
     sizes: List[Any] = _json(list)
 
 
+class WorkspaceDir(SQLModel, table=True):
+    """A run directory the API process made on a node (SPEC.md, section 6.5).
+
+    Recorded when the directory is made, before any step runs, so the record is
+    in the database and not in the directory, where a run's steps could change
+    it. The row goes when the directory is removed the usual way. One a restart
+    left behind is found from here at the next start, given the usual retention
+    time (`remove_at`), and removed when it runs out.
+    """
+
+    __tablename__ = "workspace_dir"
+
+    path: str = Field(primary_key=True)
+    kind: str
+    """`run` for a run's directory, `check` for the network check at start."""
+    run_id: Optional[str] = None
+    created_at: datetime = _moment(nullable=False)
+    remove_at: Optional[datetime] = _moment(nullable=True)
+    removal_failed_at: Optional[datetime] = _moment(nullable=True)
+    """When removing it left it on disk. Not tried again until the next start."""
+
+
 class TesListener(SQLModel, table=True):
     """Which TES API listener holds this database, as a lease (SPEC.md, section 14.4).
 
@@ -421,7 +443,7 @@ def _refuse_changes_to_immutable_fields(session, _context, _instances):
 __all__ = ["Decision", "DatasetBinding", "FederationList", "MemberKey",
            "NodeStatus", "Request", "RunSummary", "Study", "StudyVersion", "TesListener",
            "TesTask",
-           "UtcDateTime", "WorkflowVersion"]
+           "UtcDateTime", "WorkflowVersion", "WorkspaceDir"]
 
 
 class MemberToken(SQLModel, table=True):

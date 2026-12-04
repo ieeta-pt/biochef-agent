@@ -958,3 +958,15 @@ def test_the_helper_refuses_anyone_but_root(tmp_path):
     done = subprocess.run([str(STEP_ROOT), "finish", str(tmp_path)],
                           capture_output=True, text=True)
     assert done.returncode == 2 and "must run as root" in done.stderr
+
+
+def test_finish_says_when_the_server_cannot_be_told_and_still_clears(host, tmp_path):
+    from runner import RunnerError
+    runner = host.make()
+    host.server.stop()
+    ws = tmp_path / "runs" / "biochef-run-wf_6"
+    ws.mkdir(parents=True)
+    (host.staging / ws.name).mkdir()
+    with pytest.raises(RunnerError, match="could not be told"):
+        runner.finish(_Workspace(ws))
+    assert not (host.staging / ws.name).exists()

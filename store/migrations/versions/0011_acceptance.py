@@ -1,7 +1,7 @@
 """Acceptances, REMS applications and the study's end (SPEC.md, sections 6.1 and 6.8).
 
-Revision ID: 0010
-Revises: 0009
+Revision ID: 0011
+Revises: 0010
 """
 
 from alembic import op
@@ -9,8 +9,8 @@ import sqlalchemy as sa
 import store.types
 
 
-revision = '0010'
-down_revision = '0009'
+revision = '0011'
+down_revision = '0010'
 branch_labels = None
 depends_on = None
 
