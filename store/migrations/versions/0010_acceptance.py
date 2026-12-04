@@ -23,7 +23,6 @@ def upgrade():
     sa.Column('member', sa.String(), nullable=False),
     sa.Column('at', store.types.UtcDateTime(), nullable=False),
     sa.Column('raw', sa.LargeBinary(), nullable=False),
-    sa.Column('sealed_hash', sa.String(), nullable=False),
     sa.Column('rems_application_id', sa.Integer(), nullable=True),
     sa.Column('rems_state', sa.String(), nullable=True),
     sa.Column('rems_checked_at', store.types.UtcDateTime(), nullable=True),

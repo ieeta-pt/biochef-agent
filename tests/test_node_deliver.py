@@ -1,12 +1,13 @@
 """python -m node.deliver: documents from files, stored and nothing more."""
 
 import base64
+import hashlib
 import json
 import urllib.request
 
 import pytest
 
-from node import age, deliver, tokens
+from node import age, deliver, requests
 from store import db, repo
 from tests.store_support import fresh_database
 from tests.test_node_intake import ANA, BRUNO, NODE, study
@@ -54,33 +55,92 @@ def test_different_bytes_under_the_same_version_exit_1(setup, capsys):
     assert "refused" in capsys.readouterr().err
 
 
-def test_an_acceptance_stores_the_sealed_token_for_the_tick(setup):
+def test_an_acceptance_is_stored_with_no_token(setup, capsys):
     engine, made, folder = setup
     deliver.main(["study", write(folder, "s.json", ANA.sign(study(made)))])
     with db.reading(engine) as session:
         version = repo.study_version_named(session, "st-01", 1)
-    sealed = age.encrypt(age.recipient(made), b"rt-SECRET")
     accepted = BRUNO.sign({"study_id": "st-01", "version": 1, "digest": version.digest,
-                           "member": "m-02", "at": "2026-11-29T10:00:00Z",
-                           "sealed_tokens": {NODE: tokens.sealed_hash(sealed)}})
-    item = {"acceptance": accepted,
-            "sealed_token": {"enc": "age-x25519",
-                             "ciphertext": base64.b64encode(sealed).decode()}}
-    assert deliver.main(["acceptance", write(folder, "acc.json", item)]) == 0
+                           "member": "m-02", "at": "2026-11-29T10:00:00Z"})
+    assert deliver.main(["acceptance", write(folder, "acc.json", {"acceptance": accepted})]) == 0
+    assert "acceptance by m-02" in capsys.readouterr().out
     with db.reading(engine) as session:
-        token = repo.current_token(session, version.id, "m-02")
-    assert token.state == "new" and token.ls_aai_id == "bruno@example.org"
+        assert repo.acceptance_of(session, version.id, "m-02") is not None
+        assert repo.current_token(session, version.id, "m-02") is None
+
+
+def request_document(**job):
+    return {"job_request": {
+        "request_id": "rq_1", "study_id": "st-01", "study_version": 1,
+        "study_digest": "sha256:x", "workflow_digest": "sha256:y", "member": "m-01",
+        "node": NODE, "datasets": ["demo-reads"], "not_after": "2027-01-01T00:00:00Z",
+        "payload_digest": "sha256:z", **job},
+        "signature": {"alg": "ES256", "sig": "A" * 86},
+        "payload": {"enc": "age-x25519", "ciphertext": "YWdl"}}
+
+
+def sealed_beside(made, token=b"at-SECRET"):
+    sealed = age.encrypt(age.recipient(made), token)
+    return sealed, {"enc": "age-x25519", "ciphertext": base64.b64encode(sealed).decode()}
+
+
+def test_a_request_keeps_its_sealed_token_beside_what_was_signed(setup, capsys):
+    engine, made, folder = setup
+    sealed, beside = sealed_beside(made)
+    digest = "sha256:" + hashlib.sha256(sealed).hexdigest()
+    document = {**request_document(token_digest=digest), "sealed_token": beside}
+    assert deliver.main(["request", write(folder, "rq.json", document)]) == 0
+    assert "with its sealed token" in capsys.readouterr().out
+    with db.reading(engine) as session:
+        row = repo.get_request(session, "rq_1")
+    assert (row.token_digest, row.sealed_token) == (digest, sealed)
+    assert b"sealed_token" not in row.raw and json.loads(row.raw) == request_document(
+        token_digest=digest)
+
+
+def test_a_request_for_a_node_that_takes_no_token_has_none(setup):
+    engine, made, folder = setup
+    assert deliver.main(["request", write(folder, "rq.json", request_document())]) == 0
+    with db.reading(engine) as session:
+        row = repo.get_request(session, "rq_1")
+    assert (row.token_digest, row.sealed_token) == (None, None)
+
+
+def test_a_repeat_keeps_the_first_sealed_token(setup):
+    engine, made, folder = setup
+    first, beside = sealed_beside(made)
+    digest = "sha256:" + hashlib.sha256(first).hexdigest()
+    document = request_document(token_digest=digest)
+    deliver.main(["request", write(folder, "a.json", {**document, "sealed_token": beside})])
+    _, other = sealed_beside(made, b"another")
+    assert deliver.main(["request", write(folder, "b.json", {**document, "sealed_token": other})]) == 0
+    with db.reading(engine) as session:
+        assert repo.get_request(session, "rq_1").sealed_token == first
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ({"sealed_token": {"enc": "age-scrypt", "ciphertext": "YWdl"}}, "age-x25519"),
+    ({"sealed_token": {"enc": "age-x25519", "ciphertext": "not base64!"}}, "base64"),
+    ({"sealed_token": {"enc": "age-x25519", "ciphertext": "A" * 16_388}}, "too long"),
+    ({"sealed_token": "YWdl"}, "age-x25519")],
+    ids=["another enc", "not base64", "too long", "not an object"])
+def test_a_sealed_token_in_another_form_is_refused(change, message):
+    with pytest.raises(requests.RequestError, match=message):
+        requests.split({**request_document(), **change})
+
+
+@pytest.mark.parametrize("digest", ["sha256:" + "A" * 64, "sha256:abc", "md5:" + "a" * 32, 7],
+                         ids=["upper case", "short", "md5", "not text"])
+def test_a_token_digest_in_another_form_is_refused(setup, digest, capsys):
+    engine, made, folder = setup
+    document = request_document(token_digest=digest)
+    assert deliver.main(["request", write(folder, "rq.json", document)]) == 1
+    assert "token_digest" in capsys.readouterr().err
 
 
 def test_a_request_is_kept_unchecked_and_a_repeat_must_be_the_same(setup, capsys):
     engine, made, folder = setup
-    request = {"job_request": {
-        "request_id": "rq_1", "study_id": "st-01", "study_version": 1,
-        "study_digest": "sha256:x", "workflow_digest": "sha256:y", "member": "m-01",
-        "node": NODE, "datasets": ["demo-reads"], "not_after": "2027-01-01T00:00:00Z",
-        "payload_digest": "sha256:z"},
-        "signature": {"alg": "ES256", "sig": "A" * 86},
-        "payload": {"enc": "age-x25519", "ciphertext": "YWdl"}}
+    request = request_document()
     path = write(folder, "rq.json", request)
     assert deliver.main(["request", path]) == 0
     assert "stored, checked on the next tick" in capsys.readouterr().out

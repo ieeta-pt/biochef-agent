@@ -10,7 +10,6 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from node import egress, review
-from node.identity import EXPIRED as EXPIRED_TOKEN
 from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
@@ -168,17 +167,12 @@ def _members(session, version, approved):
         runs = entry.get("runs_jobs", True)
         accepted = repo.acceptance_of(session, version.id, member)
         error = key.identity_error if key else "No keys were received."
-        # The first renewal of their sealed token may verify them instead (6.8, 7.3.5).
-        hint = ("Their sealed token can verify them when they accept this version, if LS "
-                "Login keeps the nonce on renewal (seen on the mock only). Otherwise, ask "
-                "the proposer to register these keys again."
-                if error == EXPIRED_TOKEN else "Ask the proposer to register these keys again.")
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
             "runs_jobs": runs,
             "verified": not runs or bool(key and key.identity_verified),
-            "error": error, "hint": hint,
+            "error": error,
             "key_text": _key_text(key) if key else None,
             "rems": _rems_label(accepted) if runs else None})
     removed = []
@@ -802,12 +796,12 @@ EVENT_LABELS = {
         f'{"passed" if event.get("ok") else "failed"}'),
     "node.rems.applied": "REMS application filed in the member's name",
     "node.token.active": lambda event: (
-        "Member's sealed token renewed and held"
-        + (", identity verified from it" if event.get("identity_from_token") else "")),
+        f'Node\'s own token for a member held, from request {event.get("request_id") or "?"}'),
     "node.token.rejected": lambda event: (
-        f'Member\'s token refused by LS Login ({event.get("error") or "?"})'),
+        f'Node\'s own token for a member refused ({event.get("error") or "?"}); '
+        "the member's next request is exchanged again"),
     "node.token.revoked": lambda event: (
-        f'Member\'s token revoked ({event.get("reason") or "?"})'),
+        f'Node\'s own token for a member revoked ({event.get("reason") or "?"})'),
     "tes.start": "TES API started",
     "tes.task.created": "TES task created",
     "tes.task.state": lambda event: f'TES task {str(event.get("state") or "?").lower()}',
@@ -1025,6 +1019,14 @@ def _tes_card(session, now):
             "total": sum(counts.values()), "tasks": tasks}
 
 
+MEMBER_TOKEN_TEXT = {
+    "none": "None: the data is inside the TRE, and REMS decides",
+    "request": "With each request: used for that run, then dropped",
+    "own": "The node's own: exchanged from a request, renewed, revoked when the study ends",
+}
+MEMBER_TOKEN_UNSET = "Not set: the node does not start without BIOCHEF_MEMBER_TOKEN"
+
+
 def node_page(session, settings, keys, events, now):
     orphans = events_without_decision(session, events)
     rows = _audit_rows(session, events)
@@ -1040,6 +1042,7 @@ def node_page(session, settings, keys, events, now):
                        for aspect, value in settings.guarantees],
         "network_check": _network_check(session, settings),
         "require_isolation": settings.require_network_isolation,
+        "member_token": MEMBER_TOKEN_TEXT.get(settings.member_token, MEMBER_TOKEN_UNSET),
         "egress": ("Through the TRE airlock", "review in the agent")
         if settings.egress_mode == "airlock"
         else ("Review in the agent", "through the TRE airlock"),
@@ -1182,16 +1185,20 @@ TOKEN_ERRORS = {
 
 
 def token_alerts(session):
-    """Members whose sealed token stopped working here: their requests are refused."""
+    """The node's own tokens (`own` mode) LS Login refused, until a newer one is held.
+
+    Nothing waits on the member: their next request is exchanged again. The alert
+    is for the data manager, since a copy renewed elsewhere means the token left.
+    """
     alerts = []
     for row in repo.rejected_tokens(session):
         newer = repo.current_token(session, row.study_version_id, row.member)
         if newer is not None and newer.id > row.id:
-            continue    # the member accepted again with a new token
+            continue    # a later request was exchanged for a new one
         version = repo.get_study_version(session, row.study_version_id)
         labels, _ = _labels(session, version)
-        alerts.append(f"{labels.get(row.member, UNKNOWN_MEMBER)}'s token for "
-                      f"{version_title(session, version)} v{version.version}: "
-                      f"{TOKEN_ERRORS.get(row.error, row.error)}. Their requests are refused "
-                      f"until they revoke it and accept again.")
+        alerts.append(f"This node's token for {labels.get(row.member, UNKNOWN_MEMBER)} in "
+                      f"{version_title(session, version)} v{version.version} stopped working: "
+                      f"{TOKEN_ERRORS.get(row.error, row.error)}. Their next request is "
+                      f"exchanged for a new one.")
     return alerts

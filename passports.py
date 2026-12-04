@@ -98,6 +98,7 @@ class KeySet:
         self._keys = None
         self._fetched_at = 0.0
         self._last_attempt = None
+        self._last_error = None
 
     def _load(self):
         document = self._fetch(self.url)
@@ -128,12 +129,27 @@ class KeySet:
                 if self._last_attempt is not None and (now - self._last_attempt) < self._refetch_interval:
                     if kid in (self._keys or {}):
                         return self._keys[kid]
+                    if self._last_error is not None:
+                        # The keys could not be fetched last time, and are not asked
+                        # for again yet. That is still an outage, not a bad token, so
+                        # the failure says what the fetch said, as it did then.
+                        failed = self._last_error
+                        raise PassportError(
+                            f"no key {kid!r}: the last fetch of {self.url} failed, "
+                            f"and it is not tried again yet"
+                        ) from (failed.__cause__ if isinstance(failed, PassportError)
+                                else failed)
                     raise PassportError(
                         f"no key {kid!r} at {self.url}, and it was checked "
                         f"recently enough that this is not being asked again"
                     )
                 self._last_attempt = now
-                self._keys = self._load()
+                try:
+                    self._keys = self._load()
+                except Exception as failure:
+                    self._last_error = failure
+                    raise
+                self._last_error = None
                 self._fetched_at = time.monotonic()
 
             try:

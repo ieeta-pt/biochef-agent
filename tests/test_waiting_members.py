@@ -1,8 +1,7 @@
 """A member whose binding token expired is not verified, so the version waits (SPEC 6.2.3).
 
-Every member who runs jobs is verified before approval. The first renewal of their sealed
-token can verify them where LS Login keeps the nonce (seen on the mock only, 7.3.5), and
-check 1 refuses the requests of anyone not verified.
+Every member who runs jobs is verified before approval, and check 1 refuses the requests
+of anyone not verified.
 """
 
 import pytest
@@ -42,7 +41,7 @@ def test_every_member_who_runs_jobs_is_verified_before_approval(two, member, err
         approve(bind, version)
 
 
-def test_a_member_verified_from_their_token_no_longer_holds_up_the_approval(two):
+def test_a_member_verified_later_no_longer_holds_up_the_approval(two):
     bind, version = two
     with db.writing(bind) as session:
         repo.mark_identity_failed(session, version, "m-02", identity.EXPIRED)
@@ -57,7 +56,7 @@ def run(bind, request_id):
         return requests.check(session, KEYS, row.request_id, node=NODE, visas=NO_VISA, now=NOW)
 
 
-def test_check_1_refuses_a_member_until_their_token_has_verified_them(engine):  # noqa: F811
+def test_check_1_refuses_a_member_until_they_are_verified(engine):  # noqa: F811
     with db.writing(engine) as session:
         version = repo.study_version_named(session, "st", 1)
         repo.mark_identity_failed(session, version.id, "m-01", identity.EXPIRED)

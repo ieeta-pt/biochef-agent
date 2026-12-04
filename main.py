@@ -32,11 +32,13 @@ from contextlib import asynccontextmanager
 from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
+from node import lslogin as node_lslogin
 from node import runtime as node_runtime
 from node import coordinator as node_coordinator
 from node import deliver as node_deliver
 from node import federation as node_federation
 from node import intake as node_intake
+from node import member_token as node_member_token
 from node import tokens as node_tokens
 from node.request_path import RequestPath
 from node.requests import VisaCheck
@@ -987,6 +989,23 @@ def start_request_run(request_id, workflow, inputs, sources):
     return run.run_id
 
 
+def _binding_types(bind):
+    """The types of the dataset bindings in force and in the config file, for the
+    member token mode's start rules (an `sda` binding cannot work in `none`)."""
+    from node import datasets as node_datasets
+    from store import repo
+    with db.reading(bind) as session:
+        found = {row.type for row in repo.dataset_bindings(session)}
+    path = (os.getenv("BIOCHEF_DATASET_BINDINGS_FILE") or "").strip()
+    if path:
+        try:
+            entries = node_datasets.load_file(path, os.getenv("BIOCHEF_LOCAL_ROOT"))
+        except node_datasets.BindingError:
+            entries = {}    # refused where the file is synced, with its reason
+        found |= {entry.type for entry in entries.values()}
+    return tuple(sorted(found))
+
+
 def start_node_worker():
     """Everything a node adds. An agent that is not a node starts none of it."""
     global MIRROR
@@ -1001,21 +1020,28 @@ def start_node_worker():
                                        retention_keep_seconds())
     keys = node_keys.load()
     node = os.getenv("BIOCHEF_NODE_NAME") or ""
-    vault = node_tokens.Vault.from_settings(bind, keys)
-    intake = node_intake.Intake.from_settings(bind, vault)
-    paths = None
-    if vault is not None:
-        sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None
-        paths = RequestPath(bind, keys, node=node, vault=vault, client=vault.client,
-                            rems=intake.rems, visa_check=VisaCheck.from_settings(),
-                            start=start_request_run, sda=sda,
-                            local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
-                            can_start=lambda: RUNS.accepting() and not RETAINED.full)
-    client = node_coordinator.Client.from_settings()
+    mode = node_member_token.from_settings(binding_types=_binding_types(bind))
+    vault = node_tokens.Vault.from_settings(bind, keys, mode)
+    intake = node_intake.Intake.from_settings(bind)
+    # LS Login, to read a member's Passport with their token: not in `none`.
+    client = None
+    if mode == node_member_token.OWN:
+        client = vault.client
+    elif mode == node_member_token.REQUEST:
+        client = node_lslogin.Client.from_settings()
+    sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None
+    paths = RequestPath(bind, keys, node=node, mode=mode, vault=vault, client=client,
+                        rems=intake.rems,
+                        visa_check=None if mode == node_member_token.NONE
+                        else VisaCheck.from_settings(),
+                        start=start_request_run, sda=sda,
+                        local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
+                        can_start=lambda: RUNS.accepting() and not RETAINED.full)
+    coordinator = node_coordinator.Client.from_settings()
     poller = None
-    if client is not None:
+    if coordinator is not None:
         poller = node_coordinator.Poller(
-            bind, keys, client, node=node, vault=vault,
+            bind, keys, coordinator, node=node, vault=vault,
             agent={"version": AGENT_VERSION or "dev", "profile": "tre", "runner": RUNNER.name,
                    "signing_mode": os.getenv("BIOCHEF_SIGNING_MODE") or "off",
                    "state": "alive"},

@@ -497,8 +497,12 @@ def delete_unposted_decision(session, decision_id):
 
 def add_request(session, *, request_id, study_id, study_version, study_digest,
                 workflow_digest, member, node, datasets, not_after,
-                payload_digest, raw, now=None):
-    """Record a request as received, before any check has run."""
+                payload_digest, raw, token_digest=None, sealed_token=None, now=None):
+    """Record a request as received, before any check has run.
+
+    The same signed request again keeps the row as it is: a sealed token is kept
+    from the first delivery only, and once cleared it is not taken back.
+    """
     found = session.get(Request, request_id)
     if found is not None:
         if found.raw != raw:
@@ -508,7 +512,8 @@ def add_request(session, *, request_id, study_id, study_version, study_digest,
         request_id=request_id, study_id=study_id, study_version=study_version,
         study_digest=study_digest, workflow_digest=workflow_digest,
         member=member, node=node, datasets=datasets, not_after=not_after,
-        payload_digest=payload_digest, raw=raw, received_at=now or utcnow())
+        payload_digest=payload_digest, raw=raw, token_digest=token_digest,
+        sealed_token=sealed_token, received_at=now or utcnow())
     session.add(row)
     session.flush()
     return row
@@ -559,7 +564,7 @@ def find_request(session, request_id):
 
 def request_as_delivered(*, request_id, study_id, study_version, study_digest,
                          workflow_digest, member, node, datasets, not_after,
-                         payload_digest, raw, now=None):
+                         payload_digest, raw, token_digest=None, now=None):
     """A delivery as a Request, never added to the session.
 
     A repeat is checked like a new request and must not replace the one stored,
@@ -569,7 +574,8 @@ def request_as_delivered(*, request_id, study_id, study_version, study_digest,
         request_id=request_id, study_id=study_id, study_version=study_version,
         study_digest=study_digest, workflow_digest=workflow_digest, member=member,
         node=node, datasets=datasets, not_after=not_after,
-        payload_digest=payload_digest, raw=raw, received_at=now or utcnow())
+        payload_digest=payload_digest, raw=raw, token_digest=token_digest,
+        received_at=now or utcnow())
 
 
 def note_repeat(session, request_id, now=None):
@@ -962,17 +968,15 @@ def latest_tes_tasks(session, limit=10):
 LIVE_TOKENS = (TokenState.NEW.value, TokenState.ACTIVE.value)
 
 
-def add_member_token(session, *, study_version_id, member, ls_aai_id, sealed_hash, sealed,
+def add_member_token(session, *, study_version_id, member, ls_aai_id, request_id, token,
                      ends_at, now=None):
-    """A sealed token as received. The same one received again changes nothing."""
-    found = session.exec(select(MemberToken).where(
-        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
-        MemberToken.sealed_hash == sealed_hash)).first()
-    if found is not None:
-        return found
+    """The node's own token, as exchanged from a request's token (`token` encrypted)."""
+    if token_from_request(session, study_version_id, member, request_id) is not None:
+        raise Conflict(f"{member} already has a token from request {request_id}")
+    now = now or utcnow()
     row = MemberToken(study_version_id=study_version_id, member=member,
-                      ls_aai_id=ls_aai_id, sealed_hash=sealed_hash, token=sealed,
-                      ends_at=ends_at, received_at=now or utcnow())
+                      ls_aai_id=ls_aai_id, request_id=request_id, token=token,
+                      ends_at=ends_at, received_at=now, renewed_at=now)
     session.add(row)
     session.flush()
     return row
@@ -980,6 +984,13 @@ def add_member_token(session, *, study_version_id, member, ls_aai_id, sealed_has
 
 def get_member_token(session, token_id):
     return _get(session, MemberToken, token_id)
+
+
+def token_from_request(session, study_version_id, member, request_id):
+    """The node's token exchanged from this request's token, in any state, or None."""
+    return session.exec(select(MemberToken).where(
+        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
+        MemberToken.request_id == request_id)).first()
 
 
 def current_token(session, study_version_id, member):
@@ -1048,7 +1059,7 @@ def unchecked_member_keys(session):
         MemberKey.identity_verified.is_(False), MemberKey.identity_error.is_(None))))
 
 
-def put_acceptance(session, *, study_version_id, member, at, raw, sealed_hash, now=None):
+def put_acceptance(session, *, study_version_id, member, at, raw, now=None):
     """Store an acceptance. An older one than held is ignored: returns None."""
     found = session.get(Acceptance, (study_version_id, member))
     if found is not None:
@@ -1059,7 +1070,7 @@ def put_acceptance(session, *, study_version_id, member, at, raw, sealed_hash, n
         session.delete(found)
         session.flush()
     row = Acceptance(study_version_id=study_version_id, member=member, at=at, raw=raw,
-                     sealed_hash=sealed_hash, received_at=now or utcnow())
+                     received_at=now or utcnow())
     session.add(row)
     session.flush()
     return row

@@ -70,6 +70,8 @@ class Settings:
     require_network_isolation: bool = False
     # With REMS, the DAC's decision is read from the proposer's application.
     rems: bool = False
+    # BIOCHEF_MEMBER_TOKEN, shown on the Node page; the node itself refuses to start without it.
+    member_token: str | None = None
 
     @property
     def secure_cookies(self):
@@ -278,6 +280,7 @@ def load():
             "every request is checked for a visa of that type"),
         "egress_mode": _egress_mode(),
         "rems": _setting(os.getenv("BIOCHEF_REMS_URL")) is not None,
+        "member_token": _setting(os.getenv("BIOCHEF_MEMBER_TOKEN")),
         **_node_facts(),
         **_isolation(_setting(os.getenv("BIOCHEF_RUNNER")) or "subprocess"),
         **_bindings(),
