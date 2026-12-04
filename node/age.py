@@ -7,6 +7,8 @@ written out in that form for the moment it is needed. The bech32 below is that
 form, and nothing else uses it.
 """
 
+import hashlib
+
 import pyrage
 from cryptography.hazmat.primitives import serialization
 
@@ -60,3 +62,13 @@ def decrypt(keys, ciphertext):
     secret = _bech32("age-secret-key-", _raw(keys.encryption)).upper()
     identity = pyrage.x25519.Identity.from_str(secret)
     return pyrage.decrypt(ciphertext, [identity])
+
+
+def fingerprint(recipient_string):
+    """`sha256:` and the SHA-256 of the recipient string, the coordinator's Fingerprint."""
+    return "sha256:" + hashlib.sha256(recipient_string.encode()).hexdigest()
+
+
+def encrypt(recipient_string, plaintext):
+    """age ciphertext of `plaintext` for one recipient, in age's binary form."""
+    return pyrage.encrypt(plaintext, [pyrage.x25519.Recipient.from_str(recipient_string)])
