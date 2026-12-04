@@ -518,7 +518,12 @@ async def convert(
         # written anything over a megabyte to disk; reading it back with
         # await f.read() would undo that and put the whole input in memory.
         inputs = [("spooled", f.filename, f.file) for f in files]
-        return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        try:
+            return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        except node_workspaces.NotRecorded as refused:
+            # On a node: the reason, as /runs gives it, rather than a bare 500.
+            raise HTTPException(status_code=503, detail={
+                "error": "system_error", "message": str(refused)}) from None
 
 
 MAX_CONCURRENT_RUNS = int(os.getenv("BIOCHEF_MAX_CONCURRENT_RUNS", "4"))
@@ -1010,9 +1015,11 @@ def start_node_worker():
         node_runtime.settle_lost_runs(session)
         node_runtime.rebuild_retention(session, RETAINED, registry.reopen,
                                        retention_keep_seconds())
-        node_workspaces.find_left_behind(
+        left_behind = node_workspaces.find_left_behind(
             session, RUN_ROOT, started_at=NODE_STARTED_AT,
             keep_seconds=retention_keep_seconds(), now=node_workspaces.now())
+    # Outside the transaction: under rootful podman this waits on root's helper.
+    node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=node_keys.load(),
         node=os.getenv("BIOCHEF_NODE_NAME") or "", run_root=RUN_ROOT)

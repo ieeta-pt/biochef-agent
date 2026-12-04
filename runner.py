@@ -62,6 +62,10 @@ it sees more than its own workspace and image, and whether it inherits the
 agent's environment."""
 
 
+class RunnerError(RuntimeError):
+    """A runner could not finish what a run left behind (Runner.finish)."""
+
+
 class RunResult(NamedTuple):
     """What a run produced. A tuple, because the handler already unpacks three."""
 
@@ -138,6 +142,11 @@ class Runner:
 
     def after_run(self, ws) -> None:
         """Anything the group kill cannot reach. Called on every way out of `run`."""
+
+    def finish(self, ws) -> None:
+        """What `after_run` does, for a run whose process is gone, raising when it
+        could not. On a node, for a directory a restart left behind (6.5)."""
+        self.after_run(ws)
 
     def run(self, ws, timeout_s: int, on_start=None, on_finish=None,
             on_line=None) -> RunResult:
@@ -898,14 +907,24 @@ class PodmanRunner(Runner):
                 os.chmod(path, mode | (mode >> 3))
 
     def after_run(self, ws) -> None:
+        try:
+            self.finish(ws)
+        except RunnerError:
+            # A leftover container costs little, and the run has its result.
+            pass
+
+    def finish(self, ws) -> None:
         if self.mode == "rootful":
             # Removes the run's containers and gives the workspace back to the
             # agent, whatever modes the steps left on what they wrote.
             try:
-                subprocess.run(["sudo", "-n", self.helper, "finish", ws.path],
-                               capture_output=True, timeout=120, check=False)
-            except (OSError, subprocess.SubprocessError):
-                pass
+                done = subprocess.run(["sudo", "-n", self.helper, "finish", ws.path],
+                                      capture_output=True, timeout=120, check=False)
+            except (OSError, subprocess.SubprocessError) as failure:
+                raise RunnerError(f"{self.helper} finish could not run: "
+                                  f"{type(failure).__name__}") from None
+            if done.returncode != 0:
+                raise RunnerError(f"{self.helper} finish exited {done.returncode}")
             return
         label = f"label=biochef.run={os.path.basename(ws.path)}"
         try:
@@ -913,12 +932,17 @@ class PodmanRunner(Runner):
                 ["podman", "ps", "--all", "--quiet", "--filter", label],
                 capture_output=True, text=True, timeout=30, check=False)
             names = found.stdout.split()
+            removed = None
             if names:
-                subprocess.run(["podman", "rm", "--force", *names],
-                               capture_output=True, timeout=30, check=False)
-        except (OSError, subprocess.SubprocessError):
-            # A leftover container costs little, and the run has its result.
-            pass
+                removed = subprocess.run(["podman", "rm", "--force", *names],
+                                         capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError) as failure:
+            raise RunnerError(f"podman could not be asked for the run's containers: "
+                              f"{type(failure).__name__}") from None
+        if found.returncode != 0:
+            raise RunnerError(f"podman ps exited {found.returncode}")
+        if removed is not None and removed.returncode != 0:
+            raise RunnerError(f"podman rm exited {removed.returncode}")
 
 
 TES_ISOLATION = ("attested", "none")
@@ -1109,6 +1133,20 @@ class TesRunner(Runner):
             # result. What it holds is its own to expire.
             pass
         tes.clean_run(self.settings, name)
+
+    def finish(self, ws) -> None:
+        try:
+            name = tes.run_name(ws.path)
+        except tes.TesError as failure:
+            raise RunnerError(f"not a run directory TES knows: {failure}") from None
+        failure = None
+        try:
+            tes.cancel_run(self.settings, name)
+        except tes.TesError as refused:
+            failure = refused
+        tes.clean_run(self.settings, name)
+        if failure is not None:
+            raise RunnerError(f"the TES server could not be told: {failure}")
 
 
 PROVIDERS = {

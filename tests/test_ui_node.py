@@ -375,6 +375,8 @@ def test_an_undo_with_no_decision_event_before_it_still_has_a_subject(bare, trai
     ("node.workspace.orphan_found", "Run directory left by a restart found, kept for now"),
     ("node.workspace.orphan_removed", "Run directory left by a restart removed"),
     ("node.workspace.orphan_kept", "Run directory left by a restart not removed"),
+    ("node.workspace.orphan_not_removed", "Run directory left by a restart still on disk"),
+    ("node.workspace.orphan_not_finished", "What a lost run left could not be ended"),
     ("node.something.new_kind", "Node something new kind"),
     ("a_plain_name", "A plain name"),
 ])
@@ -463,7 +465,7 @@ def test_without_a_run_root_the_node_says_nothing_is_looked_for(engine):
 
 def test_with_a_run_root_and_none_left_the_node_says_so(engine):
     text = web(engine, run_root="/srv/runs").get("/ui/node").text
-    assert "None found at the last start" in text
+    assert "None waiting to be removed" in text
 
 
 def test_directories_left_by_a_restart_are_counted_with_when_they_go(engine):
@@ -477,3 +479,17 @@ def test_directories_left_by_a_restart_are_counted_with_when_they_go(engine):
         repo.record_workspace_dir(session, "/srv/runs/biochef-run-live", kind="run")
     text = web(engine, run_root="/srv/runs").get("/ui/node").text
     assert "2 found at the last start, removed by" in text and "15:30" in text
+
+
+def test_a_directory_that_stayed_on_disk_is_named_with_what_to_do(engine):
+    from datetime import datetime, timezone
+    from store import db, repo
+    when = datetime(2026, 12, 4, 15, 30, tzinfo=timezone.utc)
+    with db.writing(engine) as session:
+        repo.record_workspace_dir(session, "/srv/runs/biochef-run-stuck", kind="run")
+        row = session.get(repo.WorkspaceDir, "/srv/runs/biochef-run-stuck")
+        row.remove_at = row.removal_failed_at = when
+    text = web(engine, run_root="/srv/runs").get("/ui/node").text
+    assert "Could not be removed" in text and "biochef-run-stuck" in text
+    assert "Remove them as a user that may, or restart the agent" in text
+    assert "None waiting to be removed" in text

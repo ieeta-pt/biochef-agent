@@ -43,6 +43,9 @@
   <div class="kv"><span class="text-label">Data root</span><span class="mono">{{ data.root }}</span></div>
   <div class="kv"><span class="text-label">Outputs after egress</span><span>{{ data.retention }}</span></div>
   <div class="kv"><span class="text-label">Run directories left by a restart</span><span class="{{ data.left_behind[0] }}">{{ data.left_behind[1] }}</span></div>
+  {% if data.not_removed %}
+  <div class="kv"><span class="text-label">Could not be removed</span><span class="flex flex-col gap-1 text-bad"><span>Still on disk in BIOCHEF_RUN_ROOT, because something in them is not the agent's user's to remove. Remove them as a user that may, or restart the agent, which tries again at start.</span>{% for name in data.not_removed %}<span class="mono">{{ name }}</span>{% endfor %}</span></div>
+  {% endif %}
   <div class="kv"><span class="text-label">Tool signatures</span><span>{{ data.signatures }}</span></div>
 </section>
 <section aria-label="TES API" class="card flex flex-col gap-3 px-6 py-5">

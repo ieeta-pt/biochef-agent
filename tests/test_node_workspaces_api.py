@@ -99,6 +99,12 @@ def test_a_node_looks_for_directories_left_behind_when_it_starts(tmp_path, monke
     for name in ("WORKSPACES", "NODE_STARTED_AT", "MIRROR"):
         monkeypatch.setattr(main, name, None)
     monkeypatch.setattr(main.RUNS, "observer", None)
+    finished = []
+
+    class Ending:
+        def finish(self, ws):
+            finished.append(ws.path)
+    monkeypatch.setattr(main, "RUNNER", Ending())
     assert main.prepare_node_workspaces() is not None
     loop = main.start_node_worker()
     try:
@@ -106,8 +112,26 @@ def test_a_node_looks_for_directories_left_behind_when_it_starts(tmp_path, monke
         by_path = {row.path: row for row in rows(bind)}
         assert by_path[left.path].remove_at is not None
         assert by_path[kept.path].remove_at is None
+        assert finished == [left.path], "only the lost run's directory is ended"
     finally:
         loop.stop()
     # The kept run's workspace, read back at start, drops its record when it goes.
     main.RETAINED.release("run_kept")
     assert kept.path not in {row.path for row in rows(bind)}
+
+
+def test_convert_on_a_node_says_why_when_the_directory_cannot_be_recorded(
+        service, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    class Down:
+        def execution_options(self, **options):
+            raise OSError("no database")
+
+    monkeypatch.setattr(main, "WORKSPACES", workspaces.Registry(Down()))
+    with TestClient(main.app) as client:
+        response = client.post("/convert", data={"biochef_workflow": WORKFLOW},
+                               files=[("files", ("input-1-out", b"in",
+                                                 "application/octet-stream"))])
+    assert response.status_code == 503
+    assert "could not record the run's directory" in response.json()["detail"]["message"]

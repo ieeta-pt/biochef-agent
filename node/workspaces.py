@@ -22,6 +22,7 @@ them here, so they are never found.
 import logging
 import os
 import stat
+import types
 from datetime import timedelta
 
 import audit
@@ -36,6 +37,11 @@ PREFIX = "biochef-run-"
 EVENT_FOUND = "node.workspace.orphan_found"
 EVENT_REMOVED = "node.workspace.orphan_removed"
 EVENT_KEPT = "node.workspace.orphan_kept"
+EVENT_NOT_REMOVED = "node.workspace.orphan_not_removed"
+EVENT_NOT_FINISHED = "node.workspace.orphan_not_finished"
+
+STILL_THERE = ("still on disk after it was removed: something in it is not the "
+               "agent's user's to remove")
 
 
 def now():
@@ -128,6 +134,7 @@ def find_left_behind(session, root, *, started_at, keep_seconds, now):
             repo.forget_workspace_dir(session, row.path)
             continue
         row.remove_at = now + timedelta(seconds=keep_seconds)
+        row.removal_failed_at = None
         audit.record(EVENT_FOUND, directory=name, run_id=row.run_id,
                      remove_at=row.remove_at.isoformat())
         found.append(row.path)
@@ -135,11 +142,33 @@ def find_left_behind(session, root, *, started_at, keep_seconds, now):
     return found
 
 
+def finish_left_behind(paths, runner, root):
+    """At start, outside any transaction: end what each run left with its runner.
+
+    As at the end of a run (Runner.after_run): its containers go, and the
+    directory is given back to the agent's user. Only for a path that is still
+    a run directory directly in the root, because under rootful podman this
+    hands the path to root's helper. A failure is audited and the start goes on.
+    """
+    for path in paths:
+        if unsafe(path, root) is not None:
+            continue
+        try:
+            runner.finish(types.SimpleNamespace(path=path))
+        except Exception as failure:                 # noqa: BLE001
+            audit.record(EVENT_NOT_FINISHED, directory=os.path.basename(path),
+                         reason=str(failure)[:200] or type(failure).__name__)
+
+
 def remove_due(session, root, *, now):
-    """Remove the left-behind directories whose time has run out."""
+    """Remove the left-behind directories whose time has run out.
+
+    One still on disk afterwards is not said to be removed: it is audited once
+    and kept on record, and tried again at the next start.
+    """
     removed = []
     for row in repo.leftover_workspace_dirs(session):
-        if row.remove_at > now:
+        if row.remove_at > now or row.removal_failed_at is not None:
             continue
         name = os.path.basename(row.path)
         reason = unsafe(row.path, root)
@@ -150,6 +179,10 @@ def remove_due(session, root, *, now):
                 Workspace(row.path).cleanup()
             except OSError:
                 reason = "could not be opened"
+            if reason is None and os.path.lexists(row.path):
+                row.removal_failed_at = now
+                audit.record(EVENT_NOT_REMOVED, directory=name, reason=STILL_THERE)
+                continue
         if reason is None:
             audit.record(EVENT_REMOVED, directory=name, run_id=row.run_id)
             removed.append(row.path)

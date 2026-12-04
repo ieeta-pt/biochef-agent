@@ -22,6 +22,7 @@ def upgrade():
     sa.Column('run_id', sa.String(), nullable=True),
     sa.Column('created_at', store.types.UtcDateTime(), nullable=False),
     sa.Column('remove_at', store.types.UtcDateTime(), nullable=True),
+    sa.Column('removal_failed_at', store.types.UtcDateTime(), nullable=True),
     sa.PrimaryKeyConstraint('path', name=op.f('pk_workspace_dir'))
     )
 

@@ -270,3 +270,110 @@ def test_a_network_check_whose_directory_cannot_be_recorded_does_not_run(root):
     with pytest.raises(workspaces.NotRecorded):
         runner.check_network(Isolating(), root=root, probe=False, made=refuse)
     assert os.listdir(root) == []
+
+
+# A directory that does not come off the disk
+
+
+def stuck(path):
+    """Something in the directory the agent's user cannot remove."""
+    inner = os.path.join(path, "step-output")
+    os.mkdir(inner)
+    open(os.path.join(inner, "written-by-a-step"), "w").close()
+    os.chmod(inner, 0o500)
+    return inner
+
+
+def unstick(inner):
+    os.chmod(inner, 0o700)
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="root removes it anyway")
+def test_a_directory_that_stays_on_disk_is_not_said_to_be_removed(engine, root,
+                                                                  tmp_path):
+    path = left_by_a_restart(engine, root)
+    inner = stuck(path)
+    try:
+        start(engine, root)
+        chosen = worker(engine, root)
+        for seconds in (1, 5, 10):
+            chosen.tick(now=LATER + timedelta(seconds=seconds))
+        assert os.path.isdir(path)
+        assert events(tmp_path, workspaces.EVENT_REMOVED) == []
+        assert len(events(tmp_path, workspaces.EVENT_NOT_REMOVED)) == 1
+        assert path in recorded(engine)
+    finally:
+        unstick(inner)
+
+
+def test_a_directory_rmtree_leaves_is_kept_on_record(engine, root, tmp_path,
+                                                     monkeypatch):
+    import workspace as workspace_module
+    path = left_by_a_restart(engine, root)
+    start(engine, root)
+    monkeypatch.setattr(workspace_module.shutil, "rmtree", lambda *a, **k: None)
+    chosen = worker(engine, root)
+    for seconds in (1, 5, 10):
+        chosen.tick(now=LATER + timedelta(seconds=seconds))
+    assert os.path.isdir(path)
+    assert events(tmp_path, workspaces.EVENT_REMOVED) == []
+    not_removed = events(tmp_path, workspaces.EVENT_NOT_REMOVED)
+    assert len(not_removed) == 1
+    assert not_removed[0]["directory"] == os.path.basename(path)
+    assert recorded(engine)[path].removal_failed_at is not None
+
+
+def test_one_that_stayed_is_tried_again_at_the_next_start(engine, root, tmp_path,
+                                                          monkeypatch):
+    import workspace as workspace_module
+    path = left_by_a_restart(engine, root)
+    start(engine, root)
+    with monkeypatch.context() as stuck_for_now:
+        stuck_for_now.setattr(workspace_module.shutil, "rmtree", lambda *a, **k: None)
+        worker(engine, root).tick(now=LATER)
+    assert os.path.isdir(path)
+    again = LATER + timedelta(minutes=5)
+    assert start(engine, root, now=again) == [path]
+    assert recorded(engine)[path].removal_failed_at is None
+    worker(engine, root).tick(now=again + timedelta(seconds=KEEP + 1))
+    assert not os.path.exists(path) and recorded(engine) == {}
+    assert len(events(tmp_path, workspaces.EVENT_REMOVED)) == 1
+
+
+class Finishing:
+    def __init__(self, fail=None):
+        self.finished, self.fail = [], fail
+
+    def finish(self, ws):
+        self.finished.append(ws.path)
+        if self.fail:
+            raise self.fail
+
+
+def test_at_start_the_runner_ends_what_each_lost_run_left(engine, root):
+    path = left_by_a_restart(engine, root)
+    runner_ = Finishing()
+    workspaces.finish_left_behind(start(engine, root), runner_, root)
+    assert runner_.finished == [path]
+
+
+def test_the_runner_is_not_handed_a_path_the_checks_refuse(engine, root, tmp_path):
+    target = tmp_path / "elsewhere"
+    target.mkdir()
+    link = os.path.join(os.path.realpath(root), "biochef-run-link")
+    os.symlink(target, link)
+    runner_ = Finishing()
+    workspaces.finish_left_behind([link, str(target)], runner_, root)
+    assert runner_.finished == []
+
+
+def test_a_runner_that_cannot_end_it_does_not_stop_the_start(engine, root, tmp_path):
+    path = left_by_a_restart(engine, root)
+    other = left_by_a_restart(engine, root, run_id="run_other")
+    runner_ = Finishing(fail=runner.RunnerError("podman ps exited 125"))
+    workspaces.finish_left_behind(start(engine, root), runner_, root)
+    assert sorted(runner_.finished) == sorted([path, other])
+    failed = events(tmp_path, workspaces.EVENT_NOT_FINISHED)
+    assert {event["reason"] for event in failed} == {"podman ps exited 125"}
+    assert len(failed) == 2

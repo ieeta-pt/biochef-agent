@@ -314,6 +314,8 @@ class WorkspaceDir(SQLModel, table=True):
     run_id: Optional[str] = None
     created_at: datetime = _moment(nullable=False)
     remove_at: Optional[datetime] = _moment(nullable=True)
+    removal_failed_at: Optional[datetime] = _moment(nullable=True)
+    """When removing it left it on disk. Not tried again until the next start."""
 
 
 class TesListener(SQLModel, table=True):
