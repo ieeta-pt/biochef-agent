@@ -32,12 +32,16 @@ from contextlib import asynccontextmanager
 from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
+from node import lslogin as node_lslogin
 from node import runtime as node_runtime
 from node import deliver as node_deliver
 from node import intake as node_intake
 from node import member_token as node_member_token
 from node import tokens as node_tokens
 from node import workspaces as node_workspaces
+from node.request_path import RequestPath
+from node.requests import VisaCheck
+from node.sda import SdaSource
 from retention import Retained
 from store import db
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
@@ -59,9 +63,11 @@ async def _node_lifespan(_app):
     Before anything, a runner that says it keeps steps off the network shows it
     does, with one step, and the agent does not start if it does not.
     """
+    global API_LOOP
     record_isolation_choice()
     prepare_node_workspaces()
     await asyncio.to_thread(check_runner_network)
+    API_LOOP = asyncio.get_running_loop()
     worker = start_node_worker()
     yield
     if worker is not None:
@@ -196,7 +202,7 @@ class BiochefWorkflow(BaseModel):
 def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
                 on_finish=None, on_logs=None, cancel_requested=None,
                 on_progress=None, on_outputs=None, retain=None,
-                on_manifest=None, run_id=None):
+                on_manifest=None, run_id=None, sources=None):
     """One run, start to finish, given its inputs already resolved.
 
     Split out of the handler so the synchronous endpoint and the asynchronous one
@@ -267,13 +273,16 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             # Which names are legitimate is settled here, against the workflow,
             # before any provider is asked. A source deciding its own
             # destination is how a fetch becomes a write to somewhere else.
-            source = SOURCES.get(source_name)
+            # A node's run brings its own sources (node/request_path.py), which
+            # the open /runs API never offers.
+            permitted = sources if sources is not None else SOURCES
+            source = permitted.get(source_name)
             if source is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"input {name!r} names source {source_name!r}, which "
                            f"this deployment does not permit; it allows "
-                           f"{sorted(SOURCES)}",
+                           f"{sorted(permitted)}",
                 )
             try:
                 source.fetch(ws, name, spec)
@@ -651,7 +660,7 @@ is its own piece of work.
 """
 
 
-async def _execute(run_id: str, biochef_workflow: str, inputs):
+async def _execute(run_id: str, biochef_workflow: str, inputs, sources=None):
     """Do the run, and record how it ended.
 
     Every path out of here reaches a terminal state. A run stuck in RUNNING
@@ -721,7 +730,8 @@ async def _execute(run_id: str, biochef_workflow: str, inputs):
                     finished, logs,
                     cancel_requested=lambda: _was_cancelled(run_id),
                     on_progress=step_progress, on_outputs=outputs,
-                    retain=retain, on_manifest=manifest, run_id=run_id)
+                    retain=retain, on_manifest=manifest, run_id=run_id,
+                    sources=sources)
             finally:
                 RUNS.hold_slot(run_id, False)
     except HTTPException as refusal:
@@ -984,6 +994,38 @@ def check_runner_network():
     return result
 
 
+API_LOOP = None
+"""The API process's event loop, where a node's runs execute like any other."""
+
+
+def start_request_run(request_id, workflow, inputs, sources):
+    """Start the run of an accepted request, from the worker's thread. Returns its id."""
+    run = RUNS.create(caller=None, authenticated_by="node")
+    run.request_id = request_id
+    # The sources hold no token: an archive fetch asks the vault for one when it
+    # stages its file (node/request_path.RequestInputs).
+    asyncio.run_coroutine_threadsafe(
+        _execute(run.run_id, json.dumps(workflow), inputs, sources=sources), API_LOOP)
+    return run.run_id
+
+
+def _binding_types(bind):
+    """The types of the dataset bindings in force and in the config file, for the
+    member token mode's start rules (an `sda` binding cannot work in `none`)."""
+    from node import datasets as node_datasets
+    from store import repo
+    with db.reading(bind) as session:
+        found = {row.type for row in repo.dataset_bindings(session)}
+    path = (os.getenv("BIOCHEF_DATASET_BINDINGS_FILE") or "").strip()
+    if path:
+        try:
+            entries = node_datasets.load_file(path, os.getenv("BIOCHEF_LOCAL_ROOT"))
+        except node_datasets.BindingError:
+            entries = {}    # refused where the file is synced, with its reason
+        found |= {entry.type for entry in entries.values()}
+    return tuple(sorted(found))
+
+
 def prepare_node_workspaces():
     """On a node, record every directory this process makes, from the first one."""
     global WORKSPACES, NODE_STARTED_AT
@@ -1025,11 +1067,27 @@ def start_node_worker():
     # Outside the transaction: under rootful podman this waits on root's helper.
     node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
     keys = node_keys.load()
-    vault = node_tokens.Vault.from_settings(bind, keys, node_member_token.from_settings())
+    node = os.getenv("BIOCHEF_NODE_NAME") or ""
+    mode = node_member_token.from_settings(binding_types=_binding_types(bind))
+    vault = node_tokens.Vault.from_settings(bind, keys, mode)
+    intake = node_intake.Intake.from_settings(bind)
+    # LS Login, to read a member's Passport with their token: not in `none`.
+    client = None
+    if mode == node_member_token.OWN:
+        client = vault.client
+    elif mode == node_member_token.REQUEST:
+        client = node_lslogin.Client.from_settings()
+    sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None
+    paths = RequestPath(bind, keys, node=node, mode=mode, vault=vault, client=client,
+                        rems=intake.rems,
+                        visa_check=None if mode == node_member_token.NONE
+                        else VisaCheck.from_settings(),
+                        start=start_request_run, sda=sda,
+                        local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
+                        can_start=lambda: RUNS.accepting() and not RETAINED.full)
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
-        node=os.getenv("BIOCHEF_NODE_NAME") or "", run_root=RUN_ROOT, vault=vault,
-        intake=node_intake.Intake.from_settings(bind),
+        node=node, run_root=RUN_ROOT, vault=vault, intake=intake, requests=paths,
         # Until the coordinator client: results go to a folder (tre-simulation).
         coordinator=node_deliver.FolderCoordinator.from_settings())
     return _NodeLoop(worker)

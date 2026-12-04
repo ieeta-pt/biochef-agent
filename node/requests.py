@@ -264,7 +264,7 @@ def _bindings(session, request):
     return hashes
 
 
-def check(session, keys, request_id, *, node, visas, now=None):
+def check(session, keys, request_id, *, node, visas, inputs=None, now=None):
     """Check a request and record the verdict, once. Returns the Result, or None.
 
     An accepted payload comes back to the caller and is stored nowhere, because it
@@ -275,7 +275,8 @@ def check(session, keys, request_id, *, node, visas, now=None):
     request = repo.get_request(session, request_id)
     if request.verdict is not None:
         return None
-    result = checks.verify(request, session, keys, now, node=node, visas=visas)
+    result = checks.verify(request, session, keys, now, node=node, visas=visas,
+                           inputs=inputs)
     bindings = _bindings(session, request)
     code = result.failed_check.value if result.failed_check else None
     repo.set_verdict(session, request_id, Verdict(result.outcome.value),

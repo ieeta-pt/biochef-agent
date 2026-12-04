@@ -151,6 +151,16 @@ def test_a_config_file_loads(root, tmp_path):
     assert datasets.load_file(path, root) == {"EGAD1": ("cohort/", None, "localpath")}
 
 
+def test_an_sda_binding_names_the_archives_dataset(root, tmp_path):
+    path = write(tmp_path, "demo:\n  type: sda\n  location: urn:biochef:demo-reads\n"
+                           "  visa_value: urn:biochef:demo-reads\n")
+    assert datasets.load_file(path, root)["demo"] == (
+        "urn:biochef:demo-reads", "urn:biochef:demo-reads", "sda")
+    bad = write(tmp_path, "demo:\n  type: sda\n  location: ../etc\n")
+    with pytest.raises(datasets.BindingError, match="archive"):
+        datasets.load_file(bad, root)
+
+
 def test_a_config_file_carries_the_visa_value(root, tmp_path):
     path = write(tmp_path, "EGAD1:\n  type: localpath\n  location: cohort/\n"
                            f"  visa_value: {VALUE}\n")

@@ -220,11 +220,15 @@ def _visa_values(request, session):
     return [row.visa_value for row in bindings if row is not None]
 
 
-def verify(request, store, keys, now, *, node, visas):
+def verify(request, store, keys, now, *, node, visas, inputs=None):
     """The verdict on one request. `store` is a session, and is only read.
 
     `request` is the stored row of a new request, or the unstored delivery of one
     already here (repo.request_as_delivered), which check 7 tells apart.
+
+    `inputs`, when given, is the rest of check 11: whether the bound datasets give
+    the payload's workflow its inputs (node/request_path.py). Anything it cannot
+    match is refused, never guessed.
     """
     session = store
     document = _document(request)
@@ -256,6 +260,8 @@ def verify(request, store, keys, now, *, node, visas):
         return _refused(RefusalCode.VISA_MISSING)
     if any(repo.dataset_binding(session, dataset) is None
            for dataset in request.datasets):
+        return _refused(RefusalCode.DATASET_NOT_BOUND)
+    if inputs is not None and not inputs.match(payload.get("workflow")):
         return _refused(RefusalCode.DATASET_NOT_BOUND)
     return Result(Outcome.ACCEPTED, payload=payload)
 

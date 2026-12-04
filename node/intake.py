@@ -5,8 +5,9 @@ in the caller's transaction. Nothing here does HTTP inside a transaction:
 `Intake.advance`, run from the worker's tick, reads what is due, calls LS Login's
 keys and REMS outside, then writes what it learned.
 
-Inputs follow a convention for now: every file of a request's datasets is staged
-under its own name. Mapping datasets to workflow inputs is a coordinator follow-up.
+Inputs follow a provisional convention, matched by name in node/request_path.py:
+anything it cannot match is refused. Mapping datasets to workflow inputs in the
+payload is a coordinator follow-up.
 """
 
 import hashlib

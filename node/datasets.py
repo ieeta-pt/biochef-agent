@@ -31,6 +31,8 @@ from store.errors import Conflict
 from store.states import Action, BindingSource, SubjectType
 
 LOCALPATH = "localpath"
+SDA = "sda"
+"""A dataset in the GDI starter kit's archive: `location` is its dataset id there."""
 CONFIG_USER = "config file"
 """Who a change made by the config file is recorded under. No person made it."""
 
@@ -107,15 +109,20 @@ def load_file(path, root):
     for dataset_id, entry in document.items():
         if not isinstance(dataset_id, str) or not DATASET_ID.fullmatch(dataset_id):
             raise BindingError(f"{path}: {dataset_id!r} is not a dataset id")
-        if not isinstance(entry, dict) or entry.get("type") != LOCALPATH:
-            raise BindingError(f"{path}: {dataset_id} needs type: {LOCALPATH}")
+        kind = entry.get("type") if isinstance(entry, dict) else None
+        if kind not in (LOCALPATH, SDA):
+            raise BindingError(f"{path}: {dataset_id} needs type: {LOCALPATH} or {SDA}")
         location = entry.get("location")
         try:
-            check_location(root, location)
+            if kind == SDA:
+                if not isinstance(location, str) or not DATASET_ID.fullmatch(location.strip()):
+                    raise BindingError("an sda location is the archive's dataset id")
+            else:
+                check_location(root, location)
             visa_value = check_visa_value(entry.get("visa_value"))
         except BindingError as refused:
             raise BindingError(f"{path}: {dataset_id}: {refused}") from None
-        entries[dataset_id] = Entry(location.strip(), visa_value, LOCALPATH)
+        entries[dataset_id] = Entry(location.strip(), visa_value, kind)
     return entries
 
 
