@@ -271,15 +271,21 @@ def test_6_expiring_this_very_moment_is_expired(engine):
 # 7 seen before: the same request_id
 
 
-def deliver(engine, visas=NO_VISA, signer=MEMBER, at=NOW, **fields):
+def deliver(engine, visas=NO_VISA, signer=MEMBER, at=NOW, sealed_token=None, **fields):
     raw = signed_request(signer, RECIPIENT, now=NOW, **fields)
     with db.writing(engine) as session:
-        return requests.deliver(session, KEYS, raw, node=NODE, visas=visas, now=at)
+        return requests.deliver(session, KEYS, raw, node=NODE, visas=visas,
+                                sealed_token=sealed_token, now=at)
 
 
 def stored(engine, request_id="req_1"):
     with db.reading(engine) as session:
         return repo.get_request(session, request_id)
+
+
+def test_a_delivery_keeps_the_sealed_token_beside_the_request(engine):
+    deliver(engine, sealed_token=b"sealed")
+    assert stored(engine).sealed_token == b"sealed"
 
 
 def refusals(engine, request_id="req_1"):

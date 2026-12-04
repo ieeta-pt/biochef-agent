@@ -497,8 +497,12 @@ def delete_unposted_decision(session, decision_id):
 
 def add_request(session, *, request_id, study_id, study_version, study_digest,
                 workflow_digest, member, node, datasets, not_after,
-                payload_digest, raw, now=None):
-    """Record a request as received, before any check has run."""
+                payload_digest, raw, token_digest=None, sealed_token=None, now=None):
+    """Record a request as received, before any check has run.
+
+    The same signed request again keeps the row as it is: a sealed token is kept
+    from the first delivery only, and once cleared it is not taken back.
+    """
     found = session.get(Request, request_id)
     if found is not None:
         if found.raw != raw:
@@ -508,7 +512,8 @@ def add_request(session, *, request_id, study_id, study_version, study_digest,
         request_id=request_id, study_id=study_id, study_version=study_version,
         study_digest=study_digest, workflow_digest=workflow_digest,
         member=member, node=node, datasets=datasets, not_after=not_after,
-        payload_digest=payload_digest, raw=raw, received_at=now or utcnow())
+        payload_digest=payload_digest, raw=raw, token_digest=token_digest,
+        sealed_token=sealed_token, received_at=now or utcnow())
     session.add(row)
     session.flush()
     return row
@@ -544,7 +549,7 @@ def find_request(session, request_id):
 
 def request_as_delivered(*, request_id, study_id, study_version, study_digest,
                          workflow_digest, member, node, datasets, not_after,
-                         payload_digest, raw, now=None):
+                         payload_digest, raw, token_digest=None, now=None):
     """A delivery as a Request, never added to the session.
 
     A repeat is checked like a new request and must not replace the one stored,
@@ -554,7 +559,8 @@ def request_as_delivered(*, request_id, study_id, study_version, study_digest,
         request_id=request_id, study_id=study_id, study_version=study_version,
         study_digest=study_digest, workflow_digest=workflow_digest, member=member,
         node=node, datasets=datasets, not_after=not_after,
-        payload_digest=payload_digest, raw=raw, received_at=now or utcnow())
+        payload_digest=payload_digest, raw=raw, token_digest=token_digest,
+        received_at=now or utcnow())
 
 
 def note_repeat(session, request_id, now=None):

@@ -9,7 +9,6 @@ Inputs follow a convention for now: every file of a request's datasets is staged
 under its own name. Mapping datasets to workflow inputs is a coordinator follow-up.
 """
 
-import base64
 import hashlib
 import json
 import os
@@ -273,10 +272,3 @@ def dac_view(version):
             "ends_at": document.get("ends_at")}
     return json.dumps(view, indent=2, sort_keys=True).encode()
 
-
-def sealed_from_base64(text):
-    """A sealed token's ciphertext, as the coordinator carries it next to a job request."""
-    try:
-        return base64.b64decode(text, validate=True)
-    except (TypeError, ValueError):
-        raise IntakeError("the sealed token is not base64") from None
