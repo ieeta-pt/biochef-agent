@@ -36,6 +36,7 @@ from node import runtime as node_runtime
 from node import intake as node_intake
 from node import member_token as node_member_token
 from node import tokens as node_tokens
+from node import workspaces as node_workspaces
 from retention import Retained
 from store import db
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
@@ -58,6 +59,7 @@ async def _node_lifespan(_app):
     does, with one step, and the agent does not start if it does not.
     """
     record_isolation_choice()
+    prepare_node_workspaces()
     await asyncio.to_thread(check_runner_network)
     worker = start_node_worker()
     yield
@@ -225,7 +227,7 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
     # then removed it, for a run that never was.
     workflow_dict = read_workflow_document(biochef_workflow)
 
-    ws = make_workspace(RUN_ROOT)
+    ws = new_workspace(run_id)
     try:
         try:
             workflow = through_intermediate(
@@ -494,7 +496,10 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
         # fail with "output 'out' of 'tool-1' is not there" when it is closed
         # here, which is how this comment came to exist.
         if KEEP_WORKSPACE:
+            # Left for an operator to look at, so not for a node to remove later.
             ws.close()
+            if WORKSPACES is not None:
+                WORKSPACES.forget(ws.path)
         elif retain is not None and retain(ws):
             pass
         else:
@@ -516,7 +521,12 @@ async def convert(
         # written anything over a megabyte to disk; reading it back with
         # await f.read() would undo that and put the whole input in memory.
         inputs = [("spooled", f.filename, f.file) for f in files]
-        return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        try:
+            return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        except node_workspaces.NotRecorded as refused:
+            # On a node: the reason, as /runs gives it, rather than a bare 500.
+            raise HTTPException(status_code=503, detail={
+                "error": "system_error", "message": str(refused)}) from None
 
 
 MAX_CONCURRENT_RUNS = int(os.getenv("BIOCHEF_MAX_CONCURRENT_RUNS", "4"))
@@ -620,6 +630,13 @@ of removing a workspace the moment its run ends.
 """
 
 MIRROR = None
+
+WORKSPACES = None
+"""On a node, what records each directory this process makes (node/workspaces.py)."""
+
+NODE_STARTED_AT = None
+"""When this process started, on a node. A recorded directory older than this, that
+no run names, was left behind by an earlier one."""
 """On a node, what copies runs into the database."""
 
 NODE_TICK_SECONDS = 5
@@ -943,7 +960,12 @@ def check_runner_network():
     Recorded in the audit trail, and on a node in node_status for the Node
     screen, before the refusal, so that the reason outlives the process.
     """
-    result = check_network(RUNNER, root=RUN_ROOT, timeout_s=RUN_TIMEOUT_S)
+    made = removed = None
+    if WORKSPACES is not None:
+        made = lambda path: WORKSPACES.made(path, kind="check")       # noqa: E731
+        removed = WORKSPACES.forget
+    result = check_network(RUNNER, root=RUN_ROOT, timeout_s=RUN_TIMEOUT_S,
+                           made=made, removed=removed)
     if result is None:
         return None
     audit.record(EVENT_NETWORK_CHECK, runner=RUNNER.name, ok=result.ok,
@@ -961,6 +983,28 @@ def check_runner_network():
     return result
 
 
+def prepare_node_workspaces():
+    """On a node, record every directory this process makes, from the first one."""
+    global WORKSPACES, NODE_STARTED_AT
+    if node_runtime.mode() is None:
+        return None
+    NODE_STARTED_AT = node_workspaces.now()
+    WORKSPACES = node_workspaces.Registry(db.engine())
+    return WORKSPACES
+
+
+def new_workspace(run_id=None):
+    """A run's directory. On a node, recorded before anything runs in it, or not made."""
+    ws = make_workspace(RUN_ROOT)
+    if WORKSPACES is not None:
+        try:
+            WORKSPACES.created(ws, kind="run", run_id=run_id)
+        except node_workspaces.NotRecorded:
+            ws.cleanup()
+            raise
+    return ws
+
+
 def start_node_worker():
     """Everything a node adds. An agent that is not a node starts none of it."""
     global MIRROR
@@ -969,15 +1013,21 @@ def start_node_worker():
     bind = db.engine()
     MIRROR = node_runtime.RunMirror(bind)
     RUNS.observer = MIRROR
+    registry = WORKSPACES or prepare_node_workspaces()
     with db.writing(bind) as session:
         node_runtime.settle_lost_runs(session)
-        node_runtime.rebuild_retention(session, RETAINED, Workspace,
+        node_runtime.rebuild_retention(session, RETAINED, registry.reopen,
                                        retention_keep_seconds())
+        left_behind = node_workspaces.find_left_behind(
+            session, RUN_ROOT, started_at=NODE_STARTED_AT,
+            keep_seconds=retention_keep_seconds(), now=node_workspaces.now())
+    # Outside the transaction: under rootful podman this waits on root's helper.
+    node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
     keys = node_keys.load()
     vault = node_tokens.Vault.from_settings(bind, keys, node_member_token.from_settings())
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
-        node=os.getenv("BIOCHEF_NODE_NAME") or "", vault=vault,
+        node=os.getenv("BIOCHEF_NODE_NAME") or "", run_root=RUN_ROOT, vault=vault,
         intake=node_intake.Intake.from_settings(bind))
     return _NodeLoop(worker)
 
