@@ -455,7 +455,7 @@ For each member listed in a study version the agent checks `binding_token`, the 
    Nonce: `ZU6yVFLLXiQ1WErqbRJRX9gXa47goE8iHMpLPnozw4A`
 
    This construction was confirmed in [ieeta-pt/biochef-infra#2](https://github.com/ieeta-pt/biochef-infra/pull/2#issuecomment-6826028486), and `docs/identity.md` in ieeta-pt/biochef-infra must match it. `tests/test_node_identity.py` uses the same vector.
-5. Expired tokens are accepted only if signed with a past LS Login key in the federation's signed key list. Until that list exists, accept only unexpired tokens and say so on the page. A `binding_token` lasts about an hour. Verifying a member whose token has expired from a later ID token is no longer possible in `none` and `request`: the node gets no ID token of its own there. In `own` it is possible only if the token exchange (6.8.5) returns a fresh ID token, signed by LS Login, for this member, whose `nonce` is the same hash of their keys. That stays **open** until it is tested (13). Without it the member stays unverified, and the version cannot be approved (6.2.3).
+5. Expired tokens are accepted only if signed with a past LS Login key in the federation's signed key list. Until that list exists, accept only unexpired tokens and say so on the page. A `binding_token` lasts about an hour. Verifying a member whose token has expired from a later ID token is no longer possible in `none` and `request`: the node gets no ID token of its own there. In `own` it is possible only if the token exchange (6.8.5) returns a fresh ID token, signed by LS Login, for this member, whose `nonce` is the same hash of their keys. That stays **open** until it is tested (13). Without it the member stays unverified, and the version cannot be approved (6.2.3). Which way to take is open in ieeta-pt/biochef-infra#6.
 
 **Member names.** The editor requests the member token with the scope `openid profile`, so that it carries `name`. A name comes only from the `name` claim of `binding_token`, read after the checks above pass, and is stored as `member_key.display_name`. The token's `sub` must equal the member's `ls_aai_id`. If the claim is missing, show the shortened `ls_aai_id`. A failed check leaves no name. No other source is accepted, including anything in the study document.
 
@@ -646,7 +646,7 @@ Taken:
 | Identity once `binding_token` has expired | Open, with both options in ieeta-pt/biochef-infra#6 (7.3.5) |
 | Field names and formats | `ieeta-pt/biochef-coordinator#6`, except that `result_recipients` stays (6.5) |
 | Where the agent runs | On the same machine as the jobs (3.1) |
-| Expired ID tokens | Unexpired only, until the signed list of past LS Login keys exists. Every member who runs jobs is verified before approval (6.2.3); verifying from the token exchange, in `own` only, is open (item 13 below, 7.3.5) |
+| Expired ID tokens | Unexpired only, until the signed list of past LS Login keys exists. Every member who runs jobs is verified before approval (6.2.3); how to verify a member once the token has expired is open in ieeta-pt/biochef-infra#6 (item 13 below, 7.3.5) |
 | Accepting REMS licenses | Only those the member's acceptance names; none until the editor shows them, except with `BIOCHEF_REMS_ACCEPT_LICENSES=true` in a test setup (6.8.11) |
 | Inputs of a request | Matched by name for now, provisional; anything unmatched is refused as `dataset_not_bound` (6.3, check 11) |
 | Access revoked in REMS | `access_revoked`, when REMS shows the application revoked, or approved without the entitlement (6.3, check 10) |
