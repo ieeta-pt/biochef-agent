@@ -10,7 +10,7 @@ waiting for it.
 """
 
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, update
 from sqlmodel import select
@@ -22,7 +22,8 @@ from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
                           MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion,
                           Acceptance)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
-                          EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
+                          EGRESS_ALLOWED, EGRESS_FINISHED, FAILED_RUN_STATES,
+                          STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
                           Action, MessageKind, RefusalCode, SubjectType,
                           TokenState, VersionState, Verdict)
@@ -708,6 +709,33 @@ def runs_ready_for_egress(session):
         RunSummary.request_id.is_not(None),
         RunSummary.workspace_path.is_not(None),
         RunSummary.egress_state == EgressState.NOT_READY.value)))
+
+
+def failed_runs_without_clock(session):
+    """Runs of a request that ended with an error, kept and with no clock yet."""
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state.in_(FAILED_RUN_STATES),
+        RunSummary.request_id.is_not(None),
+        RunSummary.workspace_path.is_not(None),
+        RunSummary.retain_until.is_(None),
+        RunSummary.egress_state == EgressState.NOT_READY.value)))
+
+
+def start_clock_of_failed_run(session, run_id, now=None, *, retain_seconds):
+    """The retention clock of a request's run that ended with an error.
+
+    It has nothing to send, so it does not wait for egress: it is kept for the
+    usual time, counted from when it ended, as a run with no egress is. The first
+    clock stays.
+    """
+    row = get_run(session, run_id)
+    if (row.request_id is None or row.state not in FAILED_RUN_STATES
+            or row.egress_state != EgressState.NOT_READY.value):
+        raise Conflict(f"run {run_id} is not a request's run that ended with an error")
+    if row.retain_until is None:
+        start = row.ended_at or now or utcnow()
+        row.retain_until = start + timedelta(seconds=retain_seconds)
+    return row
 
 
 def reopen_review(session, run_id):
