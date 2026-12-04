@@ -175,18 +175,28 @@ def init(out):
 NODE_DOCUMENT = "biochef.node.v1"
 
 
-def node_document(keys, node):
-    """What the TRE publishes: public keys only, in the site list's forms."""
+def node_document(keys, node, member_token):
+    """What the TRE publishes: public keys only, in the site list's forms.
+
+    `member_token` is the node's mode (node/member_token.py). Outside `none` the
+    document also names the scope a member's token needs, so the editor knows
+    whether to seal one into each request for this node, and with what scope.
+    """
     from node import age
+    from node import member_token as modes
 
     if not node:
         raise NodeKeyError("BIOCHEF_NODE_NAME is not set: it names this node")
     spki = keys.signing.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
     recipient = age.recipient(keys)
-    return {"v": NODE_DOCUMENT, "node": node, "encryption_key": recipient,
-            "encryption_key_fingerprint": age.fingerprint(recipient),
-            "signing_key": base64.b64encode(spki).decode()}
+    document = {"v": NODE_DOCUMENT, "node": node, "encryption_key": recipient,
+                "encryption_key_fingerprint": age.fingerprint(recipient),
+                "signing_key": base64.b64encode(spki).decode(),
+                "member_token": member_token}
+    if modes.scope(member_token):
+        document["member_token_scope"] = modes.scope(member_token)
+    return document
 
 
 def main(argv=None):
@@ -199,11 +209,14 @@ def main(argv=None):
 
     try:
         if args.command == "export":
-            document = node_document(load(), (os.getenv("BIOCHEF_NODE_NAME") or "").strip())
+            from node import member_token
+
+            document = node_document(load(), (os.getenv("BIOCHEF_NODE_NAME") or "").strip(),
+                                     member_token.mode())
             print(json.dumps(document, indent=2, sort_keys=True))
             return 0
         keys = init(args.out)
-    except (NodeKeyError, OSError) as refused:
+    except (NodeKeyError, OSError, ValueError) as refused:
         print(refused, file=sys.stderr)
         return 1
     print(keys.signing_fingerprint)

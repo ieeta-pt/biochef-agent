@@ -1,6 +1,9 @@
-"""node/lslogin.py: renewing, revoking and reading a member's Passport, with stubbed HTTP."""
+"""node/lslogin.py: the Passport with a member's token, and the node's own token, with stubbed HTTP."""
 
+import base64
+import os
 import time
+import urllib.error
 
 import jwt
 import pytest
@@ -12,7 +15,9 @@ from node import identity, lslogin
 from tests.redirect_support import redirecting
 
 ISSUER = "https://login.test/oidc/"
-CLIENT = "biochef-editor"
+CLIENT = "node-adele"
+SECRET = "client-SECRET"
+BASIC = "Basic " + base64.b64encode(f"{CLIENT}:{SECRET}".encode()).decode()
 DISCOVERY = {"token_endpoint": "https://login.test/oidc/token",
              "revocation_endpoint": "https://login.test/oidc/revoke",
              "userinfo_endpoint": "https://login.test/oidc/userinfo"}
@@ -40,11 +45,11 @@ def client(key, answer, keys_fetch=None):
                               fetch=keys_fetch or (lambda url: {"keys": [jwk | {"kid": "k1"}]}))
     calls = []
 
-    def post(url, form):
-        calls.append((url, form))
+    def post(url, form, authorization=None):
+        calls.append((url, form, authorization))
         return answer(url, form)
 
-    made = lslogin.Client(ISSUER, CLIENT, post=post,
+    made = lslogin.Client(ISSUER, CLIENT, SECRET, post=post,
                           discovery_fetch=lambda url: DISCOVERY,
                           verifier=identity.Verifier(ISSUER, CLIENT, keyset=keyset),
                           userinfo_fetch=lambda url, token: {
@@ -62,8 +67,8 @@ def test_a_renewal_returns_the_rotated_token_and_whose_it_is(key):
     assert (grant.sub, grant.refresh_token, grant.access_token) == (
         "ana@example.org", NEW, "at-SECRET")
     assert c.calls == [(DISCOVERY["token_endpoint"], {
-        "grant_type": "refresh_token", "refresh_token": OLD, "client_id": CLIENT})]
-    assert "SECRET" not in repr(grant)
+        "grant_type": "refresh_token", "refresh_token": OLD}, BASIC)]
+    assert "SECRET" not in repr(grant) and "SECRET" not in repr(c)
 
 
 def test_without_rotation_the_old_token_is_kept(key):
@@ -77,11 +82,11 @@ def test_without_an_id_token_the_sub_comes_from_userinfo(key):
     assert grant.sub == "ana@example.org" and grant.claims is None
 
 
-def test_a_renewal_hands_back_the_id_tokens_checked_claims_with_its_nonce(key):
+def test_a_renewal_hands_back_the_id_tokens_checked_claims(key):
     c = client(key, lambda url, form: (200, {
         "access_token": "at", "refresh_token": NEW, "id_token": id_token(key, nonce="n-keys")}))
     grant = c.refresh(OLD)
-    assert grant.claims["nonce"] == "n-keys" and grant.claims["sub"] == grant.sub
+    assert grant.claims["sub"] == grant.sub
     assert "n-keys" not in repr(grant)
 
 
@@ -126,7 +131,7 @@ def test_revoke_names_the_refresh_token(key):
     c = client(key, lambda url, form: (200, {}))
     c.revoke(OLD)
     assert c.calls == [(DISCOVERY["revocation_endpoint"], {
-        "token": OLD, "token_type_hint": "refresh_token", "client_id": CLIENT})]
+        "token": OLD, "token_type_hint": "refresh_token"}, BASIC)]
 
 
 def test_the_passport_is_read_from_userinfo(key):
@@ -248,3 +253,200 @@ def test_a_revocation_that_did_not_happen_is_unavailable(key, status):
     c = client(key, lambda url, form: (status, {"error": "unsupported_token_type"}))
     with pytest.raises(lslogin.Unavailable, match=str(status)):
         c.revoke(OLD)
+
+
+def test_two_renewals_while_the_keys_are_down_are_both_an_outage(key):
+    # The first fetch fails; the second renewal comes inside the refetch interval,
+    # so the keys are not asked for again. Neither may reject the member's token.
+    fetches = []
+
+    def down(url):
+        fetches.append(url)
+        raise OSError("connection refused")
+
+    c = client(key, _rotated(key), keys_fetch=down)
+    for _ in range(2):
+        rotation = c.rotate(OLD)
+        assert rotation.refresh_token == NEW
+        with pytest.raises(lslogin.Unavailable, match="keys"):
+            c.identify(rotation)
+    assert len(fetches) == 1
+
+
+def test_a_key_still_missing_after_a_good_fetch_is_a_bad_token(key):
+    # Only a failed fetch is an outage: keys that came back without this kid mean
+    # the token names a key LS Login does not have.
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pem = other.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                              serialization.NoEncryption())
+    now = int(time.time())
+    foreign = jwt.encode({"iss": ISSUER, "aud": CLIENT, "sub": "ana@example.org", "iat": now,
+                          "exp": now + 300}, pem, algorithm="RS256", headers={"kid": "k9"})
+    c = client(key, lambda url, form: (200, {"access_token": "at", "refresh_token": NEW,
+                                             "id_token": foreign}))
+    for _ in range(2):
+        with pytest.raises(lslogin.TokenRejected, match="id_token_invalid"):
+            c.refresh(OLD)
+
+
+# --------------------------------------------------------------------------
+# The node's own token: the exchange (own mode)
+
+
+def test_an_exchange_asks_for_a_refresh_token_of_the_nodes_own_client(key):
+    c = client(key, lambda url, form: (200, {"access_token": "at-2", "refresh_token": NEW,
+                                             "id_token": id_token(key)}))
+    rotation = c.exchange("member-at-SECRET")
+    assert rotation.refresh_token == NEW
+    assert c.calls == [(DISCOVERY["token_endpoint"], {
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "subject_token": "member-at-SECRET",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:access_token",
+        "requested_token_type": "urn:ietf:params:oauth:token-type:refresh_token",
+        "scope": lslogin.OWN_SCOPE}, BASIC)]
+    grant = c.identify(rotation)
+    assert (grant.sub, grant.refresh_token) == ("ana@example.org", NEW)
+    assert "SECRET" not in repr(rotation) and "SECRET" not in repr(grant)
+
+
+def test_an_exchange_without_a_refresh_token_leaves_nothing_to_keep(key):
+    c = client(key, lambda url, form: (200, {"access_token": "at-2"}))
+    with pytest.raises(lslogin.TokenRejected, match="no_refresh_token"):
+        c.exchange("member-at")
+
+
+@pytest.mark.parametrize(("status", "code"), [(400, "invalid_grant"), (401, "invalid_token")])
+def test_a_member_token_the_exchange_refuses_is_rejected(key, status, code):
+    c = client(key, lambda url, form: (status, {
+        "error": code, "error_description": "bad token member-at-SECRET"}))
+    with pytest.raises(lslogin.TokenRejected) as refused:
+        c.exchange("member-at-SECRET")
+    assert str(refused.value) == code and refused.value.__cause__ is None
+
+
+@pytest.mark.parametrize("answer", [lambda url, form: (503, {}),
+                                    lambda url, form: (400, {"error": "invalid_client"})])
+def test_an_exchange_that_did_not_happen_is_unavailable(key, answer):
+    with pytest.raises(lslogin.Unavailable):
+        client(key, answer).exchange("member-at")
+
+
+def test_the_client_secret_goes_in_basic_auth_form_encoded():
+    assert lslogin._basic("node:1", "a b") == "Basic " + base64.b64encode(
+        b"node%3A1:a+b").decode()
+
+
+def test_without_a_client_of_its_own_the_node_only_reads_the_passport(key):
+    calls = []
+    c = lslogin.Client(ISSUER, post=lambda *a: calls.append(a) or (200, {}),
+                       discovery_fetch=lambda url: DISCOVERY,
+                       userinfo_fetch=lambda url, token: {"sub": "ana@example.org"})
+    assert not c.confidential
+    for act in (lambda: c.exchange("at"), lambda: c.rotate(OLD), lambda: c.revoke(OLD)):
+        with pytest.raises(ValueError, match="own LS Login client"):
+            act()
+    assert calls == []
+    assert c.member("at") == ("ana@example.org", [])
+
+
+@pytest.mark.parametrize(("client_id", "secret"), [(CLIENT, None), (None, SECRET)])
+def test_a_client_id_and_its_secret_come_together(client_id, secret):
+    with pytest.raises(ValueError, match="both"):
+        lslogin.Client(ISSUER, client_id, secret)
+
+
+# --------------------------------------------------------------------------
+# The member's token: whose it is and their Passport
+
+
+def test_userinfo_says_whose_the_token_is_and_gives_the_visas(key):
+    assert client(key, None).member("at") == ("ana@example.org", ["visa-1", "visa-2"])
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_token_userinfo_refuses_is_rejected_not_an_outage(key, code):
+    c = client(key, None)
+
+    def refuse(url, token):
+        raise urllib.error.HTTPError(url, code, "no", {}, None)
+
+    c._userinfo_fetch = refuse
+    with pytest.raises(lslogin.TokenRejected, match="invalid_token"):
+        c.member("at-SECRET")
+    with pytest.raises(lslogin.TokenRejected):
+        c.passport("at-SECRET")
+
+
+@pytest.mark.parametrize("failure", [urllib.error.HTTPError("u", 500, "x", {}, None),
+                                     OSError("reset")])
+def test_userinfo_down_is_an_outage(key, failure):
+    c = client(key, None)
+
+    def down(url, token):
+        raise failure
+
+    c._userinfo_fetch = down
+    with pytest.raises(lslogin.Unavailable, match="UserInfo"):
+        c.member("at")
+
+
+def test_userinfo_without_a_sub_is_an_outage(key):
+    c = client(key, None)
+    c._userinfo_fetch = lambda url, token: {passports.PASSPORT_CLAIM: []}
+    with pytest.raises(lslogin.Unavailable, match="no sub"):
+        c.member("at")
+
+
+# --------------------------------------------------------------------------
+# Settings: the secret only from a file its owner alone can read
+
+
+def _secret_file(tmp_path, text=SECRET, mode=0o600):
+    path = tmp_path / "secret"
+    path.write_text(text)
+    os.chmod(path, mode)
+    return str(path)
+
+
+def test_settings_read_the_secret_from_its_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_ISSUER", ISSUER)
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_ID", CLIENT)
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", _secret_file(tmp_path))
+    made = lslogin.Client.from_settings()
+    assert made.confidential and made.client_id == CLIENT and made._secret == SECRET
+    assert "SECRET" not in repr(made)
+
+
+def test_settings_without_a_client_read_the_passport_only(monkeypatch):
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_ISSUER", ISSUER)
+    monkeypatch.delenv("BIOCHEF_LS_LOGIN_CLIENT_ID", raising=False)
+    monkeypatch.delenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", raising=False)
+    assert not lslogin.Client.from_settings().confidential
+
+
+@pytest.mark.parametrize(("text", "mode", "match"), [
+    (SECRET, 0o640, "owner only"), (SECRET, 0o604, "owner only"), ("  ", 0o600, "empty")])
+def test_a_secret_file_others_can_read_or_an_empty_one_is_refused(tmp_path, monkeypatch,
+                                                                  text, mode, match):
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_ISSUER", ISSUER)
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_ID", CLIENT)
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE",
+                       _secret_file(tmp_path, text, mode))
+    with pytest.raises(ValueError, match=match):
+        lslogin.Client.from_settings()
+
+
+def test_a_client_id_without_its_secret_file_is_refused(monkeypatch):
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_ISSUER", ISSUER)
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_ID", CLIENT)
+    monkeypatch.delenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", raising=False)
+    with pytest.raises(ValueError, match="SECRET_FILE is required"):
+        lslogin.Client.from_settings()
+
+
+def test_a_secret_file_without_a_client_id_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_ISSUER", ISSUER)
+    monkeypatch.delenv("BIOCHEF_LS_LOGIN_CLIENT_ID", raising=False)
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", _secret_file(tmp_path))
+    with pytest.raises(ValueError, match="needs BIOCHEF_LS_LOGIN_CLIENT_ID"):
+        lslogin.Client.from_settings()
