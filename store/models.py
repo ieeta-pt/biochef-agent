@@ -25,7 +25,7 @@ from store.errors import ImmutableField
 from store.types import UtcDateTime
 from store.states import (RUN_STATES, Action, BindingSource, EgressState,
                           MessageKind, RefusalCode, ResultRecipients,
-                          SubjectType, TesState,
+                          SubjectType, TesState, TokenState,
                           VersionState, Verdict)
 
 # Named constraints, because SQLite can only alter a table by rebuilding it and
@@ -201,6 +201,12 @@ class Request(SQLModel, table=True):
     # (section 6.3, check 6), and only the count and the last time are kept.
     repeats: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     last_repeat_at: Optional[datetime] = _moment(nullable=True)
+    # The member's access token for this node (section 6.8): its digest, as the
+    # member signed it, and the age ciphertext as it came, kept only until the
+    # request's checks and reads are done. Null on a node in `none`.
+    token_digest: Optional[str] = None
+    sealed_token: Optional[bytes] = Field(default=None,
+                                          sa_column=Column(LargeBinary, nullable=True))
 
 
 class RunSummary(SQLModel, table=True):
@@ -435,3 +441,32 @@ __all__ = ["Decision", "DatasetBinding", "FederationList", "MemberKey",
            "NodeStatus", "Request", "RunSummary", "Study", "StudyVersion", "TesListener",
            "TesTask",
            "UtcDateTime", "WorkflowVersion", "WorkspaceDir"]
+
+
+class MemberToken(SQLModel, table=True):
+    """The node's own refresh token for a member and study version (`own`, SPEC 6.8).
+
+    It comes from exchanging the access token of `request_id`. `token` is always
+    age ciphertext for the node's own key: the latest renewed refresh token of the
+    node's own LS Login client. When one is rejected, the member's next request
+    adds a row; any older live one is revoked by the sweep.
+    """
+
+    __tablename__ = "member_token"
+    __table_args__ = (
+        UniqueConstraint("study_version_id", "member", "request_id"),
+        _one_of("state", TokenState),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    study_version_id: int = Field(foreign_key="study_version.id")
+    member: str
+    ls_aai_id: str
+    request_id: str
+    token: Optional[bytes] = Field(default=None, sa_column=Column(LargeBinary, nullable=True))
+    state: str = TokenState.NEW.value
+    ends_at: datetime = _moment(nullable=False)
+    received_at: datetime = _moment(nullable=False)
+    renewed_at: Optional[datetime] = _moment(nullable=True)
+    claimed_at: Optional[datetime] = _moment(nullable=True)
+    error: Optional[str] = None

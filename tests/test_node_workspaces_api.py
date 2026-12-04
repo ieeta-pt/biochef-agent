@@ -78,6 +78,14 @@ def test_a_directory_kept_for_an_operator_is_not_recorded_as_left_behind(
 def test_a_node_looks_for_directories_left_behind_when_it_starts(tmp_path, monkeypatch):
     monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
     monkeypatch.setenv("BIOCHEF_EGRESS_MODE", "manual")
+    # A node starts only with a member token mode, and `none` relies on REMS.
+    monkeypatch.setenv("BIOCHEF_MEMBER_TOKEN", "none")
+    monkeypatch.setenv("BIOCHEF_REMS_URL", "https://rems.example")
+    monkeypatch.setenv("BIOCHEF_REMS_BOT_USER", "bot-biochef-agent")
+    rems_key = tmp_path / "rems-key"
+    rems_key.write_text("KEY\n")
+    rems_key.chmod(0o600)
+    monkeypatch.setenv("BIOCHEF_REMS_API_KEY_FILE", str(rems_key))
     bind = fresh_database(tmp_path)[1]
     root = str(tmp_path / "runs")
     left = make_workspace(root)
