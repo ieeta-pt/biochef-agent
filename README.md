@@ -331,9 +331,12 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
-| `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and renewing the tokens they seal to this node |
-| `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those tokens |
-| `BIOCHEF_TOKEN_RENEW_EVERY` | `2160000` (25 days) | renew each member's sealed LS Login token when it is older than this, in seconds; below LS Login's 31 days |
+| `BIOCHEF_MEMBER_TOKEN` | | `none`, `request` or `own`, required on a node and in `python -m node.keys export`: whether the node needs a member's LS Login token, and keeps one of its own, see [Member tokens](#member-tokens) |
+| `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and reading a member's Passport with the token in their request |
+| `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those ID tokens |
+| `BIOCHEF_LS_LOGIN_CLIENT_ID` | | the node's own LS Login client, for exchanging a member's token for one the node keeps (`own` mode) |
+| `BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE` | | file holding that client's secret, readable by its owner only; never the secret itself in the environment |
+| `BIOCHEF_TOKEN_RENEW_EVERY` | `2160000` (25 days) | `own` only: renew the node's own LS Login token for a member when it is older than this, in seconds; below LS Login's 31 days |
 | `BIOCHEF_COORDINATOR_OUTBOX_DIR` | *(unset)* | until the coordinator client exists: a folder where released results are written, one JSON file per request (tre-simulation); documents come in with `python -m node.deliver` |
 | `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name, once per study version, and reads the DAC's decision there, and the page takes `dac_confirmed` from the proposer's application instead of a tick. A rejected or closed application is final for that version: the way back is a new version |
 | `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key. Its bot user has the user-owner role, to create each member's REMS user, so it can also change users; its allow list covers applying, reading and creating users, never approving or closing. Required with `BIOCHEF_REMS_URL`, never in the environment |
@@ -889,7 +892,19 @@ python -m node.keys init --out /etc/biochef/keys
 
 It prints both public fingerprints, for registering the node, and refuses to replace a key that exists. The files must stay readable by their owner only. Point `BIOCHEF_NODE_SIGNING_KEY` and `BIOCHEF_NODE_ENCRYPTION_KEY` at them; a key that is missing, exposed, inside the repository or of the wrong type is refused.
 
-With those set and `BIOCHEF_NODE_NAME`, `python -m node.keys export` prints the node's public document (`biochef.node.v1`: name, age recipient and its fingerprint, signing key). The TRE serves it at `/.well-known/biochef-node.json`, and the editor seals each member's token to the age recipient there.
+With those set, `BIOCHEF_NODE_NAME` and `BIOCHEF_MEMBER_TOKEN`, `python -m node.keys export` prints the node's public document (`biochef.node.v1`: name, age recipient and its fingerprint, signing key, `member_token`, and outside `none` the `member_token_scope`). The TRE serves it at `/.well-known/biochef-node.json`. The editor reads `member_token` there, and for a node that needs it seals a member's access token with that scope to the age recipient, in each job request.
+
+#### Member tokens
+
+Where a node's data is decides whether it needs the member's LS Login token, so the node chooses with `BIOCHEF_MEMBER_TOKEN`, which has no default (SPEC 6.8):
+
+| Mode | For data | The node |
+|---|---|---|
+| `none` | inside the TRE | receives no member token and keeps none; REMS decides, so it needs `BIOCHEF_REMS_URL`, and an `sda` binding is refused at start |
+| `request` | in an archive that needs the member's token, read as soon as the request arrives | uses the access token sealed into each request for that run, then drops it |
+| `own` | in such an archive, with queues or reads longer than the token lasts | exchanges the request's token for a refresh token of its own LS Login client (`BIOCHEF_LS_LOGIN_CLIENT_ID` and its secret file), and keeps that |
+
+No refresh token travels with a request or an acceptance: only the member's short-lived access token, in the request, sealed to this node.
 
 ## The page for a node's data manager
 
@@ -969,9 +984,9 @@ A binding names a folder and a run reads files: `node/datasets.file_in_binding` 
 
 ## Member identity
 
-A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID` (its `aud`, and its `azp` when it has one or names several audiences), unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it. The binding token lasts about an hour. A member whose token expired can still be verified when they accept the version: the editor gets the token it seals to this node with the same nonce, and the ID token of the node's first renewal of it binds the same keys. That was seen on the mock LS Login only, and OpenID Connect says a refreshed ID token SHOULD NOT carry a nonce, so it stays open until it is tested against the real one; where the nonce is missing, nothing is verified this way. Either way, a study version is approved only once every member who runs jobs is verified.
+A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID` (its `aud`, and its `azp` when it has one or names several audiences), unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it. The binding token lasts about an hour, and a study version is approved only once every member who runs jobs is verified.
 
-The node gives a member's sealed token back to LS Login at the study's `ends_at`, when the member sends a newer one, and when its study version can no longer run here: refused, withdrawn or superseded by a decision that has left the node. Until that decision leaves, an undo finds the tokens as they were.
+In `own` mode the node gives its own token for a member back to LS Login at the study's `ends_at`, when a newer one replaces it, and when its study version can no longer run here: refused, withdrawn or superseded by a decision that has left the node. Until that decision leaves, an undo finds the tokens as they were. A token LS Login refuses (revoked, or a copy renewed elsewhere) is marked rejected, and the member's next request is exchanged again.
 
 The token's nonce ties it to the member's keys. The agent builds the object `{"v": "biochef.member-keys.v1", "result_key": ..., "signing_key": ...}` from the keys the study version lists, serializes it with RFC 8785, and the nonce must be exactly the SHA-256 of those bytes in base64url without padding. `signing_key` is the public JWK with only `crv`, `kty`, `x` and `y`, the coordinates as 43 characters of base64url with their leading zeros, and `result_key` is the age recipient in lowercase. Keys in any other form are refused, not normalised. A member whose nonce does not match counts as not verified, with that reason shown on the page, and leaves no name. The test vector is in `tests/test_node_identity.py`.
 
