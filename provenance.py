@@ -110,7 +110,9 @@ def _identities(ws, names):
     identities = {}
     for name in names:
         try:
-            with ws.open_read(name) as handle:
+            # Regular files only, opened without waiting, so an output that is
+            # not one is recorded as unreadable instead of holding the run.
+            with ws.open_read(name, regular_only=True) as handle:
                 digest = hashlib.sha256()
                 while True:
                     chunk = handle.read(1024 * 1024)
