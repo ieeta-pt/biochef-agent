@@ -33,6 +33,7 @@ public, which means anyone can sign. Nothing here ever lets a token choose.
 """
 
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -267,14 +268,36 @@ def _fetch_authorised_json(url, access_token):
         return json.loads(response.read())
 
 
+def configured_jwks():
+    """BIOCHEF_PASSPORT_VISA_JWKS: `issuer=url,...`, keys for issuers without discovery.
+
+    REMS signs visas but publishes no discovery document, only its keys at
+    /api/jwk. The issuer must match a visa's `iss` exactly. A visa's own `jku`
+    header is never used: anyone can point it at keys they hold.
+    """
+    mapping = {}
+    for entry in (os.getenv("BIOCHEF_PASSPORT_VISA_JWKS") or "").split(","):
+        if not entry.strip():
+            continue
+        issuer, sep, url = (part.strip() for part in entry.partition("="))
+        if not sep or not issuer or not url.startswith("https://"):
+            raise ValueError("BIOCHEF_PASSPORT_VISA_JWKS entries are issuer=https://url, "
+                             f"not {entry.strip()!r}")
+        mapping[issuer] = url
+    return mapping
+
+
 def jwks_url_for(issuer, fetch=None):
-    """Where an issuer says its keys are.
+    """Where an issuer's keys are: BIOCHEF_PASSPORT_VISA_JWKS, else its discovery document.
 
     Read from the issuer's own discovery document rather than assembled by
     convention, because the conventional path is right for most providers and
     silently wrong for the rest -- and "silently wrong" here means refusing every
     valid token.
     """
+    configured = configured_jwks().get(issuer)
+    if configured:
+        return configured
     url = discover(issuer, fetch).get("jwks_uri")
     if not url or not isinstance(url, str):
         raise PassportError(f"{issuer} publishes no usable jwks_uri")
