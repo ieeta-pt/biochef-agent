@@ -49,7 +49,8 @@ def signed_request(member, recipient, *, request_id="req_1", study_id="st",
                    study_version=1, study_digest="sha256:st", workflow=None,
                    digest=None, member_id="m-01", node="node-a",
                    datasets=("EGAD1",), not_after=None, visas=(), now=None,
-                   plaintext=None, payload_digest=None, enc="age-x25519"):
+                   plaintext=None, payload_digest=None, enc="age-x25519",
+                   token_digest=None):
     plain = plaintext if plaintext is not None else json.dumps(
         {"visas": list(visas), "workflow": WORKFLOW if workflow is None else workflow,
          "inputs": {}}).encode()
@@ -61,6 +62,8 @@ def signed_request(member, recipient, *, request_id="req_1", study_id="st",
            "not_after": (not_after or now + timedelta(hours=1)).isoformat(),
            "payload_digest": payload_digest
            or "sha256:" + hashlib.sha256(plain).hexdigest()}
+    if token_digest is not None:
+        job["token_digest"] = token_digest
     return json.dumps({
         "job_request": job,
         "signature": {"alg": "ES256", "key": "m-01-key", "sig": member.sign(job)},

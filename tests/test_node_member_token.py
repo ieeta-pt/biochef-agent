@@ -55,6 +55,23 @@ def test_request_needs_neither_rems_nor_a_client():
                        binding_types=("sda",))
 
 
+@pytest.mark.parametrize("chosen", ["request", "own"])
+def test_a_mode_that_reads_passports_needs_the_issuer(chosen):
+    with pytest.raises(ValueError, match="BIOCHEF_LS_LOGIN_ISSUER"):
+        member_token.check(chosen, rems_url="", issuer="", **CLIENT)
+    member_token.check(chosen, rems_url="", issuer="https://login.test/oidc/", **CLIENT)
+    member_token.check("none", rems_url="https://rems.test", issuer="", **CLIENT)
+
+
+def test_from_settings_needs_the_issuer_outside_none(monkeypatch):
+    monkeypatch.setenv("BIOCHEF_MEMBER_TOKEN", "request")
+    monkeypatch.delenv("BIOCHEF_LS_LOGIN_ISSUER", raising=False)
+    with pytest.raises(ValueError, match="BIOCHEF_LS_LOGIN_ISSUER"):
+        member_token.from_settings()
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_ISSUER", "https://login.test/oidc/")
+    assert member_token.from_settings() == "request"
+
+
 def test_from_settings_checks_the_mode_against_the_rest(monkeypatch):
     monkeypatch.setenv("BIOCHEF_MEMBER_TOKEN", "none")
     monkeypatch.delenv("BIOCHEF_REMS_URL", raising=False)
