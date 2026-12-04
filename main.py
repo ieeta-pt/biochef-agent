@@ -35,6 +35,7 @@ from node import keys as node_keys
 from node import runtime as node_runtime
 from node import deliver as node_deliver
 from node import intake as node_intake
+from node import member_token as node_member_token
 from node import tokens as node_tokens
 from node.request_path import RequestPath
 from node.requests import VisaCheck
@@ -999,8 +1000,8 @@ def start_node_worker():
                                        retention_keep_seconds())
     keys = node_keys.load()
     node = os.getenv("BIOCHEF_NODE_NAME") or ""
-    vault = node_tokens.Vault.from_settings(bind, keys)
-    intake = node_intake.Intake.from_settings(bind, vault)
+    vault = node_tokens.Vault.from_settings(bind, keys, node_member_token.from_settings())
+    intake = node_intake.Intake.from_settings(bind)
     paths = None
     if vault is not None:
         sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None

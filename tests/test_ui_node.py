@@ -447,3 +447,13 @@ def test_a_runner_event_without_its_fields_still_reads(engine, trail):
     text = audit_text(engine)
     assert "Runner network check failed" in text
     assert "Network isolation turned off for the runner runner" in text
+
+
+@pytest.mark.parametrize(("mode", "shown"), [
+    ("none", "the data is inside the TRE, and REMS decides"),
+    ("request", "used for that run, then dropped"),
+    ("own", "exchanged from a request, renewed, revoked when the study ends"),
+    (None, "the node does not start without BIOCHEF_MEMBER_TOKEN")])
+def test_the_member_token_mode_is_on_the_node_page(engine, mode, shown):
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert '<span class="text-label">Member token</span>' in text and shown in text

@@ -1,12 +1,15 @@
 """Hand a node the documents the coordinator would relay, from files (tre-simulation).
 
     python -m node.deliver study FILE                  # a StudyVersion
-    python -m node.deliver acceptance FILE             # {acceptance, sealed_token}
+    python -m node.deliver acceptance FILE             # {acceptance}
     python -m node.deliver workflow STUDY VERSION FILE # a Workflow
-    python -m node.deliver request FILE                # {job_request, signature, payload}
+    python -m node.deliver request FILE                # {job_request, signature, payload,
+                                                       #  sealed_token?}
 
-Shapes are biochef-coordinator#9's. Each document is checked and stored, nothing
-more: the worker's tick opens tokens, files REMS applications and checks and runs
+Shapes are biochef-coordinator#9's, with #11's change: an acceptance carries no
+token, and a request for a node that needs one has the member's access token,
+sealed to this node, beside it (SPEC 6.8). Each document is checked and stored,
+nothing more: the worker's tick files REMS applications and checks and runs
 requests. Delivering the same document again changes nothing and says so;
 different bytes under the same name (a study version, an acceptance's time, a
 workflow's digest, a request_id) exit 1. No HTTP. This stands in for the coordinator client
@@ -24,7 +27,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from node import intake, keys as node_keys, requests, tokens
+from node import intake, keys as node_keys, requests
 from node.decisions import canonical
 from store import db, repo
 from store.errors import StoreError
@@ -79,10 +82,8 @@ def deliver(kind, args, *, bind, keys, node, now=None):
             return f"study {row.study_id} v{row.version} {row.digest} {row.state}"
         if kind == "acceptance":
             document = json.loads(Path(args[0]).read_bytes())
-            sealed = intake.sealed_from_base64(document["sealed_token"]["ciphertext"])
-            row = intake.receive_acceptance(
-                session, canonical(document["acceptance"]), sealed, node=node,
-                vault=tokens.Vault(bind, keys, None), now=now)
+            row = intake.receive_acceptance(session, canonical(document["acceptance"]),
+                                            now=now)
             return ("acceptance older than the one held: ignored" if row is None
                     else f"acceptance by {row.member} at {row.at.isoformat()}")
         if kind == "workflow":
@@ -91,13 +92,19 @@ def deliver(kind, args, *, bind, keys, node, now=None):
                                           version=int(version), now=now)
             return f"workflow {row.digest} {row.state}"
         if kind == "request":
-            raw = _canonical(args[0])
+            try:
+                document = json.loads(Path(args[0]).read_bytes())
+            except (OSError, ValueError) as failure:
+                raise intake.IntakeError(
+                    f"{args[0]} is not a JSON document: {type(failure).__name__}") from None
+            raw, sealed = requests.split(document)
             request_id = json.loads(raw)["job_request"]["request_id"]
             held = repo.find_request(session, request_id) is not None
             # Other bytes under a request_id already held are a Conflict: exit 1.
-            requests.receive(session, raw, now=now)
+            requests.receive(session, raw, now=now, sealed_token=sealed)
+            with_token = ", with its sealed token," if sealed is not None else ","
             return (f"request {request_id} already stored" if held
-                    else f"request {request_id} stored, checked on the next tick")
+                    else f"request {request_id} stored{with_token} checked on the next tick")
     raise ValueError(kind)
 
 

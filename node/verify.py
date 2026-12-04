@@ -88,7 +88,7 @@ def _signed_by_member(document, request, session):
     """Check 1. A version this node does not hold cannot vouch for anyone.
 
     Nor can keys nobody tied to the member yet: one whose binding token expired
-    signs nothing here until their sealed token has verified them.
+    signs nothing here until they are verified.
     """
     version = repo.study_version_named(session, request.study_id,
                                        request.study_version)
