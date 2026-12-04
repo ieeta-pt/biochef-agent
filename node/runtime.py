@@ -190,10 +190,12 @@ class NodeWorker:
 
     def __init__(self, bind, *, cancel, retained, keys, node, airlock=None, policy=None,
                  coordinator=None, workspace_of=None, keep_seconds=None,
-                 run_root=None, vault=None):
+                 run_root=None, vault=None, intake=None):
         self.bind = bind
         # The node's own LS Login tokens (node/tokens.py): None unless in `own` mode.
         self.vault = vault
+        # Identity checks and REMS applications (node/intake.py).
+        self.intake = intake
         self.cancel = cancel
         self.retained = retained
         self.keys = keys
@@ -233,6 +235,8 @@ class NodeWorker:
                                      keep_seconds=self.keep_seconds)
         if self.vault is not None:
             self.vault.sweep(now)
+        if self.intake is not None:
+            self.intake.advance(now)
         self._clocks(now)
 
     def _cancellations(self):

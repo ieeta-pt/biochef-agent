@@ -554,3 +554,10 @@ def test_the_node_screen_reads_the_run_root(dev):
     assert settings.load().run_root is None
     dev.setenv("BIOCHEF_RUN_ROOT", "/srv/biochef/runs")
     assert settings.load().run_root == "/srv/biochef/runs"
+
+
+@pytest.mark.parametrize("value,expected", [("own", "own"), (" request ", "request"),
+                                            ("", None)])
+def test_the_member_token_mode_is_read_for_the_node_page(dev, value, expected):
+    dev.setenv("BIOCHEF_MEMBER_TOKEN", value)
+    assert settings.load().member_token == expected

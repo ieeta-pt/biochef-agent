@@ -98,6 +98,9 @@ class StudyVersion(SQLModel, table=True):
     datasets: List[str] = _json()
     output_rules: Dict[str, Any] = _json()
     result_recipients: str = ResultRecipients.SUBMITTER.value
+    # When the study ends: members' tokens are revoked then. Null on versions
+    # received before coordinator#9.
+    ends_at: Optional[datetime] = _moment(nullable=True)
     received_at: datetime = _moment(nullable=False)
     state: str = VersionState.PENDING.value
     state_changed_at: datetime = _moment(nullable=False)
@@ -470,3 +473,21 @@ class MemberToken(SQLModel, table=True):
     renewed_at: Optional[datetime] = _moment(nullable=True)
     claimed_at: Optional[datetime] = _moment(nullable=True)
     error: Optional[str] = None
+
+
+class Acceptance(SQLModel, table=True):
+    """A member's signed acceptance of a study version, and their REMS application here.
+
+    One row per member and version: a later acceptance (by `at`) replaces it.
+    """
+
+    __tablename__ = "acceptance"
+
+    study_version_id: int = Field(foreign_key="study_version.id", primary_key=True)
+    member: str = Field(primary_key=True)
+    at: datetime = _moment(nullable=False)
+    raw: bytes = _raw()
+    rems_application_id: Optional[int] = None
+    rems_state: Optional[str] = None
+    rems_checked_at: Optional[datetime] = _moment(nullable=True)
+    received_at: datetime = _moment(nullable=False)
