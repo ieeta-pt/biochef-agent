@@ -148,7 +148,7 @@ def write(tmp_path, text):
 
 def test_a_config_file_loads(root, tmp_path):
     path = write(tmp_path, "EGAD1:\n  type: localpath\n  location: cohort/\n")
-    assert datasets.load_file(path, root) == {"EGAD1": ("cohort/", None)}
+    assert datasets.load_file(path, root) == {"EGAD1": ("cohort/", None, "localpath")}
 
 
 def test_a_config_file_carries_the_visa_value(root, tmp_path):
@@ -198,8 +198,8 @@ def test_the_config_wins_over_the_page_and_says_so(engine, root):
     page_bind(engine, root, "other")
     replaced = sync(engine, {"EGAD1": "cohort"})
     assert replaced == [{"dataset_id": "EGAD1",
-                         "page": "location other, no visa value",
-                         "config": "location cohort, no visa value",
+                         "page": "type localpath, location other, no visa value",
+                         "config": "type localpath, location cohort, no visa value",
                          "bound_by": "j.silva"}]
     assert binding(engine).source == "config"
     assert [(row.action, row.user) for row in about(engine)[:2]] == [
@@ -246,8 +246,8 @@ def test_a_visa_value_the_file_changed_is_stored(engine):
 def test_a_visa_value_alone_is_enough_for_the_config_to_replace_the_page(engine, root):
     page_bind(engine, root, "cohort", visa_value=VALUE)
     replaced = sync(engine, {"EGAD1": datasets.Entry("cohort", OTHER_VALUE)})
-    assert replaced[0]["page"] == f"location cohort, visa value {VALUE}"
-    assert replaced[0]["config"] == f"location cohort, visa value {OTHER_VALUE}"
+    assert replaced[0]["page"] == f"type localpath, location cohort, visa value {VALUE}"
+    assert replaced[0]["config"] == f"type localpath, location cohort, visa value {OTHER_VALUE}"
     assert binding(engine).visa_value == OTHER_VALUE
 
 
@@ -264,7 +264,7 @@ def test_a_new_config_binding_is_signed(engine):
     [decided] = about(engine)
     assert (decided.action, decided.user) == ("bind", "config file")
     assert decided.subject_hash == datasets.binding_hash("cohort", VALUE)
-    assert decided.reason == f"added by the config file: location cohort, visa value {VALUE}"
+    assert decided.reason == f"added by the config file: type localpath, location cohort, visa value {VALUE}"
 
 
 def test_a_changed_visa_value_is_signed_with_both_values(engine):
@@ -273,8 +273,8 @@ def test_a_changed_visa_value_is_signed_with_both_values(engine):
     latest = about(engine)[0]
     assert (latest.action, latest.user) == ("bind", "config file")
     assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE)
-    assert latest.reason == (f"changed in the config file: was location cohort, visa "
-                             f"value {VALUE}, now location cohort, visa value "
+    assert latest.reason == (f"changed in the config file: was type localpath, location cohort, visa "
+                             f"value {VALUE}, now type localpath, location cohort, visa value "
                              f"{OTHER_VALUE}")
 
 
@@ -284,8 +284,8 @@ def test_a_changed_location_is_signed_with_both_values(engine):
     latest = about(engine)[0]
     assert latest.action == "bind"
     assert latest.subject_hash == datasets.binding_hash("other", VALUE)
-    assert latest.reason == (f"changed in the config file: was location cohort, visa "
-                             f"value {VALUE}, now location other, visa value {VALUE}")
+    assert latest.reason == (f"changed in the config file: was type localpath, location cohort, visa "
+                             f"value {VALUE}, now type localpath, location other, visa value {VALUE}")
     assert binding(engine).location == "other"
 
 
@@ -295,7 +295,7 @@ def test_a_binding_that_left_the_file_is_unbound_with_what_went(engine):
     latest = about(engine)[0]
     assert (latest.action, latest.user) == ("unbind", "config file")
     assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
-    assert latest.reason == f"left the config file: was location cohort, visa value {VALUE}"
+    assert latest.reason == f"left the config file: was type localpath, location cohort, visa value {VALUE}"
     assert binding(engine) is None
 
 
@@ -329,7 +329,8 @@ def test_a_config_binding_whose_latest_decision_is_an_unbind_gets_a_bind(engine)
     config_bound_without_decision(engine)
     with db.writing(engine) as session:
         datasets._signed(session, KEYS, NODE, Action.UNBIND, "EGAD1",
-                         "cohort", VALUE, datasets.CONFIG_USER, repo.utcnow())
+                         "cohort", VALUE, datasets.LOCALPATH, datasets.CONFIG_USER,
+                         repo.utcnow())
     sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
     assert [row.action for row in about(engine)] == ["bind", "unbind"]
 
@@ -604,3 +605,116 @@ def test_the_sync_asks_before_it_signs(engine, root, monkeypatch, refused, befor
     caught_and_committed(engine, lambda session: datasets.sync(
         session, KEYS, NODE, entries))
     assert snapshot(engine) == snapshot_before
+
+
+# The binding's type is part of what a decision signs (#153)
+
+
+def test_bindings_that_differ_only_in_type_hash_differently():
+    assert (datasets.binding_hash("cohort", VALUE, "sda")
+            != datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH))
+    assert datasets.binding_hash("cohort", VALUE) == datasets.binding_hash(
+        "cohort", VALUE, datasets.LOCALPATH)
+
+
+def stored_as(engine, kind, location="cohort", visa_value=VALUE):
+    """A config binding as a store would hold it with another type."""
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.CONFIG,
+                          type=kind, location=location, visa_value=visa_value,
+                          bound_by=datasets.CONFIG_USER, now=repo.utcnow())
+
+
+def test_a_binding_stored_with_another_type_is_seen_as_changed(engine):
+    stored_as(engine, "sda")
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    latest = about(engine)[0]
+    assert latest.action == "bind"
+    assert latest.reason == (f"changed in the config file: was type sda, location "
+                             f"cohort, visa value {VALUE}, now type localpath, "
+                             f"location cohort, visa value {VALUE}")
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE, "localpath")
+    assert binding(engine).type == "localpath"
+
+
+def test_a_type_change_over_a_page_binding_follows_the_page_rule(engine):
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.PAGE,
+                          type="sda", location="cohort", visa_value=VALUE,
+                          bound_by="j.silva", now=repo.utcnow())
+    replaced = sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    assert replaced == [{"dataset_id": "EGAD1",
+                         "page": f"type sda, location cohort, visa value {VALUE}",
+                         "config": f"type localpath, location cohort, visa value {VALUE}",
+                         "bound_by": "j.silva"}]
+    unbind, bind = about(engine)[1], about(engine)[0]
+    assert unbind.subject_hash == datasets.binding_hash("cohort", VALUE, "sda")
+    assert bind.subject_hash == datasets.binding_hash("cohort", VALUE, "localpath")
+    assert binding(engine).source == "config"
+
+
+# Decisions signed before the hash covered the type
+
+
+def _old_hash(location, visa_value):
+    import hashlib
+    data = decisions.canonical({"location": location, "visa_value": visa_value})
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _old_decision(engine, user):
+    with db.writing(engine) as session:
+        decisions.decide(session, KEYS, node=NODE,
+                         subject_type=SubjectType.DATASET_BINDING, subject_id="EGAD1",
+                         subject_hash=_old_hash("cohort", VALUE), action=Action.BIND,
+                         user=user, at=repo.utcnow(), reason="location cohort")
+
+
+def test_a_config_binding_signed_the_old_way_gets_its_bind_once(engine, tmp_path):
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.CONFIG,
+                          type="localpath", location="cohort", visa_value=VALUE,
+                          bound_by=datasets.CONFIG_USER, now=repo.utcnow())
+    _old_decision(engine, datasets.CONFIG_USER)
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
+    latest, old = about(engine)
+    assert latest.reason == ("in the config file, recorded now: type localpath, "
+                             f"location cohort, visa value {VALUE}")
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert old.subject_hash == _old_hash("cohort", VALUE)
+
+
+def test_a_page_binding_signed_the_old_way_keeps_working(engine, root, tmp_path):
+    from ui.views import events_without_decision
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.PAGE,
+                          type="localpath", location="cohort", visa_value=VALUE,
+                          bound_by="j.silva", now=repo.utcnow())
+    _old_decision(engine, "j.silva")
+    assert sync(engine, {}) == []
+    assert len(about(engine)) == 1 and binding(engine).source == "page"
+    with db.reading(engine) as session:
+        assert events_without_decision(session, audit.read(
+            str(tmp_path / "audit.jsonl"))) == []
+    with db.writing(engine) as session:
+        datasets.unbind(session, KEYS, node=NODE, dataset_id="EGAD1", user="a.costa")
+    assert about(engine)[0].subject_hash == datasets.binding_hash("cohort", VALUE)
+
+
+def test_a_binding_that_left_the_file_is_unbound_with_its_own_type(engine):
+    stored_as(engine, "sda")
+    sync(engine, {})
+    latest = about(engine)[0]
+    assert latest.action == "unbind"
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE, "sda")
+    assert latest.reason.startswith("left the config file: was type sda, ")
+
+
+def test_unbinding_from_the_page_signs_the_stored_type(engine):
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.PAGE,
+                          type="sda", location="cohort", visa_value=VALUE,
+                          bound_by="j.silva", now=repo.utcnow())
+        datasets.unbind(session, KEYS, node=NODE, dataset_id="EGAD1", user="a.costa")
+    assert about(engine)[0].subject_hash == datasets.binding_hash("cohort", VALUE, "sda")

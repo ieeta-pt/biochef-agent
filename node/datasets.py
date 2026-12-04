@@ -42,6 +42,7 @@ class Entry(NamedTuple):
     """What a config file says about one dataset."""
     location: str
     visa_value: Optional[str] = None
+    type: str = LOCALPATH
 
 
 class BindingError(Exception):
@@ -114,35 +115,41 @@ def load_file(path, root):
             visa_value = check_visa_value(entry.get("visa_value"))
         except BindingError as refused:
             raise BindingError(f"{path}: {dataset_id}: {refused}") from None
-        entries[dataset_id] = Entry(location.strip(), visa_value)
+        entries[dataset_id] = Entry(location.strip(), visa_value, LOCALPATH)
     return entries
 
 
-def binding_hash(location, visa_value):
-    """What a decision about a binding signs, and what a checked request records."""
-    data = decisions.canonical({"location": location, "visa_value": visa_value})
+def binding_hash(location, visa_value, type=LOCALPATH):
+    """What a decision about a binding signs, and what a checked request records.
+
+    The type is in it: the same location means a folder for one type and an
+    archive's dataset id for another, so a binding that changes type is another
+    binding, and the decision signed for one does not vouch for the other.
+    """
+    data = decisions.canonical({"type": type, "location": location,
+                                "visa_value": visa_value})
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _describe(location, visa_value):
-    return f"location {location}, " + (f"visa value {visa_value}" if visa_value
-                                       else "no visa value")
+def _describe(location, visa_value, type=LOCALPATH):
+    return f"type {type}, location {location}, " + (
+        f"visa value {visa_value}" if visa_value else "no visa value")
 
 
-def _signed(session, keys, node, action, dataset_id, location, visa_value, user, now,
-            reason=None):
+def _signed(session, keys, node, action, dataset_id, location, visa_value, type, user,
+            now, reason=None):
     return decisions.decide(
         session, keys, node=node, subject_type=SubjectType.DATASET_BINDING,
-        subject_id=dataset_id, subject_hash=binding_hash(location, visa_value),
+        subject_id=dataset_id, subject_hash=binding_hash(location, visa_value, type),
         action=action,
-        user=user, at=now, reason=reason or _describe(location, visa_value))
+        user=user, at=now, reason=reason or _describe(location, visa_value, type))
 
 
-def _vouched_for(session, dataset_id, location, visa_value):
+def _vouched_for(session, dataset_id, location, visa_value, type):
     """Whether the latest decision about the dataset binds exactly this."""
     latest = repo.decisions_about(session, SubjectType.DATASET_BINDING, dataset_id)
     return (bool(latest) and latest[0].action == Action.BIND.value
-            and latest[0].subject_hash == binding_hash(location, visa_value))
+            and latest[0].subject_hash == binding_hash(location, visa_value, type))
 
 
 def _plan(session, rows, entries):
@@ -155,13 +162,14 @@ def _plan(session, rows, entries):
     by_id = {row.dataset_id: row for row in rows}
     for dataset_id, entry in entries.items():
         row = by_id.get(dataset_id)
-        wanted = (entry.location, entry.visa_value)
+        wanted = (entry.location, entry.visa_value, entry.type)
+        stored = row and (row.location, row.visa_value, row.type)
         if row is None:
             plan.append(("added", dataset_id, None, entry))
         elif row.source == BindingSource.PAGE.value:
-            same = (row.location, row.visa_value) == wanted
+            same = stored == wanted
             plan.append(("taken" if same else "replaced", dataset_id, row, entry))
-        elif (row.location, row.visa_value) != wanted:
+        elif stored != wanted:
             plan.append(("changed", dataset_id, row, entry))
         elif not _vouched_for(session, dataset_id, *wanted):
             plan.append(("unvouched", dataset_id, row, entry))
@@ -193,36 +201,38 @@ def sync(session, keys, node, entries, now=None):
     for what, dataset_id, row, entry in plan:
         if what == "left":
             _signed(session, keys, node, Action.UNBIND, dataset_id, row.location,
-                    row.visa_value, CONFIG_USER, now,
+                    row.visa_value, row.type, CONFIG_USER, now,
                     "left the config file: was " + _describe(row.location,
-                                                             row.visa_value))
+                                                             row.visa_value, row.type))
             repo.drop_config_binding(session, dataset_id)
             continue
         if what == "replaced":
             replaced.append({"dataset_id": dataset_id,
-                             "page": _describe(row.location, row.visa_value),
-                             "config": _describe(entry.location, entry.visa_value),
+                             "page": _describe(row.location, row.visa_value, row.type),
+                             "config": _describe(entry.location, entry.visa_value,
+                                                 entry.type),
                              "bound_by": row.bound_by})
             _signed(session, keys, node, Action.UNBIND, dataset_id, row.location,
-                    row.visa_value, CONFIG_USER, now,
+                    row.visa_value, row.type, CONFIG_USER, now,
                     "the config file binds this dataset")
-        now_is = _describe(entry.location, entry.visa_value)
+        now_is = _describe(entry.location, entry.visa_value, entry.type)
         if what in ("added", "replaced"):
             reason = "added by the config file: " + now_is
         elif what == "taken":
             reason = "taken over by the config file from the page: " + now_is
         elif what == "changed":
             reason = ("changed in the config file: was "
-                      + _describe(row.location, row.visa_value) + ", now " + now_is)
+                      + _describe(row.location, row.visa_value, row.type)
+                      + ", now " + now_is)
         else:
             reason = "in the config file, recorded now: " + now_is
         if what != "unvouched":
             repo.bind_dataset(session, dataset_id=dataset_id,
-                              source=BindingSource.CONFIG, type=LOCALPATH,
+                              source=BindingSource.CONFIG, type=entry.type,
                               location=entry.location, visa_value=entry.visa_value,
                               bound_by=CONFIG_USER, now=now)
         _signed(session, keys, node, Action.BIND, dataset_id, entry.location,
-                entry.visa_value, CONFIG_USER, now, reason)
+                entry.visa_value, entry.type, CONFIG_USER, now, reason)
     session.flush()
     return replaced
 
@@ -247,8 +257,8 @@ def bind(session, keys, *, node, root, dataset_id, location, user, visa_value=No
     row = repo.bind_dataset(session, dataset_id=dataset_id, source=BindingSource.PAGE,
                             type=LOCALPATH, location=location, visa_value=visa_value,
                             bound_by=user, now=now)
-    _signed(session, keys, node, Action.BIND, dataset_id, location, visa_value, user,
-            now)
+    _signed(session, keys, node, Action.BIND, dataset_id, location, visa_value,
+            LOCALPATH, user, now)
     return row
 
 
@@ -259,7 +269,7 @@ def unbind(session, keys, *, node, dataset_id, user, now=None):
     row = repo.dataset_binding(session, dataset_id)
     if row is None:
         raise Conflict(f"{dataset_id} is not bound.")
-    location, visa_value = row.location, row.visa_value
+    location, visa_value, kind = row.location, row.visa_value, row.type
     repo.unbind_dataset(session, dataset_id)
-    _signed(session, keys, node, Action.UNBIND, dataset_id, location, visa_value, user,
-            now)
+    _signed(session, keys, node, Action.UNBIND, dataset_id, location, visa_value, kind,
+            user, now)
