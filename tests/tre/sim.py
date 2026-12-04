@@ -26,3 +26,9 @@ def sim():
 def issuer():
     """The TRE's LS Login issuer (the mock, in tre-simulation)."""
     return setting("BIOCHEF_TRE_LS_LOGIN")
+
+
+def node_client():
+    """(client id, secret file) of the node's own LS Login client, for `own` mode."""
+    return (setting("BIOCHEF_TRE_NODE_CLIENT_ID"),
+            setting("BIOCHEF_TRE_NODE_CLIENT_SECRET_FILE"))
