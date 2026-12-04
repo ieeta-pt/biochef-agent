@@ -119,19 +119,20 @@ def load_file(path, root):
     return entries
 
 
-def binding_hash(location, visa_value, type=LOCALPATH):
+def binding_hash(location, visa_value, type):
     """What a decision about a binding signs, and what a checked request records.
 
     The type is in it: the same location means a folder for one type and an
     archive's dataset id for another, so a binding that changes type is another
-    binding, and the decision signed for one does not vouch for the other.
+    binding, and the decision signed for one does not vouch for the other. No
+    default: a caller that leaves it out fails rather than signing localpath.
     """
     data = decisions.canonical({"type": type, "location": location,
                                 "visa_value": visa_value})
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def _describe(location, visa_value, type=LOCALPATH):
+def _describe(location, visa_value, type):
     return f"type {type}, location {location}, " + (
         f"visa value {visa_value}" if visa_value else "no visa value")
 

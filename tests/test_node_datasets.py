@@ -263,7 +263,7 @@ def test_a_new_config_binding_is_signed(engine):
     sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
     [decided] = about(engine)
     assert (decided.action, decided.user) == ("bind", "config file")
-    assert decided.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert decided.subject_hash == datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH)
     assert decided.reason == f"added by the config file: type localpath, location cohort, visa value {VALUE}"
 
 
@@ -272,7 +272,7 @@ def test_a_changed_visa_value_is_signed_with_both_values(engine):
     sync(engine, {"EGAD1": datasets.Entry("cohort", OTHER_VALUE)})
     latest = about(engine)[0]
     assert (latest.action, latest.user) == ("bind", "config file")
-    assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE)
+    assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE, datasets.LOCALPATH)
     assert latest.reason == (f"changed in the config file: was type localpath, location cohort, visa "
                              f"value {VALUE}, now type localpath, location cohort, visa value "
                              f"{OTHER_VALUE}")
@@ -283,7 +283,7 @@ def test_a_changed_location_is_signed_with_both_values(engine):
     sync(engine, {"EGAD1": datasets.Entry("other", VALUE)})
     latest = about(engine)[0]
     assert latest.action == "bind"
-    assert latest.subject_hash == datasets.binding_hash("other", VALUE)
+    assert latest.subject_hash == datasets.binding_hash("other", VALUE, datasets.LOCALPATH)
     assert latest.reason == (f"changed in the config file: was type localpath, location cohort, visa "
                              f"value {VALUE}, now type localpath, location other, visa value {VALUE}")
     assert binding(engine).location == "other"
@@ -294,7 +294,7 @@ def test_a_binding_that_left_the_file_is_unbound_with_what_went(engine):
     sync(engine, {})
     latest = about(engine)[0]
     assert (latest.action, latest.user) == ("unbind", "config file")
-    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH)
     assert latest.reason == f"left the config file: was type localpath, location cohort, visa value {VALUE}"
     assert binding(engine) is None
 
@@ -308,7 +308,7 @@ def test_a_config_binding_stored_without_a_decision_gets_one_once(engine):
     sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
     [decided] = about(engine)
     assert (decided.action, decided.user) == ("bind", "config file")
-    assert decided.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert decided.subject_hash == datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH)
     sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
     assert len(about(engine)) == 1
     assert binding(engine).bound_at == bound_at
@@ -322,7 +322,7 @@ def test_a_config_binding_its_latest_bind_does_not_describe_gets_one(engine):
     sync(engine, {"EGAD1": datasets.Entry("cohort", OTHER_VALUE)})
     latest = about(engine)[0]
     assert latest.action == "bind"
-    assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE)
+    assert latest.subject_hash == datasets.binding_hash("cohort", OTHER_VALUE, datasets.LOCALPATH)
 
 
 def test_a_config_binding_whose_latest_decision_is_an_unbind_gets_a_bind(engine):
@@ -340,9 +340,9 @@ def test_a_page_binding_the_file_changes_is_unbound_then_bound(engine, root):
     sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)})
     bind, unbind = about(engine)[:2]
     assert (unbind.action, unbind.subject_hash) == (
-        "unbind", datasets.binding_hash("other", None))
+        "unbind", datasets.binding_hash("other", None, datasets.LOCALPATH))
     assert (bind.action, bind.user, bind.subject_hash) == (
-        "bind", "config file", datasets.binding_hash("cohort", VALUE))
+        "bind", "config file", datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH))
     assert unbind.id < bind.id
 
 
@@ -351,7 +351,7 @@ def test_a_page_binding_the_file_agrees_with_changes_hands(engine, root):
     assert sync(engine, {"EGAD1": datasets.Entry("cohort", VALUE)}) == []
     latest = about(engine)[0]
     assert (latest.action, latest.user) == ("bind", "config file")
-    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH)
     assert (binding(engine).source, binding(engine).bound_by) == ("config", "config file")
     assert len(about(engine)) == 2
 
@@ -613,8 +613,16 @@ def test_the_sync_asks_before_it_signs(engine, root, monkeypatch, refused, befor
 def test_bindings_that_differ_only_in_type_hash_differently():
     assert (datasets.binding_hash("cohort", VALUE, "sda")
             != datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH))
-    assert datasets.binding_hash("cohort", VALUE) == datasets.binding_hash(
-        "cohort", VALUE, datasets.LOCALPATH)
+
+
+@pytest.mark.parametrize("function", [datasets.binding_hash, datasets._describe])
+def test_the_type_has_no_default_so_a_caller_cannot_forget_it(function):
+    with pytest.raises(TypeError):
+        function("cohort", VALUE)
+
+
+def test_an_entry_from_the_file_is_localpath_unless_it_says_otherwise():
+    assert datasets.Entry("cohort", VALUE).type == datasets.LOCALPATH
 
 
 def stored_as(engine, kind, location="cohort", visa_value=VALUE):
@@ -681,7 +689,7 @@ def test_a_config_binding_signed_the_old_way_gets_its_bind_once(engine, tmp_path
     latest, old = about(engine)
     assert latest.reason == ("in the config file, recorded now: type localpath, "
                              f"location cohort, visa value {VALUE}")
-    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert latest.subject_hash == datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH)
     assert old.subject_hash == _old_hash("cohort", VALUE)
 
 
@@ -699,7 +707,7 @@ def test_a_page_binding_signed_the_old_way_keeps_working(engine, root, tmp_path)
             str(tmp_path / "audit.jsonl"))) == []
     with db.writing(engine) as session:
         datasets.unbind(session, KEYS, node=NODE, dataset_id="EGAD1", user="a.costa")
-    assert about(engine)[0].subject_hash == datasets.binding_hash("cohort", VALUE)
+    assert about(engine)[0].subject_hash == datasets.binding_hash("cohort", VALUE, datasets.LOCALPATH)
 
 
 def test_a_binding_that_left_the_file_is_unbound_with_its_own_type(engine):
