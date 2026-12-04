@@ -204,6 +204,12 @@ class Request(SQLModel, table=True):
     # (section 6.3, check 6), and only the count and the last time are kept.
     repeats: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     last_repeat_at: Optional[datetime] = _moment(nullable=True)
+    # The member's access token for this node (section 6.8): its digest, as the
+    # member signed it, and the age ciphertext as it came, kept only until the
+    # request's checks and reads are done. Null on a node in `none`.
+    token_digest: Optional[str] = None
+    sealed_token: Optional[bytes] = Field(default=None,
+                                          sa_column=Column(LargeBinary, nullable=True))
 
 
 class RunSummary(SQLModel, table=True):
@@ -419,16 +425,17 @@ __all__ = ["Decision", "DatasetBinding", "FederationList", "MemberKey",
 
 
 class MemberToken(SQLModel, table=True):
-    """A member's refresh token for one study version (SPEC.md, section 6.8).
+    """The node's own refresh token for a member and study version (`own`, SPEC 6.8).
 
-    `token` is always age ciphertext for the node's own key: the sealed token as
-    the member sent it while `new`, then the latest renewed one. A new acceptance
-    adds a row; the older one is revoked by the sweep.
+    It comes from exchanging the access token of `request_id`. `token` is always
+    age ciphertext for the node's own key: the latest renewed refresh token of the
+    node's own LS Login client. When one is rejected, the member's next request
+    adds a row; any older live one is revoked by the sweep.
     """
 
     __tablename__ = "member_token"
     __table_args__ = (
-        UniqueConstraint("study_version_id", "member", "sealed_hash"),
+        UniqueConstraint("study_version_id", "member", "request_id"),
         _one_of("state", TokenState),
     )
 
@@ -436,7 +443,7 @@ class MemberToken(SQLModel, table=True):
     study_version_id: int = Field(foreign_key="study_version.id")
     member: str
     ls_aai_id: str
-    sealed_hash: str
+    request_id: str
     token: Optional[bytes] = Field(default=None, sa_column=Column(LargeBinary, nullable=True))
     state: str = TokenState.NEW.value
     ends_at: datetime = _moment(nullable=False)
@@ -458,7 +465,6 @@ class Acceptance(SQLModel, table=True):
     member: str = Field(primary_key=True)
     at: datetime = _moment(nullable=False)
     raw: bytes = _raw()
-    sealed_hash: str
     rems_application_id: Optional[int] = None
     rems_state: Optional[str] = None
     rems_checked_at: Optional[datetime] = _moment(nullable=True)
@@ -468,7 +474,13 @@ class Acceptance(SQLModel, table=True):
 class Task(SQLModel, table=True):
     """A task the coordinator delivered: which request it carries, under which lease.
 
-    `answered_at` is when its verdict reached the coordinator.
+    `answered_at` is when its verdict reached the coordinator. `refusal_id` is the
+    task's own refusal, when it carried other bytes under a request_id held here
+    (a replay): its verdict is that, not the stored request's. `ended` is the end
+    of its run (`failed` or `canceled`) once the coordinator has had it, with
+    `event_seq` the last event's number. `lost_at` is when the coordinator stopped
+    holding this attempt for the node: a lease no longer valid, a cancel, or a
+    call it answered 404 or 409. A lost task is not reported or answered again.
     """
 
     __tablename__ = "task"
@@ -479,3 +491,8 @@ class Task(SQLModel, table=True):
     request_id: str
     received_at: datetime = _moment(nullable=False)
     answered_at: Optional[datetime] = _moment(nullable=True)
+    refusal_id: Optional[int] = None
+    ended: Optional[str] = None
+    event_seq: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    lost_at: Optional[datetime] = _moment(nullable=True)
+    lost_reason: Optional[str] = None

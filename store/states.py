@@ -165,16 +165,15 @@ class BindingSource(str, Enum):
 
 
 class TokenState(str, Enum):
-    """A member's LS Login token at this node (SPEC.md, section 6.8)."""
+    """The node's own LS Login token for a member, in `own` mode (SPEC.md, section 6.8)."""
 
-    NEW = "new"            # its member not checked yet: as received, or renewed once
-    ACTIVE = "active"      # renewed once, its sub checked, held encrypted to the node
-    REJECTED = "rejected"  # LS Login refused it: revoked, or renewed elsewhere
-    REVOKED = "revoked"    # revoked by the node: past ends_at, or replaced
+    NEW = "new"            # exchanged or renewed, kept, its sub not checked yet
+    ACTIVE = "active"      # its sub checked, held encrypted to the node
+    REJECTED = "rejected"  # LS Login refused it (revoked, or renewed elsewhere), or not hers
+    REVOKED = "revoked"    # revoked by the node: past ends_at, ended, or replaced
 
 
 IDENTITY_EXPIRED = ("The token has expired. Only unexpired tokens are accepted until the "
                     "federation publishes its list of past LS Login keys")
-"""A binding token past its hour. The first renewal of the member's sealed token can still
-verify them where LS Login keeps the nonce (node/tokens.py, seen on the mock only). Until
-then they are not verified, and the version cannot be approved (SPEC.md 6.2.3, 7.3.5)."""
+"""A binding token past its hour. The member is not verified, and the version cannot be
+approved (SPEC.md 6.2.3, 7.3.5)."""

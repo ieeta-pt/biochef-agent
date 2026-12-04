@@ -547,3 +547,10 @@ def test_a_number_is_a_number(dev, name):
     dev.setenv(name, "soon")
     with pytest.raises(SettingsError, match=name):
         settings.load()
+
+
+@pytest.mark.parametrize("value,expected", [("own", "own"), (" request ", "request"),
+                                            ("", None)])
+def test_the_member_token_mode_is_read_for_the_node_page(dev, value, expected):
+    dev.setenv("BIOCHEF_MEMBER_TOKEN", value)
+    assert settings.load().member_token == expected

@@ -2,32 +2,43 @@
 
 For each request not checked yet, the tick:
 
-1. renews the member's token (node/tokens.py), reads their Passport from LS Login
-   and asks REMS, as the member, that they are still entitled to each dataset. The
-   member's own REMS application for this version must be approved too: REMS
-   entitles per dataset, so another version's approval would count otherwise.
-   All of it before any transaction, and the payload's own `visas` are ignored;
+1. does check 10 the way the node's member token mode says (node/member_token.py):
+   - `none`: REMS alone. The member's own application for this version is
+     approved, and REMS, asked as the member, entitles them to each dataset;
+   - `request`: the access token sealed beside the request opens with this node's
+     key and is the one whose digest the member signed (token_digest). LS Login's
+     UserInfo says whose it is, which must be the member, and gives their
+     Passport. Then REMS, as in `none`, if it is set;
+   - `own`: the same token, exchanged for one of the node's own the first time
+     (node/tokens.py), and the node's token used from then on.
+   A token that fails any of this refuses the request (`visa_missing`); LS Login
+   or REMS out of reach leaves it for the next tick. All of it before any
+   transaction, and the payload's own `visas` are ignored;
 2. lists the files of the request's datasets, still outside the transaction;
 3. runs the eleven checks with what it fetched, and records the verdict. Check 11
-   also refuses a workflow whose inputs those files do not give;
+   also refuses a workflow whose inputs those files do not give. The sealed token
+   is cleared from the request in the same transaction: it is not needed again;
 4. for an accepted request, starts the run in this process with the inputs matched.
 
 Inputs follow a provisional convention until the payload maps them (coordinator
 follow-up): each input node of the workflow takes the one dataset file named after
 it (`reads` takes `reads` or `reads.fastq`). Anything it cannot match is refused,
 never guessed. Folder bindings are read under BIOCHEF_LOCAL_ROOT and
-`sda` bindings from the archive with the member's access token. The run's source
-holds none: each archive fetch asks the vault for one with at least
-STAGING_MARGIN seconds left, uses it for that file and lets it go. It is never in
-the environment, the workspace, the manifest or a log.
+`sda` bindings from the archive with the member's access token: in `request` the
+one from the request, held in memory for the run's staging; in `own` one the vault
+gives at each fetch, with at least STAGING_MARGIN seconds left. It is never in the
+environment, the workspace, the manifest or a log. An archive that refuses the
+token or cannot be reached while a run stages its files fails that run, with the
+reason: the member sends a new request, with a new token.
 """
 
+import hashlib
 import logging
 import os
 
 import datasource
 from datasource import DataSourceError
-from node import datasets, lslogin, rems as rems_client, requests, tokens
+from node import age, datasets, lslogin, member_token, rems as rems_client, requests, tokens
 from node.sda import ArchiveUnavailable
 from node.verify import Outcome
 from store import db, repo
@@ -39,13 +50,35 @@ STAGING_MARGIN = 300
 
 
 class Fetched:
-    """Check 10 with the visas the node fetched itself, and REMS's entitlement."""
+    """Check 10 with the visas the node fetched itself, and REMS's entitlement.
+
+    With no visa check (`none`), REMS's entitlement is all of it.
+    """
 
     def __init__(self, check, visas, entitled):
         self._check, self._visas, self._entitled = check, visas, entitled
 
     def allow(self, _carried, ls_aai_id, values, now):
-        return self._entitled and self._check.allow(self._visas, ls_aai_id, values, now)
+        if not self._entitled:
+            return False
+        return self._check is None or self._check.allow(self._visas, ls_aai_id, values, now)
+
+
+class NoRequestToken(Exception):
+    """The request's sealed token is missing, does not open, or is not the one signed."""
+
+
+def open_request_token(keys, request):
+    """The access token sealed beside `request`, as text, once it matches token_digest."""
+    sealed, signed = request.sealed_token, request.token_digest
+    if sealed is None or signed is None:
+        raise NoRequestToken("the request has no sealed token, or does not name one")
+    if "sha256:" + hashlib.sha256(sealed).hexdigest() != signed:
+        raise NoRequestToken("the sealed token is not the one the member signed")
+    try:
+        return age.decrypt(keys, sealed).decode()
+    except Exception:
+        raise NoRequestToken("the sealed token does not open with this node's key") from None
 
 
 class RequestInputs(datasource.DataSource):
@@ -68,7 +101,12 @@ class RequestInputs(datasource.DataSource):
             except (tokens.NoToken, lslogin.Unavailable) as failure:
                 raise DataSourceError(f"no access token for the archive: "
                                       f"{type(failure).__name__}") from None
-            self._sda.fetch(ws, name, item, token)
+            try:
+                self._sda.fetch(ws, name, item, token)
+            except ArchiveUnavailable as failure:
+                # Fails the run rather than wait: in `request` the token would not
+                # outlast a long wait anyway. The member sends a new request.
+                raise DataSourceError(f"staging {name!r}: {failure}") from None
             return
         with open(item, "rb") as handle:
             ws.write_stream(name, handle)
@@ -122,11 +160,23 @@ class Inputs:
 
 
 class RequestPath:
-    """The tick's part for requests. `start` runs a workflow and returns its run id."""
+    """The tick's part for requests. `start` runs a workflow and returns its run id.
 
-    def __init__(self, bind, keys, *, node, vault, client, rems, visa_check, start,
-                 sda=None, local_root=None, can_start=None):
-        self.bind, self.keys, self.node = bind, keys, node
+    `mode` is the node's member token mode. `client` (LS Login) and `visa_check`
+    are for `request` and `own`, `vault` for `own` only; `rems` is required in `none`.
+    """
+
+    def __init__(self, bind, keys, *, node, mode, rems, start, client=None, vault=None,
+                 visa_check=None, sda=None, local_root=None, can_start=None):
+        if mode not in member_token.MODES:
+            raise ValueError(f"unknown member token mode {mode!r}")
+        if mode == member_token.NONE and rems is None:
+            raise ValueError("a node in none checks requests with REMS alone: set BIOCHEF_REMS_URL")
+        if mode != member_token.NONE and (client is None or visa_check is None):
+            raise ValueError(f"a node in {mode} reads Passports: it needs LS Login and visa settings")
+        if mode == member_token.OWN and vault is None:
+            raise ValueError("a node in own keeps its own tokens: it needs a vault")
+        self.bind, self.keys, self.node, self.mode = bind, keys, node, mode
         self.vault, self.client, self.rems = vault, client, rems
         self.visa_check, self.start = visa_check, start
         # Requests wait unchecked while no run could start: one accepted then would
@@ -166,34 +216,66 @@ class RequestPath:
                 session, version, key.member))
         return request, version, key, applied, bindings
 
+    def _token(self, request, version, key, now):
+        """(access token, visas) for check 10, or (None, []) when the token fails it.
+
+        Unavailable (LS Login out of reach) goes up: the request waits.
+        """
+        try:
+            access = open_request_token(self.keys, request)
+        except NoRequestToken as failure:
+            logger.warning("request %s: %s", request.request_id, failure)
+            return None, []
+        try:
+            if self.mode == member_token.OWN:
+                try:
+                    access = self.vault.access_for(version.id, key.member, now)
+                except tokens.NoToken:
+                    access = self.vault.exchange_for(
+                        version.id, key.member, ls_aai_id=key.ls_aai_id,
+                        request_id=request.request_id, access_token=access,
+                        ends_at=version.ends_at, now=now)
+                return access, self.client.passport(access)
+            sub, visas = self.client.member(access)
+        except (tokens.NoToken, lslogin.TokenRejected) as failure:
+            logger.warning("request %s: the member's token: %s", request.request_id,
+                           type(failure).__name__)
+            return None, []
+        if sub != key.ls_aai_id:
+            logger.warning("request %s: the sealed token is someone else's",
+                           request.request_id)
+            return None, []
+        return access, visas
+
+    def _entitled(self, key, applied, bindings):
+        values = [row.visa_value for row in bindings.values() if row is not None]
+        return self.rems is None or (applied and all(
+            value and self.rems.entitled(key.ls_aai_id, value) for value in values))
+
     def _one(self, request_id, now):
         request, version, key, applied, bindings = self._subject(request_id)
         visas, entitled, token = [], False, None
         inputs = Inputs(None)
         if version is not None and key is not None:
-            try:
-                token = self.vault.access_for(version.id, key.member, now)
-            except tokens.NoToken:
-                token = None
-            if token is not None:
-                visas = self.client.passport(token)
-                values = [row.visa_value for row in bindings.values() if row is not None]
-                entitled = self.rems is None or (applied and all(
-                    value and self.rems.entitled(key.ls_aai_id, value) for value in values))
+            if self.mode == member_token.NONE:
+                entitled = self._entitled(key, applied, bindings)
+            else:
+                token, visas = self._token(request, version, key, now)
+                entitled = token is not None and self._entitled(key, applied, bindings)
             if entitled and None not in bindings.values():
                 inputs = self._listing(bindings, token)
         with db.writing(self.bind) as session:
             result = requests.check(session, self.keys, request_id, node=self.node,
                                     visas=Fetched(self.visa_check, visas, entitled),
                                     inputs=inputs, now=now)
+            # Checked: the sealed token is not needed again, whatever the verdict.
+            repo.get_request(session, request_id).sealed_token = None
         if result is not None and inputs.problem and result.outcome is Outcome.REFUSED:
             logger.warning("request %s: its inputs: %s", request_id, inputs.problem)
         if result is None or result.outcome is not Outcome.ACCEPTED:
             return
         workflow = result.payload["workflow"]
-        version_id, member = version.id, key.member
-        source = RequestInputs(self.sda, lambda: self.vault.access_for(
-            version_id, member, valid_for=STAGING_MARGIN))
+        source = RequestInputs(self.sda, self._staging_token(version.id, key.member, token))
         try:
             run_id = self.start(request_id, workflow, inputs.matched,
                                 {RequestInputs.name: source})
@@ -202,6 +284,15 @@ class RequestPath:
             return
         with db.writing(self.bind) as session:
             repo.link_run(session, request_id, run_id)
+
+    def _staging_token(self, version_id, member, token):
+        """What the run's source asks at each archive fetch: in `own` the vault, with
+        STAGING_MARGIN; in `request` the request's token, held in memory only."""
+        if self.mode == member_token.OWN:
+            return lambda: self.vault.access_for(version_id, member, valid_for=STAGING_MARGIN)
+        if token is None:
+            return None
+        return lambda: token
 
     def _listing(self, bindings, token):
         """The datasets' files for check 11. An outage is raised: the request waits."""
@@ -216,6 +307,9 @@ class RequestPath:
         files = {}
         for dataset_id, row in bindings.items():
             if row.type == datasets.SDA:
+                if self.mode == member_token.NONE:
+                    raise DataSourceError("an sda binding reads the archive with the "
+                                          "member's token, which a node in none never has")
                 if self.sda is None:
                     raise DataSourceError("sda bindings need BIOCHEF_SDA_URL")
                 found = {f.name: (datasets.SDA, f) for f in self.sda.files(row.location, token)}

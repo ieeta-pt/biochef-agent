@@ -81,8 +81,8 @@ def egress(environ=None):
     lives only in somebody's head is not one. It names only what this code
     contacts, read from the effective settings, because an operator copies it
     into a firewall: a name too many opens a hole for nothing, and one too few
-    refuses every tool. The coordinator joins it when the agent has a client for
-    it.
+    refuses every tool. A node adds the coordinator and the services its checks
+    ask: LS Login, REMS and the archive.
     """
     environ = os.environ if environ is None else environ
 
@@ -102,6 +102,16 @@ def egress(environ=None):
             if visa_issuer.strip():
                 found.append(f"the visa issuer {visa_issuer.strip()}, for its "
                              f"discovery document and keys")
+    node_services = (
+        ("BIOCHEF_COORDINATOR_URL", "the coordinator {}, over mTLS, for its agent API"),
+        ("BIOCHEF_LS_LOGIN_ISSUER", "LS Login {}, for its discovery document, keys, "
+                                    "userinfo and token endpoint"),
+        ("BIOCHEF_REMS_URL", "REMS {}, for members' applications and entitlements"),
+        ("BIOCHEF_SDA_URL", "the archive {}, for sda datasets"),
+    )
+    for name, said in node_services:
+        if setting(name):
+            found.append(said.format(setting(name)))
     if setting("BIOCHEF_SIGNING_MODE").lower() in (signing.STRICT, signing.WARN):
         found.append("Sigstore, which cosign and slsa-verifier may reach for its trust "
                      "root and transparency log when they check a keyless signature")
@@ -176,6 +186,11 @@ CONSEQUENCES = {
         "have seen",
     ("BIOCHEF_SDA_INSECURE_HTTP", "true"):
         "members' access tokens go to the archive in plain HTTP",
+    ("BIOCHEF_MEMBER_TOKEN", "own"):
+        "this node keeps a refresh token of its own for each member who sends it a "
+        "request, until the study ends",
+    ("BIOCHEF_MEMBER_TOKEN", "none"):
+        "members send this node no token: REMS alone decides who reads its data",
 }
 
 

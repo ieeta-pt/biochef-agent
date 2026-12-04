@@ -143,6 +143,31 @@ def test_sending_tokens_to_the_archive_in_the_clear_is_reported(verifiable):
     assert "plain HTTP" in profiles.describe(profiles.apply(environ))
 
 
+@pytest.mark.parametrize(("mode", "said"), [
+    ("own", "a refresh token of its own for each member"),
+    ("none", "REMS alone decides who reads its data")])
+def test_what_the_member_token_mode_keeps_is_reported(verifiable, mode, said):
+    environ = {"BIOCHEF_PROFILE": "tre", "BIOCHEF_MEMBER_TOKEN": mode, **verifiable}
+    assert said in profiles.describe(profiles.apply(environ))
+
+
+def test_a_node_in_request_has_nothing_to_report(verifiable):
+    environ = {"BIOCHEF_PROFILE": "tre", "BIOCHEF_MEMBER_TOKEN": "request", **verifiable}
+    assert "which means" not in profiles.describe(profiles.apply(environ))
+
+
+def test_a_nodes_coordinator_and_services_are_in_the_egress_list():
+    listed = profiles.egress({"BIOCHEF_COORDINATOR_URL": "https://coordinator.test",
+                              "BIOCHEF_LS_LOGIN_ISSUER": "https://login.test/oidc/",
+                              "BIOCHEF_REMS_URL": "https://rems.test",
+                              "BIOCHEF_SDA_URL": "https://download.test"})
+    text = "\n".join(listed)
+    for host in ("https://coordinator.test", "https://login.test/oidc/", "https://rems.test",
+                 "https://download.test"):
+        assert host in text
+    assert "coordinator" not in "\n".join(profiles.egress({}))
+
+
 def test_importing_convert_does_not_print():
     """A module that writes to stdout when imported interleaves with whatever
     its importer was saying. The catalogue converter imports this."""

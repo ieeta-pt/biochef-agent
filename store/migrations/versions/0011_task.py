@@ -23,6 +23,11 @@ def upgrade():
     sa.Column('request_id', sa.String(), nullable=False),
     sa.Column('received_at', store.types.UtcDateTime(), nullable=False),
     sa.Column('answered_at', store.types.UtcDateTime(), nullable=True),
+    sa.Column('refusal_id', sa.Integer(), nullable=True),
+    sa.Column('ended', sa.String(), nullable=True),
+    sa.Column('event_seq', sa.Integer(), server_default='0', nullable=False),
+    sa.Column('lost_at', store.types.UtcDateTime(), nullable=True),
+    sa.Column('lost_reason', sa.String(), nullable=True),
     sa.PrimaryKeyConstraint('task_id', 'attempt', name=op.f('pk_task'))
     )
 

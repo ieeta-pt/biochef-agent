@@ -191,7 +191,7 @@ class NodeWorker:
                  coordinator=None, workspace_of=None, keep_seconds=None, vault=None,
                  intake=None, requests=None, poller=None):
         self.bind = bind
-        # Members' LS Login tokens (node/tokens.py): None when no issuer is set.
+        # The node's own LS Login tokens (node/tokens.py): None unless in `own` mode.
         self.vault = vault
         # Identity checks and REMS applications (node/intake.py).
         self.intake = intake
@@ -215,7 +215,11 @@ class NodeWorker:
     def tick(self, now=None):
         now = now or _utc()
         if self.poller is not None:
-            self.poller.tick(now)
+            try:
+                self.poller.tick(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever the coordinator sends, the rest of the node goes on.
+                logger.exception("the coordinator poll failed; the tick goes on")
         self._cancellations()
         self._failed_runs(now)
         with db.writing(self.bind) as session:
