@@ -327,7 +327,9 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_NODE_ENCRYPTION_KEY` | | path of the node's X25519 private key |
 | `BIOCHEF_NODE_NAME` | | this node's name, required by the UI |
 | `BIOCHEF_FEDERATION_KEY` | | path of the PEM public key that signs the site list |
-| `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; three intervals with no success shows it as offline |
+| `BIOCHEF_COORDINATOR_URL` | *(unset)* | the coordinator's agent API (https), polled over mTLS; with it the node fetches studies, acceptances, workflows and tasks and posts its decisions |
+| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | | the node's client certificate and key, and the federation CA that checks the coordinator; required with `BIOCHEF_COORDINATOR_URL` |
+| `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; the coordinator may ask for a longer wait, up to 300; three intervals with no success shows it as offline |
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
@@ -552,12 +554,14 @@ from the settings that took effect and names only what this build contacts:
 - with `BIOCHEF_AUTH=passport`, the passport issuer (and `BIOCHEF_PASSPORT_JWKS_URL`
   or `BIOCHEF_PASSPORT_USERINFO_URL` if set) and each issuer in
   `BIOCHEF_PASSPORT_VISA_ISSUERS`;
+- on a node, each that is set: the coordinator (`BIOCHEF_COORDINATOR_URL`), LS Login
+  (`BIOCHEF_LS_LOGIN_ISSUER`), REMS (`BIOCHEF_REMS_URL`) and the archive
+  (`BIOCHEF_SDA_URL`);
 - while signatures are checked (`strict` or `warn`), Sigstore: as cosign is called
   today, checking a keyless signature may reach its trust root and transparency
   log, so a TRE that blocks Sigstore has every tool refused under `strict`.
 
-The coordinator joins the list when the agent has a client for it. Enforcement
-at this stage is an external proxy, a systemd unit or a network policy. The
+Enforcement at this stage is an external proxy, a systemd unit or a network policy. The
 profile exists so whatever does enforce it has a written list to be checked
 against; a Python dictionary does not constrain outbound traffic, and
 documentation implying otherwise would be the dangerous kind.
@@ -938,7 +942,7 @@ Everything the page loads is served by the agent: htmx, the fonts and the styles
 
 ## The site list
 
-`node/federation.py` keeps the site list, the list of nodes in the federation, only with a valid signature from `BIOCHEF_FEDERATION_KEY`, and refuses a version older than the newest one held, because going backwards is how a removed node comes back. A list carries an expiry, and one already past it is refused. While the list held has expired, a request delivered to the node is kept unchecked, audited as `node.request.held`, and checked on the first delivery after a current list arrives, and the Node screen shows "Expired since" in place of "Up to date". Otherwise a node that stopped receiving lists would keep trusting the last one, including a node removed or a key replaced since. Nothing receives a list yet: the coordinator client does that. The format is an assumption until the coordinator defines it, and the module says which one.
+`node/federation.py` keeps the site list, the list of nodes in the federation, only with a valid signature from `BIOCHEF_FEDERATION_KEY`, and refuses a version older than the newest one held, because going backwards is how a removed node comes back. A list carries an expiry, and one already past it is refused. While the list held has expired, a request delivered to the node is kept unchecked, audited as `node.request.held`, and checked on the first delivery after a current list arrives, and the Node screen shows "Expired since" in place of "Up to date". Otherwise a node that stopped receiving lists would keep trusting the last one, including a node removed or a key replaced since. The coordinator client fetches a newer list when a poll names one, with its signature in the `BioChef-Signature` header. The format is an assumption until the coordinator defines it, and the module says which one.
 
 ## The Node screen
 
@@ -965,6 +969,12 @@ Check 10 follows the node's member token mode, and the visas in the payload coun
 The payload is decrypted with `pyrage`, and an accepted payload is kept in memory only.
 
 The coordinator's agent API does not exist yet, so `node/verify.py` lists three details of the format that are assumptions until it does.
+
+## The coordinator
+
+With `BIOCHEF_COORDINATOR_URL`, `node/coordinator.py` polls the coordinator's agent API from the worker's tick, over https with the node's client certificate, never following a redirect. Each poll lists every task the node holds, which renews its lease: from delivery, through its checks and its run, until its result or withheld notice has left (`barrier_1` while it waits for review or the airlock). A run that ends with an error or is canceled is reported at once, as `failed` with its reason or `canceled`.
+
+What a poll names is fetched and stored through the same checks as a delivered file: a study version or workflow only if its digest is the one the poll named, an acceptance only within the coordinator's limits, and a task's request through `requests.receive`, with its sealed token beside it. Other bytes under a request id held here are a replay, refused for that task alone, or, if the member did not sign them, let go unanswered. Decisions are claimed before they are posted, in order, and one the coordinator refuses for good (404 or 409) is not sent again. A lease said not valid, a `cancel`, or a task the coordinator no longer knows makes the node let go of that attempt and cancel its run, unless another attempt still holds it. Whatever the coordinator sends, the rest of the tick goes on: each step is caught and logged on its own.
 
 ## Dataset bindings
 

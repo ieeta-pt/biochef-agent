@@ -34,7 +34,9 @@ import retention
 from node import keys as node_keys
 from node import lslogin as node_lslogin
 from node import runtime as node_runtime
+from node import coordinator as node_coordinator
 from node import deliver as node_deliver
+from node import federation as node_federation
 from node import intake as node_intake
 from node import member_token as node_member_token
 from node import tokens as node_tokens
@@ -1085,9 +1087,23 @@ def start_node_worker():
                         start=start_request_run, sda=sda,
                         local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
                         can_start=lambda: RUNS.accepting() and not RETAINED.full)
+    coordinator = node_coordinator.Client.from_settings()
+    poller = None
+    if coordinator is not None:
+        poller = node_coordinator.Poller(
+            bind, keys, coordinator, node=node,
+            agent={"version": AGENT_VERSION or "dev", "profile": "tre", "runner": RUNNER.name,
+                   "signing_mode": os.getenv("BIOCHEF_SIGNING_MODE") or "off",
+                   "state": "alive"},
+            capacity=lambda: {"slots_total": MAX_CONCURRENT_RUNS,
+                              "slots_free": MAX_CONCURRENT_RUNS - slots_busy(),
+                              "accepting": RUNS.accepting() and not RETAINED.full},
+            federation_key=(node_federation.load_key()
+                            if os.getenv("BIOCHEF_FEDERATION_KEY") else None))
     worker = node_runtime.NodeWorker(
         bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
         node=node, run_root=RUN_ROOT, vault=vault, intake=intake, requests=paths,
+        poller=poller,
         # Until the coordinator client: results go to a folder (tre-simulation).
         coordinator=node_deliver.FolderCoordinator.from_settings())
     return _NodeLoop(worker)
