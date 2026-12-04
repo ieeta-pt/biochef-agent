@@ -42,6 +42,7 @@
   <div class="kv"><span class="text-label">Network isolation</span><span>{{ "Required: a runner the agent does not isolate is refused" if data.require_isolation else "Not required" }}</span></div>
   <div class="kv"><span class="text-label">Data root</span><span class="mono">{{ data.root }}</span></div>
   <div class="kv"><span class="text-label">Outputs after egress</span><span>{{ data.retention }}</span></div>
+  <div class="kv"><span class="text-label">Run directories left by a restart</span><span class="{{ data.left_behind[0] }}">{{ data.left_behind[1] }}</span></div>
   <div class="kv"><span class="text-label">Tool signatures</span><span>{{ data.signatures }}</span></div>
 </section>
 <section aria-label="TES API" class="card flex flex-col gap-3 px-6 py-5">

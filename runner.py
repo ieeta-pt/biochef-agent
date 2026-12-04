@@ -1206,7 +1206,7 @@ _REACH = ('"if timeout 5 bash -c \'exec 3<>/dev/tcp/{host}/{port}\' 2>/dev/null;
 
 
 def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
-                  probe=None, force: bool = False):
+                  probe=None, force: bool = False, made=None, removed=None):
     """One step that tries the network, run the way every step is run.
 
     For a runner whose network guarantee is enforced, at start, so that a host
@@ -1217,7 +1217,9 @@ def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
     the host, so it lists the host's interfaces whatever the namespace. With a probe, it also tries to connect to it, which must fail, and the
     agent first connects to it itself, so that "unreachable" means isolation and
     not a network that is down. Returns None for a runner that claims nothing,
-    unless `force`.
+    unless `force`. `made` and `removed` are told the step's directory when it is
+    made and when it is gone; on a node they record it (node/workspaces.py), and
+    a directory `made` refuses is removed and nothing runs in it.
     """
     if provider.guarantees["network"] != ENFORCED and not force:
         return None
@@ -1233,6 +1235,12 @@ def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
     else:
         reach = '"true"'
     path = tempfile.mkdtemp(prefix="biochef-run-", dir=root or None)
+    if made is not None:
+        try:
+            made(path)
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
 
     class _Workspace:
         pass
@@ -1252,6 +1260,8 @@ def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
             seen = stream.read().split()
     finally:
         shutil.rmtree(path, ignore_errors=True)
+        if removed is not None:
+            removed(path)
     found, readable = (seen + ["?", "?"])[:2]
     if readable != "1":
         # The step could not read its routes at all, so "none" would mean nothing.

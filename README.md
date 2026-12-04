@@ -318,7 +318,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_TOOL_CACHE` | `tool-cache` | where pulled tool bundles are kept between runs |
 | `BIOCHEF_DATA_SOURCES` | `upload,spooled,handedover` | permitted input providers; add `localpath` to allow reads under `BIOCHEF_LOCAL_ROOT` |
 | `BIOCHEF_LOCAL_ROOT` | | the only directory `localpath` may read from |
-| `BIOCHEF_RUN_ROOT` | the system temp directory | where a run's private directory is created |
+| `BIOCHEF_RUN_ROOT` | the system temp directory | where a run's private directory is created. On a node, set it to a directory of the agent's own: only there are run directories a restart left behind found and removed |
 | `BIOCHEF_RUN_TIMEOUT` | `900` | seconds before a run's whole process group is killed |
 | `BIOCHEF_PROFILE` | *(unset)* | a named starting point: `dev`, `server` or `tre` |
 | `BIOCHEF_AUDIT_LOG` | *(unset)* | path to an append-only JSONL audit trail; unset writes none. Required by the [UI](#the-page-for-a-nodes-data-manager) |
