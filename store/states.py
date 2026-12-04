@@ -107,7 +107,8 @@ EGRESS_ALLOWED = {
                                 EgressState.AWAITING_REVIEW},
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
-    EgressState.RELEASED: {EgressState.SENT},
+    # Withheld after a release when the files are no longer what was released.
+    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD},
     EgressState.WITHHELD: set(),
     EgressState.SENT: set(),
 }
@@ -140,6 +141,10 @@ CANCELLABLE_RUN_STATES = frozenset({"QUEUED", "INITIALIZING", "RUNNING"})
 
 BUSY_RUN_STATES = frozenset({"INITIALIZING", "RUNNING", "CANCELING"})
 """A run holding a slot of BIOCHEF_MAX_CONCURRENT_RUNS."""
+
+FAILED_RUN_STATES = frozenset({"EXECUTOR_ERROR", "SYSTEM_ERROR"})
+"""A run that ended with an error. One of a request has nothing to send, so it does
+not wait for egress: its retention clock starts when it ends."""
 
 
 class TesState(str, Enum):

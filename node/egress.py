@@ -30,6 +30,7 @@ from node.policy import UNVERIFIED_HERE
 from store import db, repo
 from store.errors import AlreadyPosted, Conflict
 from store.states import Action, EgressState, MessageKind, SubjectType
+from workspace import UnsafeName
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +44,8 @@ RELEASED = "released"
 WITHHELD = "withheld"
 
 EVENT_NOTICE = "node.egress.notice"
+EVENT_SENT = "node.egress.sent"
+EVENT_NOT_SENT = "node.egress.not_sent"
 
 
 class Airlock(Protocol):
@@ -108,6 +111,11 @@ def start(session, run_id, policy, airlock, *, mode, now=None, keep_seconds=None
     verdicts = {row.file: row for row in policy.check(run, version.output_rules)}
     judged = []
     for entry in run.egress_files:
+        if entry.get("verdict") == HELD_BACK:
+            # Held when the files were listed, because it could not be read.
+            # Nothing the rules say lets it out.
+            judged.append({**entry, "unverified": []})
+            continue
         verdict = verdicts.get(entry["file"])
         # A file the engine said nothing about stays: only a pass lets one out.
         judged.append({**entry,
@@ -165,10 +173,22 @@ def poll_airlock(session, airlock, keys, *, node, keep_seconds, now=None):
             keep_withheld_notice(session, keys, run.run_id, node=node, now=now)
 
 
-def _decide(session, keys, node, run_id, action, user, now, reason=None):
+def _decide(session, keys, node, run_id, action, user, now, reason=None,
+            subject_hash=None):
     return decisions.decide(session, keys, node=node, subject_type=SubjectType.EGRESS,
                             subject_id=run_id, action=action, user=user, at=now,
-                            reason=reason)
+                            reason=reason, subject_hash=subject_hash)
+
+
+def files_hash(entries):
+    """What a release lets out: the passing files by name and sha256.
+
+    In a fixed order, so the same files give the same hash however they were
+    listed, and in the canonical form every other decision hashes.
+    """
+    files = sorted(({"file": entry["file"], "sha256": entry["sha256"]}
+                    for entry in entries), key=lambda entry: entry["file"])
+    return "sha256:" + hashlib.sha256(decisions.canonical({"files": files})).hexdigest()
 
 
 def release(session, keys, *, node, run_id, user, now=None, confirm_unverified=False):
@@ -180,14 +200,24 @@ def release(session, keys, *, node, run_id, user, now=None, confirm_unverified=F
     decisions.check(subject_type=SubjectType.EGRESS, action=Action.RELEASE,
                     user=user)
     now = now or repo.utcnow()
-    open_rules = unverified(repo.get_run(session, run_id))
+    run = repo.get_run(session, run_id)
+    open_rules = unverified(run)
     if open_rules and not confirm_unverified:
         raise Conflict(f"{' and '.join(open_rules)} have not been verified. Confirm "
                        f"that you checked them before releasing.")
+    files = passing(run)
+    unhashed = [entry["file"] for entry in files if not entry.get("sha256")]
+    if unhashed:
+        # A release signs what it lets out. These were listed without a
+        # digest, so there is nothing to sign them by.
+        raise Conflict(f"{', '.join(unhashed)} {'has' if len(unhashed) == 1 else 'have'}"
+                       f" no recorded sha256, so this release cannot say what it lets "
+                       f"out. Withhold the result instead.")
     repo.set_egress_state(session, run_id, EgressState.RELEASED, now)
     reason = (f"released with rules not verified: {', '.join(open_rules)}"
               if open_rules else None)
-    return _decide(session, keys, node, run_id, Action.RELEASE, user, now, reason)
+    return _decide(session, keys, node, run_id, Action.RELEASE, user, now, reason,
+                   subject_hash=files_hash(files))
 
 
 def withhold(session, keys, *, node, run_id, user, keep_seconds, now=None):
@@ -280,8 +310,12 @@ def _encrypt(data, recipient_key):
     return pyrage.encrypt(data, [pyrage.x25519.Recipient.from_str(recipient_key)])
 
 
-def seal_released(session, keys, workspace_of, *, node, now=None):
-    """Stage 3, in the caller's transaction: encrypt for the submitter, sign, keep to send."""
+def seal_released(session, keys, workspace_of, *, node, keep_seconds, now=None):
+    """Stage 3, in the caller's transaction: check, encrypt for the submitter, sign, keep.
+
+    Each run on its own: one that fails is logged and tried again next time,
+    and neither stops the others nor undoes what was recorded for them.
+    """
     now = now or repo.utcnow()
     for run in repo.runs_in_egress_state(session, EgressState.RELEASED):
         if repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT) is not None:
@@ -289,33 +323,63 @@ def seal_released(session, keys, workspace_of, *, node, now=None):
         ws = workspace_of(run.run_id)
         if ws is None:
             continue
-        request = repo.get_request(session, run.request_id)
-
-        def read(name):
-            with ws.open_read(name) as handle:
-                return handle.read()
-
-        names = [entry["file"] for entry in passing(run)]
-        document = partial(keys, request, _recipient_key(session, request), RELEASED,
-                           node=node, names=names, read=read, encrypt=_encrypt,
-                           task=_task(session, request))
-        repo.add_message(session, run.run_id, MessageKind.RELEASED_RESULT,
-                         decisions.canonical(document), now)
+        try:
+            with session.begin_nested():
+                _seal(session, keys, ws, run, node=node, now=now,
+                      keep_seconds=keep_seconds)
+        except Exception:                            # noqa: BLE001
+            logger.exception("could not seal the result of run %s", run.run_id)
 
 
-def send_messages(bind, coordinator, *, keep_seconds, now=None):
+def _seal(session, keys, ws, run, *, node, now, keep_seconds):
+    request = repo.get_request(session, run.request_id)
+    contents, problem = {}, None
+    for entry in passing(run):
+        name = entry["file"]
+        if not entry.get("sha256"):
+            problem = f"{name} has no recorded sha256 to check it against"
+            break
+        try:
+            with ws.open_read(name, regular_only=True) as handle:
+                data = handle.read()
+        except (OSError, UnsafeName):
+            problem = f"{name} could no longer be read as a regular file"
+            break
+        if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
+            problem = f"{name} is not the file that was released"
+            break
+        contents[name] = data
+    if problem is not None:
+        # What was released is not what is there. Nothing leaves, and the
+        # requester is told the result was withheld.
+        repo.set_egress_state(session, run.run_id, EgressState.WITHHELD, now,
+                              retain_seconds=keep_seconds)
+        keep_withheld_notice(session, keys, run.run_id, node=node, now=now)
+        audit.record(EVENT_NOT_SENT, run_id=run.run_id, request_id=request.request_id,
+                     reason=problem)
+        return
+    document = partial(keys, request, _recipient_key(session, request), RELEASED,
+                       node=node, names=list(contents), read=contents.__getitem__,
+                       encrypt=_encrypt, task=_task(session, request))
+    repo.add_message(session, run.run_id, MessageKind.RELEASED_RESULT,
+                     decisions.canonical(document), now)
+
+
+def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
     """Stage 4, outside any transaction: post what waits, then mark it sent.
 
     A released result is `sent` only once the coordinator has it, and its
-    retention clock starts then. A failed post is tried again on the next tick.
+    retention clock starts then; the audit trail says what left, and signed by
+    which key. A failed post is tried again on the next tick.
     """
     now = now or repo.utcnow()
     with db.reading(bind) as session:
         waiting = [(row.id, row.run_id, row.kind, row.document)
                    for row in repo.unsent_messages(session)]
     for message_id, run_id, kind, document in waiting:
+        posted = json.loads(document)
         try:
-            coordinator.post_result(json.loads(document))
+            coordinator.post_result(posted)
         except Exception as failure:                 # noqa: BLE001
             logger.warning("result of run %s not sent yet: %s", run_id,
                            type(failure).__name__)
@@ -325,4 +389,8 @@ def send_messages(bind, coordinator, *, keep_seconds, now=None):
             if kind == MessageKind.RELEASED_RESULT.value:
                 repo.set_egress_state(session, run_id, EgressState.SENT, now,
                                       retain_seconds=keep_seconds)
-
+                run = repo.get_run(session, run_id)
+                audit.record(EVENT_SENT, run_id=run_id, request_id=run.request_id,
+                             files=[{"file": entry["file"], "sha256": entry["sha256"]}
+                                    for entry in passing(run)],
+                             signed_by=keys.signing_fingerprint)

@@ -21,9 +21,19 @@ from tests.store_support import NOW, RULES, add_version, fresh_database
 
 KEYS = generate()
 NODE = "node-a"
-FILES = [{"file": "summary.tsv", "size": 10, "verdict": None, "reason": None},
-         {"file": "log.txt", "size": 10, "verdict": None, "reason": None},
-         {"file": "big.tsv", "size": 5000, "verdict": None, "reason": None}]
+
+
+def _sha256(name):
+    """What the fake workspace below holds for `name`."""
+    return hashlib.sha256(f"contents of {name}".encode()).hexdigest()
+
+
+FILES = [{"file": "summary.tsv", "size": 10, "sha256": _sha256("summary.tsv"),
+          "verdict": None, "reason": None},
+         {"file": "log.txt", "size": 10, "sha256": _sha256("log.txt"),
+          "verdict": None, "reason": None},
+         {"file": "big.tsv", "size": 5000, "sha256": _sha256("big.tsv"),
+          "verdict": None, "reason": None}]
 RESULT = pyrage.x25519.Identity.generate()
 KEEP = 3600
 
@@ -214,15 +224,16 @@ def test_a_sent_result_cannot_be_undone(engine):
 
 
 class Workspace:
-    def open_read(self, name):
+    def open_read(self, name, regular_only=False):
         return io.BytesIO(f"contents of {name}".encode())
 
 
 def send(engine, coordinator=None, workspace=Workspace()):
     coordinator = coordinator or egress.FakeCoordinator()
     with db.writing(engine) as session:
-        egress.seal_released(session, KEYS, lambda run: workspace, node=NODE, now=NOW)
-    egress.send_messages(engine, coordinator, keep_seconds=KEEP, now=NOW)
+        egress.seal_released(session, KEYS, lambda run: workspace, node=NODE,
+                             keep_seconds=KEEP, now=NOW)
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
     return coordinator
 
 
@@ -277,8 +288,9 @@ def test_a_workspace_that_is_gone_waits_rather_than_sends(engine):
     review(engine, egress.release)
     coordinator = egress.FakeCoordinator()
     with db.writing(engine) as session:
-        egress.seal_released(session, KEYS, lambda run: None, node=NODE, now=NOW)
-    egress.send_messages(engine, coordinator, keep_seconds=KEEP, now=NOW)
+        egress.seal_released(session, KEYS, lambda run: None, node=NODE,
+                             keep_seconds=KEEP, now=NOW)
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
     assert coordinator.posted == [] and run_of(engine).egress_state == "released"
 
 
@@ -583,6 +595,143 @@ def test_a_refused_cancel_caught_and_committed_changes_nothing(engine):
     caught_and_committed(engine, lambda session: node_review.cancel_run(
         session, KEYS, node=NODE, run_id="run_1", user=""))
 
+
+# What a release lets out, and what leaves
+
+
+class PassesEverything(FakePolicyEngine):
+    """A policy that passes every file, whatever it is."""
+
+    def check(self, run, rules):
+        from node.policy import FileVerdict
+        return [FileVerdict(entry["file"], "pass", "allowed type")
+                for entry in run.egress_files]
+
+
+def test_a_file_held_when_listed_stays_held_whatever_the_rules_say(engine):
+    held = {"file": "pipe.tsv", "size": None, "sha256": None, "verdict": "held_back",
+            "reason": "could not be read as a regular file: not a regular file"}
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_1", state="COMPLETE", egress_files=FILES + [held])
+        egress.start(session, "run_1", PassesEverything(), None, mode=egress.MANUAL, now=NOW)
+    files = {row["file"]: row for row in run_of(engine).egress_files}
+    assert files["summary.tsv"]["verdict"] == "pass"
+    assert files["pipe.tsv"]["verdict"] == "held_back"
+    assert files["pipe.tsv"]["reason"] == held["reason"]
+
+
+def test_the_release_hash_covers_names_and_digests_in_any_order():
+    first = [{"file": "a.tsv", "sha256": "1" * 64}, {"file": "b.tsv", "sha256": "2" * 64}]
+    assert egress.files_hash(first) == egress.files_hash(list(reversed(first)))
+    assert egress.files_hash(first).startswith("sha256:")
+    renamed = [{**first[0], "file": "c.tsv"}, first[1]]
+    changed = [{**first[0], "sha256": "3" * 64}, first[1]]
+    assert egress.files_hash(renamed) != egress.files_hash(first)
+    assert egress.files_hash(changed) != egress.files_hash(first)
+
+
+def test_a_release_signs_the_hash_of_what_it_lets_out(engine):
+    decision = review(engine, egress.release)
+    with db.reading(engine) as session:
+        row = repo.get_decision(session, decision)
+    signed = decisions.verify(row.object_raw, row.signature, KEYS.signing.public_key())
+    expected = egress.files_hash([{"file": "summary.tsv",
+                                   "sha256": _sha256("summary.tsv")}])
+    assert signed["subject_hash"] == expected == row.subject_hash
+
+
+def test_a_release_of_files_listed_without_a_digest_is_refused(engine):
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_1", state="COMPLETE",
+                      egress_files=[{**row, "sha256": None} for row in FILES])
+    start(engine, egress.MANUAL)
+    with pytest.raises(Conflict, match="no recorded sha256"):
+        with db.writing(engine) as session:
+            egress.release(session, KEYS, node=NODE, run_id="run_1", user="j.silva",
+                           now=NOW)
+    assert run_of(engine).egress_state == "awaiting_review"
+
+
+def only_a_notice(posted):
+    """What left is the signed withheld notice, and no result."""
+    return ([document["statement"]["predicate"]["decision"] for document in posted]
+            == ["withheld"] and all(document["ciphertext"] is None for document in posted))
+
+
+def events(tmp_path, name):
+    return [row for row in audit.read(str(tmp_path / "audit.jsonl"))
+            if row["event"] == name]
+
+
+def test_what_is_sent_is_audited(engine, tmp_path):
+    released(engine)
+    sent = events(tmp_path, "node.egress.sent")
+    assert len(sent) == 1
+    assert (sent[0]["run_id"], sent[0]["request_id"]) == ("run_1", "req_1")
+    assert sent[0]["files"] == [{"file": "summary.tsv", "sha256": _sha256("summary.tsv")}]
+    assert sent[0]["signed_by"] == KEYS.signing_fingerprint
+    assert "ciphertext" not in sent[0] and "contents" not in json.dumps(sent[0])
+
+
+class Changed(Workspace):
+    def open_read(self, name, regular_only=False):
+        return io.BytesIO(b"something else")
+
+
+class Unreadable(Workspace):
+    def open_read(self, name, regular_only=False):
+        from workspace import UnsafeName
+        raise UnsafeName(f"{name!r} is not a regular file")
+
+
+@pytest.mark.parametrize("workspace", [Changed(), Unreadable()])
+def test_files_that_are_not_what_was_released_are_withheld(engine, tmp_path, workspace):
+    review(engine, egress.release)
+    coordinator = send(engine, workspace=workspace)
+    assert only_a_notice(coordinator.posted)
+    run = run_of(engine)
+    assert run.egress_state == "withheld"
+    assert run.retain_until == NOW + timedelta(seconds=KEEP)
+    assert (json.loads(notice(engine).document)["statement"]["predicate"]["decision"]
+            == "withheld")
+    stopped = events(tmp_path, "node.egress.not_sent")
+    assert len(stopped) == 1 and stopped[0]["run_id"] == "run_1"
+    assert "summary.tsv" in stopped[0]["reason"]
+    assert events(tmp_path, "node.egress.sent") == []
+
+
+def test_the_airlock_release_is_checked_too(engine, tmp_path):
+    answered(engine, "released")
+    coordinator = send(engine, workspace=Changed())
+    assert only_a_notice(coordinator.posted)
+    assert run_of(engine).egress_state == "withheld"
+    assert notice(engine) is not None
+
+
+def test_a_withheld_send_cannot_be_undone(engine):
+    decision = review(engine, egress.release)
+    send(engine, workspace=Changed())
+    with pytest.raises(Conflict, match="moved on"):
+        undo(engine, decision)
+
+
+@pytest.mark.parametrize("policy", [LocalRules(), FakePolicyEngine()])
+def test_the_rules_hold_back_a_file_with_no_size(policy):
+    class Row:
+        egress_files = [{"file": "pipe.tsv", "size": None, "sha256": None,
+                         "verdict": "held_back", "reason": "could not be read"}]
+    verdict = policy.check(Row, {**RULES, "max_bytes": 10})[0]
+    assert verdict.verdict == "held_back"
+
+
+def test_a_file_with_no_recorded_digest_is_withheld_and_says_so(engine, tmp_path):
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_1", state="COMPLETE",
+                      egress_files=[{**row, "sha256": None} for row in FILES])
+    answered(engine, "released")
+    assert only_a_notice(send(engine).posted)
+    assert run_of(engine).egress_state == "withheld"
+    assert "no recorded sha256" in events(tmp_path, "node.egress.not_sent")[0]["reason"]
 
 
 def test_a_withheld_notice_names_the_coordinators_task(engine):
