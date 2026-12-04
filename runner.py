@@ -20,8 +20,12 @@ lose the group-kill.
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
+import socket
 import subprocess
+import tempfile
 import threading
 import time
 from typing import List, NamedTuple
@@ -42,6 +46,19 @@ def _kill_group(pgid):
         pass
 
 
+ENFORCED = "enforced"
+"""The agent applies it to every step, and a step it cannot apply it to fails."""
+ATTESTED = "attested"
+"""The operator says the backend applies it; the agent cannot check."""
+NONE = "none"
+"""Nobody applies it."""
+
+GUARANTEES = ("network", "filesystem", "environment")
+"""What a runner says about each step: whether it can reach the network, whether
+it sees more than its own workspace and image, and whether it inherits the
+agent's environment."""
+
+
 class RunResult(NamedTuple):
     """What a run produced. A tuple, because the handler already unpacks three."""
 
@@ -60,9 +77,19 @@ class Runner:
     name = "runner"
 
     @property
+    def guarantees(self) -> dict:
+        """network, filesystem and environment, each enforced, attested or none."""
+        return {aspect: NONE for aspect in GUARANTEES}
+
+    @property
     def isolates_network(self) -> bool:
-        """Whether a step can reach nothing beyond loopback."""
-        return False
+        """Whether the agent itself keeps a step from anything beyond loopback.
+
+        Only an enforced guarantee counts. An attested one is someone's word that
+        nobody here checks, and the rule that reads this exists for the case where
+        nobody does.
+        """
+        return self.guarantees["network"] == ENFORCED
 
     def command(self, ws) -> List[str]:
         raise NotImplementedError
@@ -373,6 +400,55 @@ def _image_literal(image: str) -> str:
     return json.dumps(image)
 
 
+_SHORT_FLAGS = {"c": "contain", "e": "cleanenv", "C": "containall", "n": "net"}
+_LONG_FLAGS = frozenset(_SHORT_FLAGS.values())
+_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+
+
+def _container_flags(args: str) -> dict:
+    """The flags apptainer or SingularityCE will act on, read the way they read them.
+
+    Both parse with pflag (cmd/internal/cli/action_flags.go in each): --contain,
+    --cleanenv, --containall and --net are booleans, also written -c, -e, -C and
+    -n, alone or together (-ce), and with a value after `=`; --network is a
+    string. A flag given twice keeps its last value. The words are split as the
+    shell splits Snakemake's --apptainer-args.
+
+    Only what is certain counts. A word this cannot read is ignored, and a value
+    that is not one of pflag's ways of saying true counts as off, so it can only
+    ever claim less than the command does, never more.
+    """
+    try:
+        words = shlex.split(args)
+    except ValueError:
+        return {}
+    found = {}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.startswith("--"):
+            name, given, value = word[2:].partition("=")
+            if name in _LONG_FLAGS:
+                found[name] = value in _TRUE if given else True
+            elif name == "network":
+                if given:
+                    found["network"] = value
+                elif index + 1 < len(words):
+                    index += 1
+                    found["network"] = words[index]
+                else:
+                    found["network"] = ""
+        elif word.startswith("-") and len(word) > 1:
+            letters, given, value = word[1:].partition("=")
+            if given and letters in _SHORT_FLAGS:
+                found[_SHORT_FLAGS[letters]] = value in _TRUE
+            elif not given and all(letter in _SHORT_FLAGS for letter in letters):
+                for letter in letters:
+                    found[_SHORT_FLAGS[letter]] = True
+        index += 1
+    return found
+
+
 class ApptainerRunner(Runner):
     """Every step in a container, via snakemake's own deployment mechanism.
 
@@ -404,10 +480,20 @@ class ApptainerRunner(Runner):
         return f"{self.name} ({self.image})"
 
     @property
-    def isolates_network(self) -> bool:
-        words = self.apptainer_args.split()
-        return ("--net" in words and "--network" in words
-                and words[words.index("--network") + 1:][:1] == ["none"])
+    def guarantees(self) -> dict:
+        """Read from the flags actually passed, so emptying them shows here.
+
+        --containall is --contain and --cleanenv, among others. The flags are
+        read as apptainer and SingularityCE read them (_container_flags): the
+        last --network wins, `=` values count, and so do -c, -e, -C and -n.
+        """
+        flags = _container_flags(self.apptainer_args)
+        network = flags.get("net", False) and flags.get("network") == "none"
+        contained = flags.get("contain", False) or flags.get("containall", False)
+        clean = flags.get("cleanenv", False) or flags.get("containall", False)
+        return {"network": ENFORCED if network else NONE,
+                "filesystem": ENFORCED if contained else NONE,
+                "environment": ENFORCED if clean else NONE}
 
     def snakefile_preamble(self) -> str:
         return f"container: {self._literal}\n"
@@ -658,8 +744,9 @@ class PodmanRunner(Runner):
         self.umask = 0o007
 
     @property
-    def isolates_network(self) -> bool:
-        return True
+    def guarantees(self) -> dict:
+        """All three, fixed in podman-step and podman-step-root with no setting."""
+        return {aspect: ENFORCED for aspect in GUARANTEES}
 
     def describe(self) -> str:
         if self.mode == "rootful":
@@ -758,4 +845,134 @@ def get_runner(name: str) -> Runner:
             f"BIOCHEF_RUNNER={name!r} is not a runner. "
             f"Available: {', '.join(sorted(PROVIDERS))}."
         ) from None
-    return provider()
+    chosen = provider()
+    network = chosen.guarantees["network"]
+    if require_network_isolation() and network != ENFORCED:
+        raise ValueError(
+            f"BIOCHEF_REQUIRE_NETWORK_ISOLATION, on unless set to false, refuses "
+            f"BIOCHEF_RUNNER={name}: the agent does not itself keep its steps off "
+            f"the network (network isolation is {network}), and an attested "
+            f"isolation does not count. Use a runner that isolates the network, or "
+            f"set BIOCHEF_REQUIRE_NETWORK_ISOLATION=false, which is audited at every "
+            f"start. See UPGRADING.md"
+        )
+    return chosen
+
+
+def require_network_isolation(value: str = None) -> bool:
+    """BIOCHEF_REQUIRE_NETWORK_ISOLATION: true, false, or unset for true.
+
+    On by default: a step that can reach the network is the thing a TRE exists to
+    prevent, so running one has to be asked for, with `false`, and the agent
+    records that it was (main.record_isolation_choice).
+    """
+    raw = (os.getenv("BIOCHEF_REQUIRE_NETWORK_ISOLATION", "") if value is None
+           else value).strip()
+    if raw in ("", "true"):
+        return True
+    if raw == "false":
+        return False
+    raise ValueError(f"BIOCHEF_REQUIRE_NETWORK_ISOLATION={raw!r} must be true or false")
+
+
+_PROBE_SHAPE = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([1-9][0-9]{0,4})\Z")
+
+
+def network_probe(value: str = None):
+    """BIOCHEF_NETWORK_PROBE: host:port the agent can reach and a step must not."""
+    raw = (os.getenv("BIOCHEF_NETWORK_PROBE", "") if value is None else value).strip()
+    if not raw:
+        return None
+    found = _PROBE_SHAPE.match(raw)
+    if not found or int(found.group(2)) > 65535:
+        raise ValueError(f"BIOCHEF_NETWORK_PROBE={raw!r} must be host:port")
+    return found.group(1), int(found.group(2))
+
+
+class NetworkCheck(NamedTuple):
+    ok: bool
+    detail: str
+
+
+NET = "/proc/net"
+"""Where a step reads its routes. A constant so that the tests can run the real
+rule against files of their own."""
+
+_CHECK_RULE = r'''
+rule network_check:
+    output: "network-check.txt"
+    shell:
+        "up=0; read=0; if [ -r __NET__/route ]; then read=1; "
+        "while read -r dev rest; do [ \"$dev\" = Iface ] || [ \"$dev\" = lo ] "
+        "|| up=$((up+1)); done < __NET__/route; fi; "
+        "if [ -r __NET__/if_inet6 ]; then while read -r a b c d e dev; do "
+        "[ \"$dev\" = lo ] || up=$((up+1)); done < __NET__/if_inet6; fi; "
+        "echo $up $read > {output}; "
+        __REACH__
+'''
+
+_REACH = ('"if timeout 5 bash -c \'exec 3<>/dev/tcp/{host}/{port}\' 2>/dev/null; "\n'
+          '        "then echo reachable; else echo unreachable; fi >> {{output}}"')
+
+
+def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
+                  probe=None, force: bool = False):
+    """One step that tries the network, run the way every step is run.
+
+    For a runner whose network guarantee is enforced, at start, so that a host
+    where the flag is accepted and has no effect is found before any data is.
+    The step counts the IPv4 routes and IPv6 addresses on anything but loopback,
+    which must be none. It reads them from /proc/net, which is the step's own
+    network namespace, and not from /sys/class/net, which apptainer binds from
+    the host, so it lists the host's interfaces whatever the namespace. With a probe, it also tries to connect to it, which must fail, and the
+    agent first connects to it itself, so that "unreachable" means isolation and
+    not a network that is down. Returns None for a runner that claims nothing,
+    unless `force`.
+    """
+    if provider.guarantees["network"] != ENFORCED and not force:
+        return None
+    probe = network_probe() if probe is None else probe
+    if probe:
+        try:
+            socket.create_connection(probe, timeout=5).close()
+        except OSError as error:
+            return NetworkCheck(False, f"the agent itself cannot reach "
+                                       f"{probe[0]}:{probe[1]} ({error}), so a step "
+                                       f"that cannot either proves nothing")
+        reach = _REACH.format(host=probe[0], port=probe[1])
+    else:
+        reach = '"true"'
+    path = tempfile.mkdtemp(prefix="biochef-run-", dir=root or None)
+
+    class _Workspace:
+        pass
+
+    ws = _Workspace()
+    ws.path = path
+    try:
+        with open(os.path.join(path, "Snakefile"), "w") as stream:
+            stream.write(provider.snakefile_preamble()
+                         + _CHECK_RULE.replace("__REACH__", reach)
+                         .replace("__NET__", NET))
+        result = provider.run(ws, timeout_s=timeout_s)
+        if result.returncode != 0:
+            return NetworkCheck(False, f"the check step did not run (exit "
+                                       f"{result.returncode}): {result.stderr[-500:]}")
+        with open(os.path.join(path, "network-check.txt")) as stream:
+            seen = stream.read().split()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+    found, readable = (seen + ["?", "?"])[:2]
+    if readable != "1":
+        # The step could not read its routes at all, so "none" would mean nothing.
+        return NetworkCheck(False, "a step could not read its network routes")
+    if found != "0":
+        return NetworkCheck(False, f"a step saw {found} routes or addresses besides "
+                                   f"loopback")
+    if probe and seen[2:] != ["unreachable"]:
+        return NetworkCheck(False, f"a step reached {probe[0]}:{probe[1]}")
+    if probe:
+        return NetworkCheck(True, f"no route or address but loopback, and "
+                                  f"{probe[0]}:{probe[1]} unreachable from a step")
+    return NetworkCheck(True, "no route or address but loopback (no "
+                              "BIOCHEF_NETWORK_PROBE to try a connection)")
