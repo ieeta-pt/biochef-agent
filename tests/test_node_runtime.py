@@ -450,7 +450,9 @@ def test_sending_does_not_wait_on_a_file_that_is_not_regular(engine, tmp_path,
     except OSError:
         pass
     assert not ticking.is_alive(), "sending waited on a file"
-    assert coordinator.posted == []
+    assert [document["statement"]["predicate"]["decision"]
+            for document in coordinator.posted] == ["withheld"]
+    assert coordinator.posted[0]["ciphertext"] is None
     assert row_of(engine, "run_1").egress_state == "withheld"
 
 

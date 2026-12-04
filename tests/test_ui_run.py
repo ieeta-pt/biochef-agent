@@ -7,8 +7,8 @@ import pytest
 import audit
 from store import db, repo, seed
 from store.fixtures import mock
-from store.states import EgressState, SubjectType
-from tests.store_support import fresh_database
+from store.states import EgressState, MessageKind, SubjectType
+from tests.store_support import NOW, fresh_database
 from tests.ui_support import KEYS, client_for, dev_settings
 
 
@@ -366,3 +366,34 @@ def test_a_failed_run_with_no_request_shows_egress_as_before(engine):
         repo.save_run(session, "run_plain", state="EXECUTOR_ERROR")
     text = web(engine, "manual").get("/ui/runs/run_plain").text
     assert "Egress not started" in text and "Nothing leaves, the run failed" not in text
+
+
+def given_up(engine, reason, kind=MessageKind.RELEASED_RESULT, state=EgressState.UNDELIVERED):
+    with db.writing(engine) as session:
+        run = repo.get_run(session, "run_8e90")
+        run.egress_state = EgressState.RELEASED.value if kind == MessageKind.RELEASED_RESULT \
+            else EgressState.WITHHELD.value
+        message = repo.add_message(session, "run_8e90", kind, b"{}", NOW)
+        repo.abandon_message(session, message.id, reason, NOW)
+        if kind == MessageKind.RELEASED_RESULT:
+            repo.set_egress_state(session, "run_8e90", state, NOW, retain_seconds=60)
+
+
+def test_a_result_given_up_says_why_and_that_nothing_more_is_tried(engine):
+    to_review(engine)
+    with db.writing(engine) as session:
+        repo.set_egress_state(session, "run_8e90", EgressState.RELEASED)
+    given_up(engine, "task_lease_not_valid")
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "Not delivered" in text
+    assert "the coordinator let go of the task&#39;s lease" in text
+    assert "Nothing more is tried" in text
+
+
+def test_a_notice_given_up_says_so(engine):
+    to_review(engine)
+    with db.writing(engine) as session:
+        repo.set_egress_state(session, "run_8e90", EgressState.WITHHELD, retain_seconds=60)
+    given_up(engine, "result_409", kind=MessageKind.WITHHELD_RESULT)
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "Notice not delivered: the coordinator holds other bytes for this result" in text

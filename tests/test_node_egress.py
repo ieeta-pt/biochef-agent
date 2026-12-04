@@ -231,8 +231,9 @@ class Workspace:
 def send(engine, coordinator=None, workspace=Workspace()):
     coordinator = coordinator or egress.FakeCoordinator()
     with db.writing(engine) as session:
-        egress.send_released(session, KEYS, coordinator, lambda run: workspace,
-                             node=NODE, now=NOW, keep_seconds=KEEP)
+        egress.seal_released(session, KEYS, lambda run: workspace, node=NODE,
+                             keep_seconds=KEEP, now=NOW)
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
     return coordinator
 
 
@@ -287,9 +288,34 @@ def test_a_workspace_that_is_gone_waits_rather_than_sends(engine):
     review(engine, egress.release)
     coordinator = egress.FakeCoordinator()
     with db.writing(engine) as session:
-        egress.send_released(session, KEYS, coordinator, lambda run: None, node=NODE,
-                             now=NOW, keep_seconds=KEEP)
+        egress.seal_released(session, KEYS, lambda run: None, node=NODE,
+                             keep_seconds=KEEP, now=NOW)
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
     assert coordinator.posted == [] and run_of(engine).egress_state == "released"
+
+
+def test_the_statement_names_the_ciphertext_it_carries(engine):
+    document = released(engine)
+    box = base64.b64decode(document["ciphertext"])
+    predicate = document["statement"]["predicate"]
+    assert predicate["decision"] == "released"
+    assert predicate["ciphertext_digest"] == "sha256:" + hashlib.sha256(box).hexdigest()
+    assert predicate["ciphertext_size"] == len(box)
+    assert set(document) == {"node", "attempt", "statement", "signature", "ciphertext"}
+
+
+def test_a_post_that_fails_is_tried_again_and_the_run_waits(engine):
+    review(engine, egress.release)
+
+    class Down:
+        posted = []
+
+        def post_result(self, partial):
+            raise OSError("down")
+
+    send(engine, Down())
+    assert run_of(engine).egress_state == "released"
+    assert len(send(engine).posted) == 1 and run_of(engine).egress_state == "sent"
 
 
 def test_a_withheld_statement_has_no_subject_and_no_ciphertext(engine):
@@ -298,7 +324,8 @@ def test_a_withheld_statement_has_no_subject_and_no_ciphertext(engine):
     document = egress.partial(KEYS, request, "age1x", egress.WITHHELD, node=NODE)
     assert document["ciphertext"] is None
     assert document["statement"]["subject"] == []
-    assert document["decision"] == "withheld"
+    assert document["statement"]["predicate"]["decision"] == "withheld"
+    assert document["statement"]["predicate"]["ciphertext_digest"] is None
 
 
 def test_the_fake_airlock_answers_pending_by_default():
@@ -325,13 +352,14 @@ def test_withholding_keeps_a_signed_notice_waiting_to_be_sent(engine):
     row = notice(engine)
     assert row.sent_at is None and row.created_at == NOW
     document = json.loads(row.document)
-    assert document["decision"] == "withheld" and document["ciphertext"] is None
+    assert document["statement"]["predicate"]["decision"] == "withheld"
+    assert document["ciphertext"] is None
     assert document["statement"]["subject"] == []
     statement = decisions.canonical(document["statement"])
     signature = base64.urlsafe_b64decode(document["signature"] + "==")
     KEYS.signing.public_key().verify(signature, statement)
     fingerprint = "sha256:" + hashlib.sha256(str(RESULT.to_public()).encode()).hexdigest()
-    assert document["statement"]["predicate"]["recipient_key"] == fingerprint
+    assert document["statement"]["predicate"]["recipient_keys"] == [fingerprint]
 
 
 def test_the_notice_is_the_canonical_form_of_what_was_signed(engine):
@@ -624,6 +652,12 @@ def test_a_release_of_files_listed_without_a_digest_is_refused(engine):
     assert run_of(engine).egress_state == "awaiting_review"
 
 
+def only_a_notice(posted):
+    """What left is the signed withheld notice, and no result."""
+    return ([document["statement"]["predicate"]["decision"] for document in posted]
+            == ["withheld"] and all(document["ciphertext"] is None for document in posted))
+
+
 def events(tmp_path, name):
     return [row for row in audit.read(str(tmp_path / "audit.jsonl"))
             if row["event"] == name]
@@ -654,11 +688,12 @@ class Unreadable(Workspace):
 def test_files_that_are_not_what_was_released_are_withheld(engine, tmp_path, workspace):
     review(engine, egress.release)
     coordinator = send(engine, workspace=workspace)
-    assert coordinator.posted == []
+    assert only_a_notice(coordinator.posted)
     run = run_of(engine)
     assert run.egress_state == "withheld"
     assert run.retain_until == NOW + timedelta(seconds=KEEP)
-    assert json.loads(notice(engine).document)["decision"] == "withheld"
+    assert (json.loads(notice(engine).document)["statement"]["predicate"]["decision"]
+            == "withheld")
     stopped = events(tmp_path, "node.egress.not_sent")
     assert len(stopped) == 1 and stopped[0]["run_id"] == "run_1"
     assert "summary.tsv" in stopped[0]["reason"]
@@ -668,7 +703,7 @@ def test_files_that_are_not_what_was_released_are_withheld(engine, tmp_path, wor
 def test_the_airlock_release_is_checked_too(engine, tmp_path):
     answered(engine, "released")
     coordinator = send(engine, workspace=Changed())
-    assert coordinator.posted == []
+    assert only_a_notice(coordinator.posted)
     assert run_of(engine).egress_state == "withheld"
     assert notice(engine) is not None
 
@@ -694,6 +729,147 @@ def test_a_file_with_no_recorded_digest_is_withheld_and_says_so(engine, tmp_path
         repo.save_run(session, "run_1", state="COMPLETE",
                       egress_files=[{**row, "sha256": None} for row in FILES])
     answered(engine, "released")
-    assert send(engine).posted == []
+    assert only_a_notice(send(engine).posted)
     assert run_of(engine).egress_state == "withheld"
     assert "no recorded sha256" in events(tmp_path, "node.egress.not_sent")[0]["reason"]
+
+
+def test_a_withheld_notice_names_the_coordinators_task(engine):
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="tk_9", attempt=2, lease_id="ls_9", request_id="req_1",
+                      now=NOW)
+    review(engine, egress.withhold, keep_seconds=KEEP)
+    predicate = json.loads(notice(engine).document)["statement"]["predicate"]
+    assert (predicate["task_id"], predicate["attempt"]) == ("tk_9", 2)
+
+
+# Sending, and giving up (part 8)
+
+
+class Refusing:
+    """A coordinator that answers every post with `status`, as Client.call raises."""
+
+    def __init__(self, status):
+        self.status, self.tried = status, 0
+
+    def post_result(self, partial):
+        from node.coordinator import CoordinatorError
+        self.tried += 1
+        raise CoordinatorError(f"POST /commit: {self.status}", self.status)
+
+
+def result_message(engine):
+    with db.reading(engine) as session:
+        return repo.message_of(session, "run_1", MessageKind.RELEASED_RESULT)
+
+
+def a_task(engine, lost=None):
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="tk_1", attempt=1, lease_id="ls_1", request_id="req_1",
+                      now=NOW)
+        if lost:
+            repo.mark_task_lost(session, "tk_1", 1, lost, NOW)
+
+
+def test_a_withheld_notice_goes_through_send_messages(engine, tmp_path):
+    review(engine, egress.withhold, keep_seconds=KEEP)
+    coordinator = egress.FakeCoordinator()
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
+    assert only_a_notice(coordinator.posted)
+    assert coordinator.posted[0] == json.loads(notice(engine).document)
+    assert notice(engine).sent_at == NOW and run_of(engine).egress_state == "withheld"
+    assert events(tmp_path, "node.egress.sent") == []
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
+    assert len(coordinator.posted) == 1
+
+
+def test_the_ciphertext_waits_beside_the_statement_and_goes_once_sent(engine):
+    review(engine, egress.release)
+    send(engine, Refusing(503))
+    row = result_message(engine)
+    stored = json.loads(row.document)
+    assert "ciphertext" not in stored and row.ciphertext is not None
+    predicate = stored["statement"]["predicate"]
+    assert predicate["ciphertext_digest"] == "sha256:" + hashlib.sha256(row.ciphertext).hexdigest()
+    assert predicate["ciphertext_size"] == len(row.ciphertext)
+    kept = row.ciphertext
+    posted = send(engine).posted[0]
+    assert base64.b64decode(posted["ciphertext"]) == kept
+    row = result_message(engine)
+    assert row.sent_at == NOW and row.ciphertext is None
+    assert json.loads(row.document) == stored
+
+
+def test_a_ciphertext_may_only_be_cleared(engine):
+    review(engine, egress.release)
+    send(engine, Refusing(503))
+    with pytest.raises(Exception, match="may only be cleared"):
+        with db.writing(engine) as session:
+            repo.message_of(session, "run_1", MessageKind.RELEASED_RESULT).ciphertext = b"x"
+    assert result_message(engine).ciphertext not in (None, b"x")
+
+
+def test_an_outage_is_tried_again_and_nothing_is_given_up(engine, tmp_path):
+    review(engine, egress.release)
+    coordinator = Refusing(503)
+    send(engine, coordinator)
+    send(engine, coordinator)
+    assert coordinator.tried == 2
+    row = result_message(engine)
+    assert (row.abandoned_at, row.sent_at) == (None, None) and row.ciphertext is not None
+    assert run_of(engine).egress_state == "released"
+    assert events(tmp_path, "node.egress.not_delivered") == []
+
+
+def test_a_result_whose_task_was_let_go_is_given_up_and_says_so(engine, tmp_path):
+    a_task(engine)
+    review(engine, egress.release)
+    send(engine, Refusing(503))
+    with db.writing(engine) as session:
+        repo.mark_task_lost(session, "tk_1", 1, "lease_not_valid", NOW)
+    coordinator = egress.FakeCoordinator()
+    send(engine, coordinator)
+    send(engine, coordinator)
+    assert coordinator.posted == []
+    row = result_message(engine)
+    assert (row.abandoned_at, row.abandoned_reason) == (NOW, "task_lease_not_valid")
+    assert row.ciphertext is None and row.sent_at is None
+    run = run_of(engine)
+    assert run.egress_state == "undelivered"
+    assert run.retain_until == NOW + timedelta(seconds=KEEP)
+    said = events(tmp_path, "node.egress.not_delivered")
+    assert [(e["run_id"], e["kind"], e["reason"]) for e in said] == [
+        ("run_1", "released_result", "task_lease_not_valid")]
+
+
+@pytest.mark.parametrize("status", [404, 409, 422])
+def test_a_result_the_coordinator_refuses_for_good_is_given_up(engine, status):
+    a_task(engine)
+    review(engine, egress.release)
+    coordinator = Refusing(status)
+    send(engine, coordinator)
+    send(engine, coordinator)
+    assert coordinator.tried == 1
+    assert result_message(engine).abandoned_reason == f"result_{status}"
+    assert run_of(engine).egress_state == "undelivered"
+    with db.reading(engine) as session:
+        lost = repo.find_task(session, "tk_1", 1).lost_reason
+    assert lost == ("result_404" if status == 404 else None)
+
+
+def test_a_notice_whose_task_was_let_go_is_given_up_and_the_run_stays_withheld(engine):
+    a_task(engine, lost="canceled")
+    review(engine, egress.withhold, keep_seconds=KEEP)
+    coordinator = egress.FakeCoordinator()
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=NOW)
+    assert coordinator.posted == []
+    assert notice(engine).abandoned_reason == "task_canceled"
+    assert run_of(engine).egress_state == "withheld"
+
+
+def test_a_message_given_up_cannot_be_sent_or_given_up_after_it_was_sent(engine):
+    review(engine, egress.withhold, keep_seconds=KEEP)
+    egress.send_messages(engine, KEYS, egress.FakeCoordinator(), keep_seconds=KEEP, now=NOW)
+    with pytest.raises(AlreadyPosted):
+        with db.writing(engine) as session:
+            repo.abandon_message(session, notice(engine).id, "late", NOW)

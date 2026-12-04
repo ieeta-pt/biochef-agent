@@ -507,6 +507,8 @@ def _run_text(session, request):
         return run.state.capitalize()
     if run.egress_state == "sent":
         return "Done · sent"
+    if run.egress_state == "undelivered":
+        return "Done · not delivered"
     if run.egress_state in ("released", "withheld"):
         return f"Done · {run.egress_state}"
     return "Done · in review"
@@ -580,6 +582,8 @@ def _request_pill(session, request):
         run = repo.get_run(session, request.run_id)
         if run.egress_state == "sent":
             return "ok", "Accepted · result sent"
+        if run.egress_state == "undelivered":
+            return "bad", "Accepted · result not delivered"
         return "ok", f"Accepted · run {run.state}"
     return _check_pill(request)
 
@@ -676,7 +680,27 @@ EGRESS_LABELS = {
     "awaiting_airlock": ("warn", "Waiting for the airlock"),
     "awaiting_review": ("warn", "Waiting for your review"),
     "released": ("ok", "Released"), "withheld": ("bad", "Withheld"),
-    "sent": ("ok", "Result sent")}
+    "sent": ("ok", "Result sent"), "undelivered": ("bad", "Not delivered")}
+
+GIVEN_UP = {
+    "task_lease_not_valid": "the coordinator let go of the task's lease",
+    "task_canceled": "the coordinator canceled the task",
+    "task_decision_404": "the coordinator no longer knows the task",
+    "task_decision_409": "the coordinator holds another verdict for the task",
+    "task_event_404": "the coordinator no longer knows the task",
+    "task_result_404": "the coordinator no longer knows the task",
+    "result_404": "the coordinator no longer knows the task",
+    "result_409": "the coordinator holds other bytes for this result",
+    "result_422": "the coordinator refused the result as not valid",
+}
+"""Why a message was given up (node/egress.py), in words. Anything else is shown as it is."""
+
+
+def _given_up(message):
+    if message is None or message.abandoned_at is None:
+        return None
+    reason = message.abandoned_reason or ""
+    return {"at": fmt.minute(message.abandoned_at), "why": GIVEN_UP.get(reason, reason)}
 LIVE_STATES = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")
 
 
@@ -721,6 +745,7 @@ def run_page(session, run, tab, settings, log="run"):
     good = sum(row.get("verdict") == "pass" for row in files)
     decision = _egress_decision(session, run.run_id)
     notice = repo.message_of(session, run.run_id, MessageKind.WITHHELD_RESULT)
+    result = repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT)
     can_undo = bool(decision and not repo.has_left(decision)
                     and run.egress_state in ("released", "withheld"))
     return {
@@ -747,7 +772,8 @@ def run_page(session, run, tab, settings, log="run"):
         "unverified": egress.unverified(run),
         "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
-                              else None},
+                              else None, "given_up": _given_up(notice)},
+        "given_up": _given_up(result), "sealed": result is not None,
         "review_open": (run.egress_state == "awaiting_review"
                         and settings.egress_mode == "manual"),
         "decision": decision and {
@@ -790,6 +816,15 @@ EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
     "node.egress.sent": "Result encrypted, signed and sent",
     "node.egress.not_sent": "Result withheld, the files no longer match the release",
+    "node.egress.not_delivered": lambda event: (
+        f'{"Result" if event.get("kind") == "released_result" else "Notice"} not delivered, '
+        f'given up: {GIVEN_UP.get(event.get("reason") or "", event.get("reason") or "?")}'),
+    "node.coordinator.task_lost": lambda event: (
+        f'Task {event.get("task_id") or "?"} attempt {event.get("attempt") or "?"} let go '
+        f'({event.get("reason") or "?"})'),
+    "node.coordinator.decision_refused": lambda event: (
+        f'Decision {event.get("decision_id") or "?"} refused by the coordinator '
+        f'({event.get("status") or "?"}), not sent again'),
     "node.workspace.orphan_found": "Run directory left by a restart found, kept for now",
     "node.workspace.orphan_removed": "Run directory left by a restart removed",
     "node.workspace.orphan_kept": "Run directory left by a restart not removed",

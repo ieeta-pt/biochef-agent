@@ -752,11 +752,16 @@ def reopen_review(session, run_id):
     return row
 
 
-def add_message(session, run_id, kind, document, now=None):
-    """Keep a signed document for the coordinator. One of each kind per run."""
+def add_message(session, run_id, kind, document, now=None, *, ciphertext=None):
+    """Keep a signed document for the coordinator. One of each kind per run.
+
+    `ciphertext` is a released result's age ciphertext, kept beside the document
+    until it is sent or given up.
+    """
     get_run(session, run_id)
     row = OutgoingMessage(run_id=run_id, kind=MessageKind(kind).value,
-                          document=document, created_at=now or utcnow())
+                          document=document, ciphertext=ciphertext,
+                          created_at=now or utcnow())
     session.add(row)
     session.flush()
     return row
@@ -769,17 +774,31 @@ def message_of(session, run_id, kind):
 
 
 def unsent_messages(session):
-    """What is waiting for the coordinator, oldest first. Sending it is part 8."""
+    """What is waiting for the coordinator, oldest first: not sent, not given up."""
     return list(session.exec(select(OutgoingMessage)
-                             .where(OutgoingMessage.sent_at.is_(None))
+                             .where(OutgoingMessage.sent_at.is_(None),
+                                    OutgoingMessage.abandoned_at.is_(None))
                              .order_by(OutgoingMessage.created_at, OutgoingMessage.id)))
 
 
 def mark_message_sent(session, message_id, now=None):
+    """Sent: its ciphertext is no longer kept, only the signed statement naming it."""
     row = _get(session, OutgoingMessage, message_id)
     if row.sent_at is not None:
         raise AlreadyPosted(f"message {message_id} was already sent")
     row.sent_at = now or utcnow()
+    row.ciphertext = None
+    return row
+
+
+def abandon_message(session, message_id, reason, now=None):
+    """Given up: nothing more is tried, and its ciphertext is no longer kept."""
+    row = _get(session, OutgoingMessage, message_id)
+    if row.sent_at is not None:
+        raise AlreadyPosted(f"message {message_id} was already sent")
+    if row.abandoned_at is None:
+        row.abandoned_at, row.abandoned_reason = now or utcnow(), reason
+    row.ciphertext = None
     return row
 
 
@@ -1212,9 +1231,11 @@ def mark_task_ended(session, task_id, attempt, state, seq):
     return row
 
 
-def _withheld_notice_sent(session, run_id):
+def _withheld_notice_done(session, run_id):
+    """Whether a withheld result's notice has left, or was given up."""
     message = message_of(session, run_id, MessageKind.WITHHELD_RESULT)
-    return message is not None and message.sent_at is not None
+    return message is not None and (message.sent_at is not None
+                                    or message.abandoned_at is not None)
 
 
 def task_state(session, task, *, held=False):
@@ -1241,8 +1262,8 @@ def task_state(session, task, *, held=False):
     if run.state != "COMPLETE":
         return "running"
     egress_state = EgressState(run.egress_state)
-    if egress_state is EgressState.SENT or (
-            egress_state is EgressState.WITHHELD and _withheld_notice_sent(session, run.run_id)):
+    if egress_state in (EgressState.SENT, EgressState.UNDELIVERED) or (
+            egress_state is EgressState.WITHHELD and _withheld_notice_done(session, run.run_id)):
         return None
     return "barrier_1"
 
@@ -1272,3 +1293,7 @@ def other_live_tasks(session, task_id, attempt, request_id):
     return list(session.exec(select(Task).where(
         Task.request_id == request_id, Task.lost_at.is_(None),
         or_(Task.task_id != task_id, Task.attempt != attempt))))
+def task_for_request(session, request_id):
+    """The newest task that carried this request, or None (delivered by file)."""
+    return session.exec(select(Task).where(Task.request_id == request_id)
+                        .order_by(Task.attempt.desc())).first()

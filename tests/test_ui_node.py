@@ -387,6 +387,23 @@ def test_every_event_is_in_words(engine, trail, name, words):
     assert f"<td>{name}</td>" not in text
 
 
+@pytest.mark.parametrize("name,fields,words", [
+    ("node.egress.not_delivered", {"kind": "released_result", "reason": "task_canceled"},
+     "Result not delivered, given up: the coordinator canceled the task"),
+    ("node.egress.not_delivered", {"kind": "withheld_result", "reason": "something_else"},
+     "Notice not delivered, given up: something_else"),
+    ("node.coordinator.task_lost", {"task_id": "tk_1", "attempt": 2, "reason": "canceled"},
+     "Task tk_1 attempt 2 let go (canceled)"),
+    ("node.coordinator.decision_refused", {"decision_id": 7, "status": 409},
+     "Decision 7 refused by the coordinator (409), not sent again"),
+])
+def test_the_coordinators_events_are_in_words(engine, trail, name, fields, words):
+    audit.record(name, **fields)
+    text = audit_text(engine)
+    assert words in text
+    assert f"<td>{name}</td>" not in text
+
+
 def test_a_demo_trail_has_no_raw_event_names(engine, trail):
     written = seed.write_audit(engine)
     assert written > 10
