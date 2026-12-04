@@ -331,8 +331,10 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
-| `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens |
-| `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those tokens |
+| `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and reading a member's Passport with the token in their request |
+| `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those ID tokens |
+| `BIOCHEF_LS_LOGIN_CLIENT_ID` | | the node's own LS Login client, for exchanging a member's token for one the node keeps (`own` mode) |
+| `BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE` | | file holding that client's secret, readable by its owner only; never the secret itself in the environment |
 | `BIOCHEF_UI_HOST` | `127.0.0.1` | interface the UI binds to |
 | `BIOCHEF_UI_PORT` | `8081` | UI port |
 | `BIOCHEF_UI_IDENTITY` | | `header` or `dev`, no default, see [The page for a node's data manager](#the-page-for-a-nodes-data-manager) |
