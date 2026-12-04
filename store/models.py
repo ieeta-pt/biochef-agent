@@ -474,7 +474,13 @@ class Acceptance(SQLModel, table=True):
 class Task(SQLModel, table=True):
     """A task the coordinator delivered: which request it carries, under which lease.
 
-    `answered_at` is when its verdict reached the coordinator.
+    `answered_at` is when its verdict reached the coordinator. `refusal_id` is the
+    task's own refusal, when it carried other bytes under a request_id held here
+    (a replay): its verdict is that, not the stored request's. `ended` is the end
+    of its run (`failed` or `canceled`) once the coordinator has had it, with
+    `event_seq` the last event's number. `lost_at` is when the coordinator stopped
+    holding this attempt for the node: a lease no longer valid, a cancel, or a
+    call it answered 404 or 409. A lost task is not reported or answered again.
     """
 
     __tablename__ = "task"
@@ -485,3 +491,8 @@ class Task(SQLModel, table=True):
     request_id: str
     received_at: datetime = _moment(nullable=False)
     answered_at: Optional[datetime] = _moment(nullable=True)
+    refusal_id: Optional[int] = None
+    ended: Optional[str] = None
+    event_seq: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    lost_at: Optional[datetime] = _moment(nullable=True)
+    lost_reason: Optional[str] = None

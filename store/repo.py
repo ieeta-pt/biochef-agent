@@ -12,7 +12,7 @@ waiting for it.
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, func, update
+from sqlalchemy import delete, func, or_, update
 from sqlmodel import select
 
 from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
@@ -1123,43 +1123,126 @@ def rems_approved(session, version, member=None):
 
 # Tasks from the coordinator (node/coordinator.py).
 
-RUN_FINISHED = ("COMPLETE", "EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELED")
+RUN_ENDS = {"EXECUTOR_ERROR": ("failed", "executor_error"),
+            "SYSTEM_ERROR": ("failed", "system_error"),
+            "CANCELED": ("canceled", None)}
+"""A request's run that ended without a result: the state and reason the coordinator
+gets for it (biochef-coordinator FailureReason)."""
+
+RUN_NOT_STARTED = ("QUEUED", "INITIALIZING")
 
 
-def put_task(session, *, task_id, attempt, lease_id, request_id, now=None):
+def put_task(session, *, task_id, attempt, lease_id, request_id, refusal_id=None, now=None):
+    """A delivered task. The same attempt delivered again renews its lease_id only."""
     found = session.get(Task, (task_id, attempt))
     if found is not None:
+        if found.request_id != request_id:
+            raise Conflict(f"task {task_id} attempt {attempt} names another request")
         found.lease_id = lease_id
         return found
     row = Task(task_id=task_id, attempt=attempt, lease_id=lease_id, request_id=request_id,
-               received_at=now or utcnow())
+               refusal_id=refusal_id, received_at=now or utcnow())
     session.add(row)
     session.flush()
     return row
 
 
+def get_task(session, task_id, attempt):
+    return _get(session, Task, (task_id, attempt))
+
+
+def find_task(session, task_id, attempt):
+    return session.get(Task, (task_id, attempt))
+
+
 def tasks_to_answer(session):
-    """Tasks whose request has a verdict that the coordinator has not had yet."""
+    """Tasks with a verdict the coordinator has not had yet: their own refusal, or
+    their request's verdict. A task has its own refusal only once its request has a
+    verdict (requests.repeat). Lost tasks are not answered."""
     rows = session.exec(select(Task, Request).where(
-        Task.answered_at.is_(None), Task.request_id == Request.request_id,
-        Request.verdict.is_not(None)).order_by(Task.received_at))
+        Task.answered_at.is_(None), Task.lost_at.is_(None),
+        Task.request_id == Request.request_id, Request.verdict.is_not(None))
+        .order_by(Task.received_at))
     return [task for task, _ in rows]
 
 
 def mark_task_answered(session, task_id, attempt, now=None):
-    row = _get(session, Task, (task_id, attempt))
+    row = get_task(session, task_id, attempt)
     row.answered_at = now or utcnow()
     return row
 
 
-def active_tasks(session):
-    """Accepted tasks whose run has not finished: listing them in a poll renews their lease."""
-    rows = session.exec(select(Task, Request).where(
-        Task.answered_at.is_not(None), Task.request_id == Request.request_id,
-        Request.verdict == Verdict.ACCEPTED.value))
-    active = []
-    for task, request in rows:
-        run = session.get(RunSummary, request.run_id) if request.run_id else None
-        if run is None or run.state not in RUN_FINISHED:
-            active.append(task)
-    return active
+def mark_task_lost(session, task_id, attempt, reason, now=None):
+    """The coordinator no longer holds this attempt for the node. Once only."""
+    row = get_task(session, task_id, attempt)
+    if row.lost_at is None:
+        row.lost_at, row.lost_reason = now or utcnow(), reason
+    return row
+
+
+def mark_task_ended(session, task_id, attempt, state, seq):
+    row = get_task(session, task_id, attempt)
+    row.ended, row.event_seq = state, seq
+    return row
+
+
+def _withheld_notice_sent(session, run_id):
+    message = message_of(session, run_id, MessageKind.WITHHELD_RESULT)
+    return message is not None and message.sent_at is not None
+
+
+def task_state(session, task, *, held=False):
+    """What the poll says of a task the node holds (not lost), or None once nothing
+    is left of it.
+
+    `queued` while it waits for its checks (`held` instead while the site list has
+    expired, 7.4), while its refusal waits to be answered, and until its run
+    starts; `running`; `barrier_1` from the run's end until its result or withheld
+    notice has left; and `failed` or `canceled` for a run that ended so, until the
+    coordinator has had that. Listing a task renews its lease, so a result under
+    review keeps its task.
+    """
+    request = session.get(Request, task.request_id)
+    if request.verdict is None:
+        return "held" if held else "queued"
+    if task.refusal_id is not None or request.verdict != Verdict.ACCEPTED.value:
+        return "queued" if task.answered_at is None else None
+    run = session.get(RunSummary, request.run_id) if request.run_id else None
+    if run is None or run.state in RUN_NOT_STARTED:
+        return "queued"
+    if run.state in RUN_ENDS:
+        return None if task.ended else RUN_ENDS[run.state][0]
+    if run.state != "COMPLETE":
+        return "running"
+    egress_state = EgressState(run.egress_state)
+    if egress_state is EgressState.SENT or (
+            egress_state is EgressState.WITHHELD and _withheld_notice_sent(session, run.run_id)):
+        return None
+    return "barrier_1"
+
+
+def held_tasks(session, *, held=False):
+    """[(task, state)] for every task whose lease the next poll renews."""
+    rows = session.exec(select(Task).where(Task.lost_at.is_(None))
+                        .order_by(Task.received_at))
+    return [(task, state) for task in rows
+            if (state := task_state(session, task, held=held)) is not None]
+
+
+def task_ends_to_report(session):
+    """[(task, state, reason)] for answered tasks whose run ended without a result,
+    and whose end the coordinator has not had."""
+    found = []
+    for task, state in held_tasks(session):
+        if state in ("failed", "canceled"):
+            request = session.get(Request, task.request_id)
+            run = session.get(RunSummary, request.run_id)
+            found.append((task, *RUN_ENDS[run.state]))
+    return found
+
+
+def other_live_tasks(session, task_id, attempt, request_id):
+    """Tasks still held for the same request: a run they share is not canceled for one."""
+    return list(session.exec(select(Task).where(
+        Task.request_id == request_id, Task.lost_at.is_(None),
+        or_(Task.task_id != task_id, Task.attempt != attempt))))

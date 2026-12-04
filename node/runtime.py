@@ -215,7 +215,11 @@ class NodeWorker:
     def tick(self, now=None):
         now = now or _utc()
         if self.poller is not None:
-            self.poller.tick(now)
+            try:
+                self.poller.tick(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever the coordinator sends, the rest of the node goes on.
+                logger.exception("the coordinator poll failed; the tick goes on")
         self._cancellations()
         self._failed_runs(now)
         with db.writing(self.bind) as session:

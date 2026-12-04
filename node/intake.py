@@ -50,6 +50,40 @@ def _digest(document):
     return "sha256:" + hashlib.sha256(canonical(document)).hexdigest()
 
 
+def study_digest(document):
+    """A study version's digest: of its RFC 8785 form, without its signature."""
+    return _digest(_unsigned(document))
+
+
+def workflow_digest(document):
+    return _digest(document)
+
+
+MAX_ID_CHARS = 64
+MAX_NODES = 64
+MAX_LICENSES = 32
+"""The coordinator's limits on an acceptance (biochef-coordinator models): a node
+refuses one above them as the coordinator would."""
+
+
+def _within_limits(document):
+    member = document.get("member")
+    if not isinstance(member, str) or not 0 < len(member) <= MAX_ID_CHARS:
+        raise IntakeError("the acceptance's member is missing or too long")
+    for field in ("licenses", "sealed_tokens"):
+        per_node = document.get(field)
+        if per_node is None:
+            continue
+        if not isinstance(per_node, dict) or len(per_node) > MAX_NODES:
+            raise IntakeError(f"the acceptance's {field} name more than {MAX_NODES} nodes")
+        if any(not isinstance(node, str) or len(node) > MAX_ID_CHARS for node in per_node):
+            raise IntakeError(f"the acceptance's {field} name a node too long")
+    for listed in (document.get("licenses") or {}).values():
+        if not isinstance(listed, list) or len(listed) > MAX_LICENSES:
+            raise IntakeError(f"the acceptance names more than {MAX_LICENSES} licenses "
+                              "for a node")
+
+
 def _time(text, what):
     try:
         return parse_time(text)
@@ -114,6 +148,7 @@ def receive_acceptance(session, raw, *, now=None):
     with each of their job requests.
     """
     document = _object(raw, "acceptance")
+    _within_limits(document)
     version = repo.study_version_named(session, document.get("study_id"),
                                        document.get("version"))
     if version is None or version.digest != document.get("digest"):

@@ -1041,7 +1041,7 @@ def start_node_worker():
     poller = None
     if coordinator is not None:
         poller = node_coordinator.Poller(
-            bind, keys, coordinator, node=node, vault=vault,
+            bind, keys, coordinator, node=node,
             agent={"version": AGENT_VERSION or "dev", "profile": "tre", "runner": RUNNER.name,
                    "signing_mode": os.getenv("BIOCHEF_SIGNING_MODE") or "off",
                    "state": "alive"},
