@@ -169,6 +169,22 @@ def wait(world, task_id, headers=None, timeout=90):
     raise AssertionError(f"task still {view['state']}")
 
 
+def settled(world):
+    """Wait until every task's run has returned, its workspace removal included.
+
+    A task reads as finished once its state is recorded, which is before its
+    workspace goes. So this joins the runs themselves in the app's loop, rather
+    than giving the removal some time.
+    """
+    import asyncio
+    engine = world.app.state.engine
+
+    async def joined():
+        await asyncio.gather(*engine._running, return_exceptions=True)
+
+    world.client.portal.call(joined)
+
+
 # --------------------------------------------------------------------------
 # the listener refuses to start without what decides what a task may touch
 
@@ -590,6 +606,7 @@ def test_a_task_runs_and_its_output_is_where_it_asked(api):
     log = done["logs"][0]["logs"][0]
     assert "said-this" in log["stdout"] and "and-this" in log["stderr"] and log["exit_code"] == 0
     assert done["logs"][0]["outputs"][0]["size_bytes"] == str(len("ALPHA\n"))
+    settled(api)
     assert os.listdir(api.runs) == [], "the workspace is removed"
 
 
@@ -1284,25 +1301,35 @@ def test_a_listener_that_lost_its_place_writes_nothing_more(api, monkeypatch):
 
 
 def test_a_good_renewal_resets_the_clock_for_the_next_failure(api, monkeypatch):
+    """Renewals 13 and 14 fail, 0.65 s into the heartbeat by its own clock, longer
+    than the lease. Only a good renewal moving the clock on keeps the place.
+
+    The heartbeat's clock moves one interval per renewal, whatever the machine is
+    doing, and the heartbeat is stopped after a fixed number of renewals rather
+    than after some time, so a slow runner changes nothing.
+    """
     import asyncio
     from tesapi import records
-    real, calls = records.beat, {"n": 0}
+    real, calls, clock = records.beat, {"n": 0}, {"now": 0.0}
+
+    class Enough(BaseException):
+        """Ends the heartbeat once the renewals this test is about are done."""
 
     def late_trouble(bind, holder, now=None):
         calls["n"] += 1
+        clock["now"] += 0.05
+        if calls["n"] > 20:
+            raise Enough()
         if 13 <= calls["n"] <= 14:
             raise records.RecordError("the lease could not be renewed: OperationalError")
         return real(bind, holder, now)
 
-    async def run():
-        task = asyncio.create_task(api.app.state.engine.heartbeat(interval=0.05))
-        await asyncio.sleep(1.0)
-        task.cancel()
-
     monkeypatch.setattr(records, "beat", late_trouble)
     monkeypatch.setattr(records, "LEASE_S", 0.5)
-    asyncio.run(run())
-    assert calls["n"] > 14 and not api.app.state.engine.lost
+    monkeypatch.setattr(tasks, "time", types.SimpleNamespace(monotonic=lambda: clock["now"]))
+    with pytest.raises(Enough):
+        asyncio.run(api.app.state.engine.heartbeat(interval=0.05))
+    assert calls["n"] == 21 and not api.app.state.engine.lost
 
 
 def test_the_database_holds_at_most_one_lease(world):
