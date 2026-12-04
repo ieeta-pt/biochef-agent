@@ -306,3 +306,63 @@ def test_a_confirmed_release_from_the_page(engine):
 def test_a_fully_checked_run_asks_for_no_confirmation(engine):
     to_review(engine)
     assert "confirm_unverified" not in web(engine, "manual").get("/ui/runs/run_8e90").text
+
+
+def test_a_file_that_could_not_be_read_shows_why(engine):
+    unread = {"file": "pipe.tsv", "size": None, "sha256": None, "verdict": "held_back",
+              "reason": "could not be read as a regular file: not a regular file"}
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state="COMPLETE",
+                      egress_files=list(mock.OUTPUT_FILES) + [unread])
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "pipe.tsv" in text and "unknown" in text
+    assert "held back · could not be read as a regular file" in text
+
+
+def test_a_run_listed_before_digests_were_recorded_still_shows(engine):
+    older = [{key: value for key, value in row.items() if key != "sha256"}
+             for row in mock.OUTPUT_FILES]
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state="COMPLETE", egress_files=older)
+    response = web(engine, "manual").get("/ui/runs/run_8e90")
+    assert response.status_code == 200 and "assoc_summary.tsv" in response.text
+
+
+def test_files_listed_without_a_digest_cannot_be_released_from_the_page(engine):
+    older = [{**row, "sha256": None} for row in mock.OUTPUT_FILES]
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state="COMPLETE", egress_files=older)
+        repo.set_egress_state(session, "run_8e90", EgressState.RULES_PENDING)
+        repo.set_egress_state(session, "run_8e90", EgressState.AWAITING_REVIEW)
+    response = post(web(engine, "manual"), "/ui/_/runs/run_8e90/release")
+    assert response.status_code == 409
+    assert "no recorded sha256" in response.text
+    with db.reading(engine) as session:
+        assert repo.get_run(session, "run_8e90").egress_state == "awaiting_review"
+
+
+@pytest.mark.parametrize("state", ["EXECUTOR_ERROR", "SYSTEM_ERROR"])
+def test_a_failed_run_says_nothing_leaves_and_until_when_it_is_kept(engine, state):
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state=state)
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "Nothing leaves, the run failed" in text and "Egress not started" not in text
+    assert f"Nothing leaves this node: the run ended with {state}" in text
+    assert "counted from the end of the run" in text
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_8e90", state=state, ended_at=mock_time())
+        repo.start_clock_of_failed_run(session, "run_8e90", retain_seconds=3600)
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "The workspace is kept until" in text and "then removed" in text
+
+
+def mock_time():
+    from tests.store_support import NOW
+    return NOW
+
+
+def test_a_failed_run_with_no_request_shows_egress_as_before(engine):
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_plain", state="EXECUTOR_ERROR")
+    text = web(engine, "manual").get("/ui/runs/run_plain").text
+    assert "Egress not started" in text and "Nothing leaves, the run failed" not in text
