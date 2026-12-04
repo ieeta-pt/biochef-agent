@@ -30,6 +30,15 @@ def test_a_step_gets_the_tool_locale(monkeypatch, tmp_path, host):
     assert result.stdout.strip() == "C.UTF-8|kept"
 
 
+ROOT = __import__("pathlib").Path(__file__).resolve().parent.parent
+
+
+@pytest.mark.parametrize("script", ["podman-step", "podman-step-root"])
+def test_podman_steps_get_the_tool_locale(script):
+    """podman passes nothing of the agent's environment, so the scripts set it."""
+    assert f"--env LC_ALL={TOOL_LOCALE} " in (ROOT / script).read_text()
+
+
 def test_the_container_runner_passes_the_locale_through_cleanenv():
     env = ApptainerRunner(image="docker://debian:stable-slim",
                           cache_dir="/nonexistent").environment()
