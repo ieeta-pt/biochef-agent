@@ -49,6 +49,8 @@ def _type_and_size(entry, output_rules, unverified=()):
     allowed = output_rules.get("types", [])
     limit = output_rules.get("max_bytes")
     kind = entry["file"].rpartition(".")[2]
+    if entry.get("size") is None:
+        return FileVerdict(entry["file"], "held_back", "the file could not be read")
     if kind not in allowed:
         return FileVerdict(entry["file"], "held_back", "type not allowed by the study")
     if limit is not None and entry["size"] > limit:

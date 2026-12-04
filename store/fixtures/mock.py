@@ -8,6 +8,7 @@ Times are offsets from the moment of seeding, so that the 24 hour views stay
 filled however long ago the database was made.
 """
 
+import hashlib
 from datetime import timedelta
 
 CARDIO = "cardio-pt"
@@ -150,13 +151,20 @@ BINDINGS = (
     (MICROBIOME_DATASET, "page", "micro/16s_2023/", "j.silva", None),
 )
 
+def _listed_sha256(name):
+    """A stand-in for the digest a real listing records: there are no files."""
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
 OUTPUT_FILES = (
-    {"file": "assoc_summary.tsv", "size": 412_000, "verdict": "pass",
+    {"file": "assoc_summary.tsv", "size": 412_000,
+     "sha256": _listed_sha256("assoc_summary.tsv"), "verdict": "pass",
      "reason": "aggregate, smallest cell 23"},
-    {"file": "manhattan.png", "size": 1_800_000, "verdict": "pass",
+    {"file": "manhattan.png", "size": 1_800_000,
+     "sha256": _listed_sha256("manhattan.png"), "verdict": "pass",
      "reason": "allowed type"},
-    {"file": "qc_log.txt", "size": 96_000, "verdict": "held_back",
-     "reason": "type not allowed by the study"},
+    {"file": "qc_log.txt", "size": 96_000, "sha256": _listed_sha256("qc_log.txt"),
+     "verdict": "held_back", "reason": "type not allowed by the study"},
 )
 
 # Step durations of run_8f21, in minutes.
