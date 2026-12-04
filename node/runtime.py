@@ -8,6 +8,7 @@ The mirror never decides anything about a run. A run must not depend on the page
 being up, so a failure here is logged and the run carries on.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -17,11 +18,13 @@ import retention
 from node import egress
 from node.policy import LocalRules
 from store import db, repo
-from store.states import EGRESS_FINISHED, EgressState
+from store.states import EGRESS_FINISHED, FAILED_RUN_STATES, EgressState
+from workspace import UnsafeName
 
 logger = logging.getLogger(__name__)
 
 MANIFEST_FILE = "run.json"
+CHUNK = 1024 * 1024
 
 def mode():
     """`airlock`, `manual`, or None on an agent that is not a node."""
@@ -105,14 +108,35 @@ def _json_bytes(document):
 
 
 def _listing(ws, outputs):
-    """The output files of a run, with their sizes. Nothing has judged them yet."""
+    """The output files of a run, with their sizes and sha256.
+
+    Nothing has judged a readable file yet. One that cannot be read as a regular
+    file is held back here, with the reason, and the others carry on: a tool
+    decides what its outputs are, and one of them must not keep the rest from
+    review.
+    """
     names = sorted({name for handles in outputs.values() for name in handles.values()})
-    rows = []
-    for name in names:
-        with ws.open_read(name) as handle:
-            rows.append({"file": name, "size": os.fstat(handle.fileno()).st_size,
-                         "verdict": None, "reason": None})
-    return rows
+    return [_listed(ws, name) for name in names]
+
+
+def _listed(ws, name):
+    try:
+        # The size and the digest come from the descriptor that was checked, so
+        # they describe the file that was opened and not whatever the name
+        # points to later.
+        with ws.open_read(name, regular_only=True) as handle:
+            size = os.fstat(handle.fileno()).st_size
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(CHUNK), b""):
+                digest.update(chunk)
+    except (OSError, UnsafeName) as failure:
+        cause = failure.strerror if isinstance(failure, OSError) and failure.strerror \
+            else str(failure)
+        return {"file": name, "size": None, "sha256": None,
+                "verdict": egress.HELD_BACK,
+                "reason": f"could not be read as a regular file: {cause}"}
+    return {"file": name, "size": size, "sha256": digest.hexdigest(),
+            "verdict": None, "reason": None}
 
 
 def settle_lost_runs(session, now=None):
@@ -130,14 +154,17 @@ def rebuild_retention(session, retained, workspace_type, keep_seconds, now=None)
     """Workspaces are held in memory, so a restarted process reads them back here.
 
     A run still waiting for egress is held. One whose clock has started keeps what
-    is left of it. A run with no egress keeps the clock it started at the run's end.
+    is left of it. A run with no egress keeps the clock it started at the run's end,
+    and so does a request's run that ended with an error: it has nothing to send.
     """
     now = now or _utc()
     kept = 0
     for row in repo.runs_with_workspaces(session):
         finished = EgressState(row.egress_state) in EGRESS_FINISHED
         waiting = row.egress_state != EgressState.NOT_READY.value and not finished
-        if row.request_id is not None and row.egress_state == EgressState.NOT_READY.value:
+        if (row.request_id is not None
+                and row.egress_state == EgressState.NOT_READY.value
+                and row.state not in FAILED_RUN_STATES):
             waiting = True
         if row.retain_until is not None:
             kept_at = row.retain_until - timedelta(seconds=keep_seconds)
@@ -184,6 +211,7 @@ class NodeWorker:
     def tick(self, now=None):
         now = now or _utc()
         self._cancellations()
+        self._failed_runs(now)
         with db.writing(self.bind) as session:
             for row in repo.runs_ready_for_egress(session):
                 needs_airlock = mode() == egress.AIRLOCK
@@ -213,11 +241,21 @@ class NodeWorker:
         for run_id in wanted:
             self.cancel(run_id)
 
+    def _failed_runs(self, now):
+        """A request's run that ended with an error waits for nothing: nothing
+        leaves, and its clock starts from when it ended."""
+        with db.writing(self.bind) as session:
+            for row in repo.failed_runs_without_clock(session):
+                repo.start_clock_of_failed_run(session, row.run_id, now,
+                                               retain_seconds=self.keep_seconds)
+
     def _clocks(self, now):
         with db.reading(self.bind) as session:
             finished = [(row.run_id, row.retain_until)
                         for row in repo.runs_with_workspaces(session)
-                        if EgressState(row.egress_state) in EGRESS_FINISHED]
+                        if EgressState(row.egress_state) in EGRESS_FINISHED
+                        or (row.request_id is not None
+                            and row.state in FAILED_RUN_STATES)]
         for run_id, until in finished:
             if until is not None:
                 self.retained.start_clock(

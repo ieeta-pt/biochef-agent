@@ -451,7 +451,10 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             for output_name, output in node.outputs.items():
                 handle_name = output_name.split("-")[-1]
 
-                with ws.open_read(output.file) as file:
+                # Regular files only, opened without waiting: a tool decides
+                # what its outputs are, and one that is not a regular file ends
+                # the run with the reason rather than holding it.
+                with ws.open_read(output.file, regular_only=True) as file:
                     raw = file.read()
                     encoded = base64.b64encode(raw).decode("ascii")
 
