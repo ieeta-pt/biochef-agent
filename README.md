@@ -318,7 +318,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_TOOL_CACHE` | `tool-cache` | where pulled tool bundles are kept between runs |
 | `BIOCHEF_DATA_SOURCES` | `upload,spooled,handedover` | permitted input providers; add `localpath` to allow reads under `BIOCHEF_LOCAL_ROOT` |
 | `BIOCHEF_LOCAL_ROOT` | | the only directory `localpath` may read from |
-| `BIOCHEF_RUN_ROOT` | the system temp directory | where a run's private directory is created |
+| `BIOCHEF_RUN_ROOT` | the system temp directory | where a run's private directory is created. On a node, set it to a directory of the agent's own: only there are run directories a restart left behind found and removed |
 | `BIOCHEF_RUN_TIMEOUT` | `900` | seconds before a run's whole process group is killed |
 | `BIOCHEF_PROFILE` | *(unset)* | a named starting point: `dev`, `server` or `tre` |
 | `BIOCHEF_AUDIT_LOG` | *(unset)* | path to an append-only JSONL audit trail; unset writes none. Required by the [UI](#the-page-for-a-nodes-data-manager) |
@@ -961,7 +961,7 @@ EGAD00001009912:
 
 `visa_value` is the exact value the data access committee issues in a visa for this dataset, usually a URL. A request is compared with it and with nothing else, so a dataset with no `visa_value` refuses every request as `visa_missing`, and the Datasets page says so.
 
-The file is read when the page starts. Its bindings are locked on the page, and it wins over anything bound there: a page binding it replaces gets a signed `unbind`, and the page reports it. With `BIOCHEF_DATASET_BINDINGS_FROM_UI=true` a data manager can bind, edit and remove the others, each as a signed decision. Anything that resolves outside the root is refused, with the same check `localpath` applies to a run's inputs.
+The file is read when the page starts. Its bindings are locked on the page, and it wins over anything bound there: a page binding it replaces gets a signed `unbind`, and the page reports it. With `BIOCHEF_DATASET_BINDINGS_FROM_UI=true` a data manager can bind, edit and remove the others, each as a signed decision. Anything that resolves outside the root is refused, with the same check `localpath` applies to a run's inputs. Changes made by the file are signed and audited as the page's are, under "config file": a binding it adds, changes or takes over is a `bind`, one that left it an `unbind`, and one it did not change writes nothing. Each checked request records in its `node.request.checked` event the hash of the binding it was checked against.
 
 A binding names a folder and a run reads files: `node/datasets.file_in_binding` turns a file named relative to the dataset into a `localpath` path, and refuses anything that leaves the dataset's own folder.
 
