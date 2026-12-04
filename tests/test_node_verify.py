@@ -783,3 +783,16 @@ def test_the_nodes_recipient_is_the_form_age_uses():
 def test_a_round_trip_through_age():
     box = pyrage.encrypt(b"hello", [pyrage.x25519.Recipient.from_str(RECIPIENT)])
     assert age.decrypt(KEYS, box) == b"hello"
+
+
+def test_a_request_after_only_the_type_changed_records_the_new_binding(engine,
+                                                                       tmp_path):
+    with db.writing(engine) as session:
+        datasets.sync(session, KEYS, NODE, {"EGAD1": datasets.Entry("x", VALUE)})
+    deliver(engine, request_id="req_1")
+    with db.writing(engine) as session:
+        repo.dataset_binding(session, "EGAD1").type = "sda"
+    deliver(engine, request_id="req_2")
+    before, after = [event["bindings"]["EGAD1"] for event in checked_events(tmp_path)]
+    assert before == datasets.binding_hash("x", VALUE, "localpath")
+    assert after == datasets.binding_hash("x", VALUE, "sda") != before

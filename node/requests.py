@@ -212,7 +212,8 @@ def _bindings(session, request):
             continue
         row = repo.dataset_binding(session, dataset)
         hashes[dataset] = (None if row is None
-                           else datasets.binding_hash(row.location, row.visa_value))
+                           else datasets.binding_hash(row.location, row.visa_value,
+                                                      row.type))
     return hashes
 
 
