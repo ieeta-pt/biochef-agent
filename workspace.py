@@ -90,6 +90,9 @@ class Workspace:
         # Which directory this is, independent of what the path says later.
         info = os.fstat(self._fd)
         self._identity = (info.st_dev, info.st_ino)
+        # Called once cleanup has run, whatever it found: on a node, it drops the
+        # directory's record (node/workspaces.py).
+        self.on_cleanup = None
 
     def _open(self, name: str, flags: int, mode: int = 0o600) -> int:
         check_name(name)
@@ -215,6 +218,12 @@ class Workspace:
 
         if same:
             shutil.rmtree(self.path, ignore_errors=True)
+
+        # Even when it declined: the path then names some other directory, and a
+        # record still pointing at it would one day have that one removed.
+        if self.on_cleanup is not None:
+            hook, self.on_cleanup = self.on_cleanup, None
+            hook()
 
 
 def make_workspace(root: str = None) -> Workspace:
