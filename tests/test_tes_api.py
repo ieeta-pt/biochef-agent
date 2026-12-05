@@ -172,9 +172,10 @@ def wait(world, task_id, headers=None, timeout=90):
 def settled(world):
     """Wait until every task's run has returned, its workspace removal included.
 
-    A task reads as finished once its state is recorded, which is before its
-    workspace goes. So this joins the runs themselves in the app's loop, rather
-    than giving the removal some time.
+    A task reads as finished as soon as its state changes in memory, which is
+    before that state is audited and written down, and before its workspace goes.
+    So this joins the runs themselves in the app's loop, rather than giving them
+    some time.
     """
     import asyncio
     engine = world.app.state.engine
@@ -791,6 +792,7 @@ def test_a_finished_task_is_still_there_after_a_restart(api):
     task_id = created.json()["id"]
     before = wait(api, task_id)
     assert before["state"] == "COMPLETE"
+    settled(api)
     with restarted(api) as client:
         after = client.get(f"/v1/tasks/{task_id}?view=FULL", headers=alice())
         assert after.status_code == 200
@@ -846,6 +848,7 @@ def test_a_cancelled_task_stays_cancelled(api):
         time.sleep(0.1)
     api.client.post(f"/v1/tasks/{task_id}:cancel", headers=alice())
     assert wait(api, task_id)["state"] == "CANCELED"
+    settled(api)
     with restarted(api) as client:
         assert client.get(f"/v1/tasks/{task_id}", headers=alice()).json()["state"] == "CANCELED"
 
@@ -1366,6 +1369,7 @@ def test_every_step_of_a_task_is_audited_with_source_tes(api):
         api, ["echo", "a-secret-argument"], name="audited"))
     task_id = created.json()["id"]
     wait(api, task_id)
+    settled(api)
     events = [e for e in api.events() if e.get("task_id") == task_id]
     assert [e["event"] for e in events][0] == "tes.task.created"
     states = [e["state"] for e in events if e["event"] == "tes.task.state"]
@@ -1432,6 +1436,7 @@ def test_a_running_task_can_be_cancelled(api):
         time.sleep(0.2)
     assert api.client.post(f"/v1/tasks/{task_id}:cancel", headers=alice()).status_code == 200
     assert wait(api, task_id)["state"] == "CANCELED"
+    settled(api)
     assert api.events("tes.task.state")[-1]["state"] == "CANCELED"
 
 
