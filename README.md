@@ -492,7 +492,7 @@ from starting. Without it, a browser calling `/convert` still sends the request
 and the agent still runs the workflow — only the response is withheld from the
 page. CORS is not access control: a request from an unlisted origin is still
 served, the browser only hides the reply. Who may run anything is decided by
-`BIOCHEF_AUTH`. A page may send `Authorization`, `Content-Type` and `X-Request-Id`, and read `Retry-After` and `X-Request-Id` from a response.
+`BIOCHEF_AUTH`. A page may send `Authorization`, `Content-Type`, `X-Request-Id` and `Idempotency-Key`, and read `Retry-After` and `X-Request-Id` from a response.
 Set `BIOCHEF_CORS_ORIGINS` only for the standalone stack, where the editor
 calls a local agent itself. A node in a TRE leaves it empty: there the editor
 talks only to the coordinator, never to an agent.

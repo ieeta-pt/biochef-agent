@@ -53,7 +53,9 @@ def middleware_options(origins):
         allow_methods=["GET", "HEAD", "POST"],
         # X-Request-Id both ways, so a page can number its requests and read the
         # number of any answer, a refusal included (requestid.py).
-        allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
+        # Idempotency-Key so a page can retry a submission it lost the answer to
+        # without running the work twice (idempotency.py).
+        allow_headers=["Authorization", "Content-Type", "X-Request-Id", "Idempotency-Key"],
         # Retry-After rides on the 503 at capacity; a page needs it to back off.
         expose_headers=["Retry-After", "X-Request-Id"],
         # Bearer travels in a header, not a cookie, so credentials mode is not
