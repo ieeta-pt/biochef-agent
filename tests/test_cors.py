@@ -174,6 +174,34 @@ def test_a_refusal_carries_the_origin_and_the_id_and_exposes_both_headers():
     assert {"x-request-id", "retry-after"} <= exposed
 
 
+def test_a_preflight_for_an_idempotency_key_is_answered():
+    response = _app([ALLOWED]).options("/runs", headers={
+        "Origin": ALLOWED,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization, idempotency-key",
+    })
+    assert response.status_code == 200
+    assert "idempotency-key" in response.headers["access-control-allow-headers"].lower()
+
+
+def test_a_retry_from_a_page_gets_the_same_run_and_can_read_it():
+    client = _app([ALLOWED])
+
+    def post():
+        return client.post(
+            "/runs",
+            data={"biochef_workflow": "not json"},
+            files=[("files", ("input-1-out", b"in", "application/octet-stream"))],
+            headers={"Origin": ALLOWED, "Authorization": f"Bearer {TOKEN}",
+                     "Idempotency-Key": "page-submission-1"})
+
+    first, again = post(), post()
+    assert first.status_code == 202 and again.status_code == 200
+    assert again.json()["run_id"] == first.json()["run_id"]
+    assert first.headers["access-control-allow-origin"] == ALLOWED
+    assert again.headers["access-control-allow-origin"] == ALLOWED
+
+
 # --- wiring in main ----------------------------------------------------------
 
 def test_main_adds_cors_after_authentication():
