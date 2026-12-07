@@ -17,6 +17,7 @@ from runs import RunState   # noqa: E402
 from store import db, repo   # noqa: E402
 from tests.store_support import fresh_database   # noqa: E402
 from workspace import make_workspace   # noqa: E402
+import workspace_records   # noqa: E402
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def node(service, tmp_path, monkeypatch):
 
 def rows(bind):
     with db.reading(bind) as session:
-        return repo.workspace_dirs(session)
+        return workspace_records.workspace_dirs(session)
 
 
 def test_a_run_s_directory_is_recorded_before_its_steps_and_dropped_after(
@@ -83,12 +84,12 @@ def test_a_node_looks_for_directories_left_behind_when_it_starts(tmp_path, monke
     left = make_workspace(root)
     left.close()
     with db.writing(bind) as session:
-        repo.record_workspace_dir(session, left.path, kind="run",
+        workspace_records.record_workspace_dir(session, left.path, kind="run",
                                   now=workspaces.now() - timedelta(hours=1))
     kept = make_workspace(root)
     kept.close()
     with db.writing(bind) as session:
-        repo.record_workspace_dir(session, kept.path, kind="run", run_id="run_kept",
+        workspace_records.record_workspace_dir(session, kept.path, kind="run", run_id="run_kept",
                                   now=workspaces.now() - timedelta(hours=1))
         repo.save_run(session, "run_kept", state="COMPLETE", workspace_path=kept.path)
     from retention import Retained
@@ -135,3 +136,68 @@ def test_convert_on_a_node_says_why_when_the_directory_cannot_be_recorded(
                                                  "application/octet-stream"))])
     assert response.status_code == 503
     assert "could not record the run's directory" in response.json()["detail"]["message"]
+
+
+def _start_a_node(tmp_path, monkeypatch, root):
+    """start_node_worker as a node runs it, with a runner that says what it ends."""
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    monkeypatch.setenv("BIOCHEF_EGRESS_MODE", "manual")
+    bind = fresh_database(tmp_path)[1]
+    from retention import Retained
+    monkeypatch.setattr(main, "RETAINED", Retained(keep_seconds=3600, max_retained=4))
+    monkeypatch.setattr(db, "engine", lambda: bind)
+    monkeypatch.setattr(main.node_keys, "load", generate)
+    monkeypatch.setattr(main, "RUN_ROOT", root)
+    for name in ("WORKSPACES", "NODE_STARTED_AT", "MIRROR"):
+        monkeypatch.setattr(main, name, None)
+    monkeypatch.setattr(main.RUNS, "observer", None)
+    finished = []
+
+    class Ending:
+        def finish(self, ws):
+            finished.append(ws.path)
+    monkeypatch.setattr(main, "RUNNER", Ending())
+    return bind, finished
+
+
+def _checked(tmp_path):
+    import audit
+    return [event for event in audit.read(str(tmp_path / "audit.jsonl"))
+            if event["event"] == workspace_records.EVENT_CHECKED]
+
+
+def test_a_start_of_the_api_process_leaves_a_tes_task_s_directory_alone(tmp_path,
+                                                                     monkeypatch):
+    root = str(tmp_path / "runs")
+    bind, finished = _start_a_node(tmp_path, monkeypatch, root)
+    task_dir = make_workspace(root)
+    task_dir.close()
+    lost = make_workspace(root)
+    lost.close()
+    earlier = workspaces.now() - timedelta(hours=1)
+    with db.writing(bind) as session:
+        workspace_records.record_workspace_dir(session, task_dir.path, kind="tes_task",
+                                  run_id="task-running", now=earlier)
+        workspace_records.record_workspace_dir(session, lost.path, kind="run", now=earlier)
+    assert main.prepare_node_workspaces() is not None
+    loop = main.start_node_worker()
+    try:
+        by_path = {row.path: row for row in rows(bind)}
+        assert by_path[task_dir.path].remove_at is None
+        assert by_path[lost.path].remove_at is not None
+        assert finished == [lost.path], "the running task's directory is not ended"
+        # Long after, the API process's removals still leave it alone.
+        loop._worker.tick(now=workspaces.now() + timedelta(days=2))
+        assert os.path.isdir(task_dir.path) and not os.path.exists(lost.path)
+    finally:
+        loop.stop()
+    assert [(event["found"], event.get("source")) for event in _checked(tmp_path)] == [
+        (1, None)]
+
+
+def test_without_a_run_root_the_api_process_writes_no_start_event(tmp_path, monkeypatch):
+    _start_a_node(tmp_path, monkeypatch, None)
+    assert main.prepare_node_workspaces() is not None
+    loop = main.start_node_worker()
+    loop.stop()
+    assert _checked(tmp_path) == []

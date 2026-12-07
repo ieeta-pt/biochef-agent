@@ -1018,6 +1018,9 @@ def start_node_worker():
         left_behind = node_workspaces.find_left_behind(
             session, RUN_ROOT, started_at=NODE_STARTED_AT,
             keep_seconds=retention_keep_seconds(), now=node_workspaces.now())
+        if RUN_ROOT:
+            # What the Node screen says this start found, until the next one.
+            node_workspaces.checked(left_behind)
     # Outside the transaction: under rootful podman this waits on root's helper.
     node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
     worker = node_runtime.NodeWorker(

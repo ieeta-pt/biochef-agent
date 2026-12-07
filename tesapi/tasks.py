@@ -8,6 +8,12 @@ workspace is removed. It is never given a path of the node's datasets, and never
 runs with a setting of the agent's or a credential of the task's own: a task has
 no `env`.
 
+The workspace is recorded in the node database before anything is copied into it,
+and a task whose workspace cannot be recorded does not start. A listener that
+stopped mid-task leaves the workspace and its copies on disk; the next listener
+finds them from those records, ends what the lost task left, and removes them
+after the usual retention time (workspace_records.py, SPEC.md 6.5 and 14.4).
+
 Accepted, narrower than TES: one executor; `command` is an argument list;
 `workdir` is /work or absent; no env, stdin, stdout, stderr, volumes or resources,
 because each would either put something of the caller's into the step or ask for
@@ -34,6 +40,8 @@ from typing import List, NamedTuple, Optional
 from starlette.concurrency import run_in_threadpool
 
 import audit
+import retention
+import workspace_records
 from tesapi import records
 from tesapi.config import MAX_KEPT_TASKS
 from tesapi.policy import WORKDIR, Policy, Refused
@@ -43,6 +51,8 @@ SOURCE = "tes"
 """The `source` of every audit event written here."""
 
 TERMINAL = ("COMPLETE", "EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELED")
+SWEEP_S = 5
+"""How often the listener looks for left-behind directories whose time has run out."""
 MAX_INLINE = 1024 * 1024
 MAX_LOG = 64 * 1024
 _TOP = {"name", "description", "tags", "executors", "inputs", "outputs"}
@@ -411,6 +421,13 @@ class Engine:
         self._slots = None
         self._lock = threading.Lock()
         self._running = set()
+        # Every directory this listener makes is recorded, when there is a database.
+        self.registry = (None if bind is None
+                         else workspace_records.Registry(bind, noun="task"))
+        self.started_at = None
+        self.left_behind: List[str] = []
+        self._left_ids = {}
+        self._beat_started = threading.Event()
 
     def open(self):
         """Read the tasks back, and end the ones a restart left unfinished.
@@ -440,6 +457,68 @@ class Engine:
                 self.audit("tes.task.state", task, state="SYSTEM_ERROR",
                            error="restarted", was=was)
             self.tasks[task.id] = task
+        self.started_at = workspace_records.now()
+        self.find_left_behind()
+
+    def find_left_behind(self):
+        """The directories an earlier listener left, found from its records.
+
+        Each is audited and given the usual retention time from this start. What the
+        lost task left is ended later, by finish_left_behind, once the heartbeat
+        runs. Every start with a run root writes how many it found, for the Node
+        screen. Without one nothing is looked for.
+        """
+        root = self.config.run_root
+        if self.bind is None or not root:
+            return
+        self._left_ids = {}
+        self.left_behind = workspace_records.look_for_left_behind(
+            self.bind, root, started_at=self.started_at,
+            keep_seconds=retention.KEEP_OUTPUTS_SECONDS,
+            kinds=workspace_records.TES_KINDS, source=SOURCE, ids=self._left_ids)
+
+    def finish_left_behind(self):
+        """End what each lost task left, with this listener's runner: its containers go.
+
+        Called once the heartbeat has begun, because under podman this can take
+        longer than the lease, and outside any transaction.
+        """
+        paths, self.left_behind = self.left_behind, []
+        if paths:
+            workspace_records.finish_left_behind(paths, self.runner, self.config.run_root,
+                                               source=SOURCE, ids=self._left_ids)
+
+    def remove_due(self, now=None):
+        """Remove the left-behind directories whose time has run out.
+
+        No transaction is held while a directory is removed, so the heartbeat is
+        never held up by it, and a listener that has lost its place removes nothing.
+        """
+        root = self.config.run_root
+        if self.bind is None or not root or self.lost:
+            return []
+        return workspace_records.remove_due_unlocked(
+            self.bind, root, now=now or workspace_records.now(),
+            kinds=workspace_records.TES_KINDS, source=SOURCE,
+            may_go=lambda: not self.lost)
+
+    async def sweep(self, interval=None):
+        """remove_due every SWEEP_S seconds, in a thread, until the place is lost."""
+        interval = SWEEP_S if interval is None else interval
+        while not self.lost:
+            await asyncio.sleep(interval)
+            if self.lost:
+                return
+            try:
+                await asyncio.to_thread(self.remove_due)
+            except Exception:                        # noqa: BLE001
+                # The database or the trail is down for now; the next pass tries again.
+                pass
+
+    async def heartbeat_started(self):
+        """Return once the heartbeat coroutine has begun."""
+        while not self._beat_started.is_set():
+            await asyncio.sleep(0)
 
     async def heartbeat(self, interval=None):
         """Renew the place while the listener runs, and lose it loudly.
@@ -450,6 +529,7 @@ class Engine:
         and what this one wrote down would overwrite what that one did.
         """
         interval = records.BEAT_S if interval is None else interval
+        self._beat_started.set()
         last = time.monotonic()
         while True:
             await asyncio.sleep(interval)
@@ -617,6 +697,16 @@ class Engine:
         try:
             self._advance(task, "INITIALIZING")
             workspace = make_workspace(config.run_root or None)
+            if self.registry is not None:
+                try:
+                    self.registry.created(workspace, kind="tes_task", run_id=task.id)
+                except workspace_records.NotRecorded as refused:
+                    # Nothing is copied into a directory a restart could not find.
+                    workspace.cleanup()
+                    workspace = None
+                    task.system_logs.append(str(refused))
+                    self._advance(task, "SYSTEM_ERROR", error=str(refused)[:200])
+                    return
             stage_in(plan, workspace.path, budget)
             runner = self.runner.with_image(plan.image)
             body = snakefile(runner.snakefile_preamble(), plan, workspace.path)

@@ -297,20 +297,24 @@ class TesTask(SQLModel, table=True):
 
 
 class WorkspaceDir(SQLModel, table=True):
-    """A run directory the API process made on a node (SPEC.md, section 6.5).
+    """A directory the API process or the TES listener made on a node (SPEC.md,
+    sections 6.5 and 14.4).
 
     Recorded when the directory is made, before any step runs, so the record is
     in the database and not in the directory, where a run's steps could change
     it. The row goes when the directory is removed the usual way. One a restart
     left behind is found from here at the next start, given the usual retention
-    time (`remove_at`), and removed when it runs out.
+    time (`remove_at`), and removed when it runs out. Read and written only through
+    workspace_records.py, which both processes use.
     """
 
     __tablename__ = "workspace_dir"
 
     path: str = Field(primary_key=True)
     kind: str
-    """`run` for a run's directory, `check` for the network check at start."""
+    """`run` for a run's directory and `check` for the network check at start, made
+    by the API process; `tes_task` for a TES task's directory and `tes_check` for
+    the listener's network check at start. `run_id` is the run's or the task's id."""
     run_id: Optional[str] = None
     created_at: datetime = _moment(nullable=False)
     remove_at: Optional[datetime] = _moment(nullable=True)

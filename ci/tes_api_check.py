@@ -11,6 +11,8 @@ the files it checks what the listener promises:
   - a request with no token, an image that is not listed, a URL that is not file://,
     a path outside the listed directories and a dataset path are all refused
   - the audit trail has the events, each with "source": "tes", and no secret in it
+  - a listener killed mid-task leaves its task's directory and container behind; the
+    next listener finds the directory, ends the container and removes the directory
 
 The runner is podman, so the guarantees are the agent's own: network, filesystem and
 environment enforced. It is not as root.
@@ -19,7 +21,9 @@ environment enforced. It is not as root.
 import json
 import os
 import secrets
+import signal
 import socket
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -74,6 +78,44 @@ def finish(base, token, task_id):
     check(False, "the task finished")
 
 
+def configure(root):
+    """The listener's settings and runner for the directories under `root`."""
+    runs, keys = root / "runs", root / "keys"
+    config = settings.load({
+        "BIOCHEF_AUDIT_LOG": str(root / "audit.jsonl"),
+        "BIOCHEF_TESAPI_TOKENS": str(keys / "tokens"),
+        "BIOCHEF_TESAPI_IMAGES": IMAGE,
+        "BIOCHEF_TESAPI_READ_DIRS": str((root / "exchange").resolve()),
+        "BIOCHEF_TESAPI_WRITE_DIRS": str((root / "outbox").resolve()),
+        "BIOCHEF_DB_URL": f"sqlite:///{root}/agent.db",
+        "BIOCHEF_LOCAL_ROOT": str(root / "datasets"), "BIOCHEF_RUN_ROOT": str(runs),
+        "BIOCHEF_TESAPI_TIMEOUT": "300"})
+    provider = PodmanRunner(image=f"docker://{IMAGE}", selinux="disable", mode="rootless",
+                            pids="256", memory="1g")
+    return config, provider
+
+
+def serve_alone(root, port):
+    """`serve <root> <port>`: a listener in a process of its own, for the kill below."""
+    config, provider = configure(Path(root))
+    uvicorn.run(create_app(config, provider, None, db.make_engine(config.db_url)),
+                host="127.0.0.1", port=int(port), log_level="warning", proxy_headers=False)
+    return 0
+
+
+def containers(directory):
+    found = subprocess.run(["podman", "ps", "--all", "--quiet", "--filter",
+                            f"label=biochef.run={directory}"],
+                           capture_output=True, text=True, timeout=60, check=True)
+    return found.stdout.split()
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
 def main():
     if os.geteuid() == 0:
         print("FAIL: run this as a user that is not root", file=sys.stderr)
@@ -94,15 +136,7 @@ def main():
     os.environ["BIOCHEF_AUDIT_LOG"] = str(trail)
     os.environ["BIOCHEF_REQUIRE_NETWORK_ISOLATION"] = "true"
 
-    config = settings.load({
-        "BIOCHEF_AUDIT_LOG": str(trail), "BIOCHEF_TESAPI_TOKENS": str(tokens),
-        "BIOCHEF_TESAPI_IMAGES": IMAGE, "BIOCHEF_TESAPI_READ_DIRS": str(exchange.resolve()),
-        "BIOCHEF_TESAPI_WRITE_DIRS": str(outbox.resolve()),
-        "BIOCHEF_DB_URL": f"sqlite:///{root}/agent.db",
-        "BIOCHEF_LOCAL_ROOT": str(datasets), "BIOCHEF_RUN_ROOT": str(runs),
-        "BIOCHEF_TESAPI_TIMEOUT": "300"})
-    provider = PodmanRunner(image=f"docker://{IMAGE}", selinux="disable", mode="rootless",
-                            pids="256", memory="1g")
+    config, provider = configure(root)
     print("runner:", provider.describe(), provider.guarantees)
     prepare(config, provider)
     migrate.upgrade(config.db_url)
@@ -224,9 +258,75 @@ def main():
           and "stopped" in " ".join(lost["logs"][0]["system_logs"]),
           f"a task that was running when it stopped is SYSTEM_ERROR ({lost.get('state')})")
     server.should_exit = True
+    thread.join(timeout=30)
+
+    # A listener killed mid-task. It runs in a process of its own, so that it can be
+    # killed as a crash would: nothing of it runs again, its task's directory and
+    # container stay behind, and its place in the database is not given up.
+    port = free_port()
+    child = subprocess.Popen([sys.executable, __file__, "serve", str(root), str(port)])
+    base = f"http://127.0.0.1:{port}"
+    for _ in range(300):
+        try:
+            if call(base, "GET", "/v1/service-info", token=token)[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(0.2)
+    status, doomed = call(base, "POST", "/v1/tasks", token=token,
+                          body=task(["sleep", "600"]))
+    check(status == 200, f"a long task was accepted by the listener to be killed ({status})")
+    from sqlmodel import select
+    from store.models import WorkspaceDir
+    directory = None
+    for _ in range(600):
+        with db.reading(bind) as session:
+            row = session.exec(select(WorkspaceDir).where(
+                WorkspaceDir.run_id == doomed["id"])).first()
+        if row is not None and containers(os.path.basename(row.path)):
+            directory = row.path
+            break
+        time.sleep(0.5)
+    check(directory is not None, "its directory was recorded and its container started")
+    name = os.path.basename(directory)
+    child.send_signal(signal.SIGKILL)
+    child.wait(timeout=60)
+    check(os.path.isdir(directory) and containers(name),
+          "killed mid-task, it left the directory and the container behind")
+
+    # The next listener, once the dead one's place has expired. The retention time
+    # is set to nothing here so that the removal is seen.
+    import retention
+    from tesapi import tasks as tes_tasks
+    retention.KEEP_OUTPUTS_SECONDS = 0
+    tes_tasks.SWEEP_S = 1
+    for _ in range(records.LEASE_S + 30):
+        if records.current(bind) is None:
+            break
+        time.sleep(1)
+    server, thread, base = serve(create_app(config, provider, None, bind))
+    check(server.started, "another listener started once the dead one's place expired")
+    found = [json.loads(line) for line in trail.read_text().splitlines()]
+    found = [e for e in found if e["event"] == "node.workspace.orphan_found"
+             and e.get("directory") == name]
+    check(len(found) == 1 and found[0].get("source") == "tes"
+          and found[0].get("task_id") == doomed["id"],
+          "it found the dead listener's directory, with the task's id")
+    check(not containers(name), "the lost task's container was ended")
+    for _ in range(60):
+        if not os.path.exists(directory):
+            break
+        time.sleep(0.5)
+    check(not os.path.exists(directory), "and the directory was removed")
+    status, lost = call(base, "GET", f"/v1/tasks/{doomed['id']}?view=FULL", token=token)
+    check(status == 200 and lost["state"] == "SYSTEM_ERROR",
+          f"the killed listener's task is SYSTEM_ERROR ({lost.get('state')})")
+    server.should_exit = True
     print("all checks passed")
     return 0
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"]:
+        sys.exit(serve_alone(*sys.argv[2:4]))
     sys.exit(main())
