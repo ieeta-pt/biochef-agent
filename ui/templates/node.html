@@ -44,7 +44,7 @@
   <div class="kv"><span class="text-label">Outputs after egress</span><span>{{ data.retention }}</span></div>
   <div class="kv"><span class="text-label">Run directories left by a restart</span><span class="{{ data.left_behind[0] }}">{{ data.left_behind[1] }}</span></div>
   {% if data.not_removed %}
-  <div class="kv"><span class="text-label">Could not be removed</span><span class="flex flex-col gap-1 text-bad"><span>Still on disk in BIOCHEF_RUN_ROOT, because something in them is not the agent's user's to remove. Remove them as a user that may, or restart the agent, which tries again at start.</span>{% for name in data.not_removed %}<span class="mono">{{ name }}</span>{% endfor %}</span></div>
+  <div class="kv"><span class="text-label">Could not be removed</span><span class="flex flex-col gap-1 text-bad"><span>Still on disk in BIOCHEF_RUN_ROOT, because something in them is not the agent's user's to remove. Remove them as a user that may, or restart the agent or the TES listener, whichever is named, which tries again at start.</span>{% for name in data.not_removed %}<span class="mono">{{ name }}</span>{% endfor %}</span></div>
   {% endif %}
   <div class="kv"><span class="text-label">Tool signatures</span><span>{{ data.signatures }}</span></div>
 </section>
@@ -58,6 +58,7 @@
     {% for line in data.tes.lines %}<span class="text-[13px] text-muted">{{ line }}</span>
     {% endfor %}
   </div>
+  {% if data.tes.left_behind %}<div class="kv"><span class="text-label">Task directories left by a restart</span><span class="{{ data.tes.left_behind[0] }}">{{ data.tes.left_behind[1] }}</span></div>{% endif %}
   {% if data.tes.counts %}
   <ul aria-label="Tasks by state" class="m-0 flex list-none flex-wrap gap-2 p-0 text-[13px]">
     {% for state, count, kind in data.tes.counts %}<li><span class="pill pill-{{ kind }}">{{ state }} {{ count }}</span></li>

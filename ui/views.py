@@ -759,11 +759,19 @@ EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
     "node.egress.sent": "Result encrypted, signed and sent",
     "node.egress.not_sent": "Result withheld, the files no longer match the release",
-    "node.workspace.orphan_found": "Run directory left by a restart found, kept for now",
-    "node.workspace.orphan_removed": "Run directory left by a restart removed",
-    "node.workspace.orphan_kept": "Run directory left by a restart not removed",
-    "node.workspace.orphan_not_removed": "Run directory left by a restart still on disk",
-    "node.workspace.orphan_not_finished": "What a lost run left could not be ended",
+    "node.workspace.orphan_found": lambda event: (
+        f"{_whose_directory(event)} left by a restart found, kept for now"),
+    "node.workspace.orphan_removed": lambda event: (
+        f"{_whose_directory(event)} left by a restart removed"),
+    "node.workspace.orphan_kept": lambda event: (
+        f"{_whose_directory(event)} left by a restart not removed"),
+    "node.workspace.orphan_not_removed": lambda event: (
+        f"{_whose_directory(event)} left by a restart still on disk"),
+    "node.workspace.orphan_not_finished": lambda event: (
+        f"What a lost {'task' if _from_tes(event) else 'run'} left could not be ended"),
+    "node.workspace.orphans_checked": lambda event: (
+        f"{'Task' if _from_tes(event) else 'Run'} directories left by a restart "
+        f"looked for at start, {event.get('found', 0)} found"),
     "node.runner.isolation_not_required": lambda event: (
         f'Network isolation turned off for the {event.get("runner") or "runner"} runner'),
     "node.runner.network_check": lambda event: (
@@ -951,7 +959,7 @@ TES_PILLS = {"COMPLETE": "ok", "EXECUTOR_ERROR": "bad", "SYSTEM_ERROR": "bad",
 TES_TASKS_SHOWN = 10
 
 
-def _tes_card(session, now):
+def _tes_card(session, now, events=(), settings=None):
     """The TES API as the database tells it: is it there, and what has it been sent.
 
     Read only, and only what a list needs. A task's command and logs are not read at
@@ -981,30 +989,102 @@ def _tes_card(session, now):
                       "image": f"{name}@{fmt.short_digest(digest)}" if digest else name,
                       "state": row.state, "pill": TES_PILLS.get(row.state, "mute")})
     return {"headline": headline, "kind": kind, "lines": lines,
+            "left_behind": (_left_behind(events, settings, tes=True)
+                            if settings is not None else None),
             "counts": [(state, counts[state], TES_PILLS[state])
                        for state in TES_STATES if counts.get(state)],
             "total": sum(counts.values()), "tasks": tasks}
 
 
-def _left_behind(session, settings):
-    """Run directories a restart left behind, as the API process found them (6.5)."""
+def _from_tes(event):
+    return event.get("source") == "tes"
+
+
+def _whose_directory(event):
+    return "Task directory" if _from_tes(event) else "Run directory"
+
+
+def _moment(text):
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _clock(moment, start):
+    """11:07 on the day of the start, 8 Dec 11:07 on another."""
+    return f"{moment:%H:%M}" if moment.date() == start.date() else fmt.minute(moment)
+
+
+def _left_behind(events, settings, tes=False):
+    """What the last start of one process found, and what became of it (6.5, 14.4).
+
+    Read from the audit trail, so it stays until the next start: that start's
+    `node.workspace.orphans_checked`, the directories it found just before it, and
+    what was written about them afterwards. `tes` picks the listener's events
+    (source "tes"), otherwise the API process's.
+    """
+    what = "task" if tes else "run"
     if not settings.run_root:
-        return ("text-muted", "Not looked for: BIOCHEF_RUN_ROOT is not set, so run "
+        return ("text-muted", f"Not looked for: BIOCHEF_RUN_ROOT is not set, so {what} "
                 "directories are in the system's shared temporary directory")
-    rows = repo.leftover_workspace_dirs(session)
-    waiting = [row for row in rows if row.removal_failed_at is None]
-    if not waiting:
-        return ("", "None waiting to be removed")
-    last = fmt.minute(max(row.remove_at for row in waiting))
-    count = f"{len(waiting)} found" if len(waiting) > 1 else "1 found"
-    return ("text-warn", f"{count} at the last start, removed by {last}")
+    mine = [event for event in events if _from_tes(event) == tes]
+    starts = [number for number, event in enumerate(mine)
+              if event.get("event") == "node.workspace.orphans_checked"]
+    start_event = mine[starts[-1]] if starts else None
+    start = _moment(start_event.get("at")) if start_event else None
+    if start is None:
+        return ("text-muted", "Not looked for yet: no start is in the audit trail")
+    when = fmt.minute(start)
+    count = start_event.get("found") or 0
+    if not isinstance(count, int) or count < 1:
+        return ("", f"None found at the last start ({when})")
+    before = mine[starts[-2] + 1 if len(starts) > 1 else 0:starts[-1]]
+    found = [event for event in before
+             if event.get("event") == "node.workspace.orphan_found"][-count:]
+    names = {event.get("directory") for event in found}
+    removed, still, kept = [], 0, 0
+    for event in mine[starts[-1] + 1:]:
+        if event.get("directory") not in names:
+            continue
+        kind = event.get("event")
+        if kind == "node.workspace.orphan_removed":
+            removed.append(_moment(event.get("at")))
+        elif kind == "node.workspace.orphan_not_removed":
+            still += 1
+        elif kind == "node.workspace.orphan_kept":
+            kept += 1
+        else:
+            continue
+        names.discard(event.get("directory"))
+    head = f"{count} found at the last start ({when})"
+    removed = [moment for moment in removed if moment is not None]
+    if names:
+        due = [_moment(event.get("remove_at")) for event in found
+               if event.get("directory") in names]
+        due = [moment for moment in due if moment is not None]
+        tail = f", removed by {_clock(max(due), start)}" if due else ", waiting"
+        return ("text-warn", head + tail)
+    if removed and not still and not kept:
+        return ("", f"{head}, removed at {_clock(max(removed), start)}")
+    parts = []
+    if removed:
+        parts.append(f"{len(removed)} removed at {_clock(max(removed), start)}")
+    if still:
+        parts.append(f"{still} still on disk")
+    if kept:
+        parts.append(f"{kept} left in place")
+    return ("text-bad" if still else "", f"{head}: {', '.join(parts)}")
 
 
 def _not_removed(session, settings):
-    """Left-behind directories that stayed on disk when removed (6.5)."""
+    """Left-behind directories that stayed on disk when removed (6.5), with whose."""
     if not settings.run_root:
         return []
-    return [os.path.basename(row.path) for row in repo.leftover_workspace_dirs(session)
+    return [f"{os.path.basename(row.path)} · "
+            f"{'TES listener' if row.kind.startswith('tes_') else 'API process'}"
+            for row in repo.leftover_workspace_dirs(session)
             if row.removal_failed_at is not None]
 
 
@@ -1030,12 +1110,12 @@ def node_page(session, settings, keys, events, now):
         if settings.bindings_from_ui
         else ("Config file only", "config file and this page"),
         "root": settings.local_root or "Not set",
-        "left_behind": _left_behind(session, settings),
+        "left_behind": _left_behind(events, settings),
         "not_removed": _not_removed(session, settings),
         "retention": (f"Kept {_span(settings.keep_outputs_seconds)}, at most "
                       f"{settings.max_retained_runs} runs, then deleted"),
         "signatures": SIGNING_TEXT.get(settings.signing_mode, settings.signing_mode),
-        "tes": _tes_card(session, now),
+        "tes": _tes_card(session, now, events, settings),
         "events": list(reversed(rows))[:AUDIT_ROWS],
         "orphans": [_audit_row(session, event) for event in orphans],
         "orphan_ids": [event.get("decision_id") for event in orphans],

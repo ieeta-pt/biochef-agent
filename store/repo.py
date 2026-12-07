@@ -944,7 +944,8 @@ def latest_tes_tasks(session, limit=10):
 
 
 def record_workspace_dir(session, path, *, kind, run_id=None, now=None):
-    """A directory the API process has just made, before any step runs in it."""
+    """A directory the API process or the TES listener has just made, before
+    anything is written in it."""
     session.add(WorkspaceDir(path=path, kind=kind, run_id=run_id,
                              created_at=now or utcnow()))
     session.flush()
@@ -957,12 +958,21 @@ def forget_workspace_dir(session, path):
         session.flush()
 
 
-def workspace_dirs(session):
-    return list(session.exec(select(WorkspaceDir).order_by(WorkspaceDir.created_at)))
+def workspace_dir(session, path):
+    return session.get(WorkspaceDir, path)
 
 
-def leftover_workspace_dirs(session):
+def workspace_dirs(session, kinds=None):
+    """Every recorded directory, or only those of `kinds`: one process's own."""
+    query = select(WorkspaceDir)
+    if kinds is not None:
+        query = query.where(WorkspaceDir.kind.in_(tuple(kinds)))
+    return list(session.exec(query.order_by(WorkspaceDir.created_at)))
+
+
+def leftover_workspace_dirs(session, kinds=None):
     """Directories found left behind at the last start, soonest to go first."""
-    return list(session.exec(select(WorkspaceDir)
-                             .where(WorkspaceDir.remove_at.is_not(None))
-                             .order_by(WorkspaceDir.remove_at, WorkspaceDir.path)))
+    query = select(WorkspaceDir).where(WorkspaceDir.remove_at.is_not(None))
+    if kinds is not None:
+        query = query.where(WorkspaceDir.kind.in_(tuple(kinds)))
+    return list(session.exec(query.order_by(WorkspaceDir.remove_at, WorkspaceDir.path)))

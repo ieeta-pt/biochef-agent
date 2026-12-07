@@ -853,10 +853,21 @@ def test_a_cancelled_task_stays_cancelled(api):
         assert client.get(f"/v1/tasks/{task_id}", headers=alice()).json()["state"] == "CANCELED"
 
 
-def test_the_listener_writes_to_two_tables_only(api):
+def test_the_listener_writes_to_three_tables_only(api, monkeypatch):
+    """Its tasks, its lease, and the directories it makes, of its own kinds only."""
+    import sqlite3
+    from node import workspaces as node_workspaces
+    kinds = []
+    real = node_workspaces.repo.record_workspace_dir
+
+    def seen(session, path, *, kind, run_id=None, now=None):
+        kinds.append(kind)
+        return real(session, path, kind=kind, run_id=run_id, now=now)
+
+    monkeypatch.setattr(node_workspaces.repo, "record_workspace_dir", seen)
     created = api.client.post("/v1/tasks", headers=alice(), json=task(api, ["true"]))
     wait(api, created.json()["id"])
-    import sqlite3
+    settled(api)
     with sqlite3.connect(str(api.tmp / "agent.db")) as connection:
         tables = [name for (name,) in connection.execute(
             "select name from sqlite_master where type='table' and name not like "
@@ -864,7 +875,9 @@ def test_the_listener_writes_to_two_tables_only(api):
         counts = {name: connection.execute(f"select count(*) from {name}").fetchone()[0]
                   for name in tables}
     assert counts.pop("tes_task") == 1 and counts.pop("tes_listener") == 1
+    assert counts.pop("workspace_dir") == 0, "the task's directory went, and its record"
     assert not any(counts.values()), counts
+    assert kinds == ["tes_task"]
 
 
 def test_a_task_the_database_cannot_keep_does_not_run(api, monkeypatch):
@@ -1468,8 +1481,9 @@ def test_the_slots_are_not_the_agents(api):
     engine = api.app.state.engine
     assert engine.config.max_concurrent == 1
     code = ("import sys; import tesapi.app, tesapi.tasks, tesapi.__main__; "
-            "bad = [m for m in ('main', 'ui', 'node', 'runs') "
-            "if m in sys.modules]; print(bad); sys.exit(1 if bad else 0)")
+            "bad = [m for m in sys.modules if m.split('.')[0] in ('main', 'ui', 'runs') "
+            "or (m.startswith('node.') and m != 'node.workspaces')]; "
+            "print(bad); sys.exit(1 if bad else 0)")
     done = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT,
                           capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
@@ -1480,7 +1494,10 @@ def test_the_listener_opens_two_tables_of_the_database_and_never_the_other_apps(
                for source in (REPO_ROOT / "tesapi").glob("*.py")}
     for name, text in sources.items():
         # Not the agent's API, the page, the node's logic or the federated run store.
-        assert not re.search(r"^\s*(from|import)\s+(node|ui|main|runs)\b", text, re.M), name
+        # node/workspaces.py is the one exception: where its directories are recorded.
+        lines = re.findall(r"^\s*(?:from|import)\s+(?:node|ui|main|runs)\b[^\n]*", text, re.M)
+        assert all(line.strip().startswith("from node import workspaces as node_workspaces")
+                   for line in lines), (name, lines)
         # The database is opened in records.py. Elsewhere only the engine is made
         # (app.py, __main__.py) and the default URL is read (config.py).
         if name != "records.py":
