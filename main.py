@@ -734,7 +734,7 @@ def _admit_run(request):
     try:
         return RUNS.create(caller=state.get("caller"),
                            authenticated_by=state.get("authenticated_by"),
-                           request_id=state.get("request_id"))
+                           http_request_id=state.get("http_request_id"))
     except RunCapacityError:
         raise HTTPException(
             status_code=503, detail="agent run capacity reached; retry later",

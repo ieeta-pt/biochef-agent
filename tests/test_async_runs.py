@@ -138,7 +138,7 @@ def service(tmp_path, monkeypatch):
     convert.tools.clear()
 
 
-def _bare_request(request_id=None, caller=None, authenticated_by=None):
+def _bare_request(http_request_id=None, caller=None, authenticated_by=None):
     """A real Request for the two tests that call submit_run directly.
 
     The handler takes one so it can read the id RequestIdMiddleware validated
@@ -151,7 +151,7 @@ def _bare_request(request_id=None, caller=None, authenticated_by=None):
 
     return Request({
         "type": "http", "method": "POST", "path": "/runs", "headers": [],
-        "state": {"request_id": request_id, "caller": caller,
+        "state": {"http_request_id": http_request_id, "caller": caller,
                   "authenticated_by": authenticated_by},
     })
 
@@ -465,7 +465,7 @@ def test_full_store_refuses_before_upload_is_read(service, monkeypatch):
     accepted = store.create()
     monkeypatch.setattr(main, "RUNS", store)
     with pytest.raises(HTTPException) as refused:
-        asyncio.run(main.submit_run(_bare_request(request_id="hub-7", caller="someone"), WORKFLOW,
+        asyncio.run(main.submit_run(_bare_request(http_request_id="hub-7", caller="someone"), WORKFLOW,
                                     [UnreadUpload()]))
     assert refused.value.status_code == 503
     assert store.get(accepted.run_id).state is RunState.QUEUED
