@@ -19,7 +19,8 @@ from fastapi.testclient import TestClient
 import audit
 import retention
 import runner as runner_module
-from node import workspaces
+import workspace_records
+from node import workspaces as api_workspaces
 from runner import RunResult
 from store import db, repo
 from tesapi import records, tasks
@@ -57,7 +58,7 @@ class Clock:
                 return clock.moment
 
         monkeypatch.setattr(audit, "datetime", Moment)
-        monkeypatch.setattr(repo, "utcnow", lambda: clock.moment)
+        monkeypatch.setattr(workspace_records, "now", lambda: clock.moment)
 
 
 def bind_of(world):
@@ -66,7 +67,7 @@ def bind_of(world):
 
 def rows(world, kinds=None):
     with db.reading(bind_of(world)) as session:
-        return {row.path: row for row in repo.workspace_dirs(session, kinds=kinds)}
+        return {row.path: row for row in workspace_records.workspace_dirs(session, kinds=kinds)}
 
 
 def left_by_a_listener(world, kind="tes_task", run_id="task-k7pq", made_at=ARRIVES,
@@ -77,7 +78,7 @@ def left_by_a_listener(world, kind="tes_task", run_id="task-k7pq", made_at=ARRIV
     path = os.path.realpath(ws.path)
     ws.close()
     with db.writing(bind_of(world)) as session:
-        repo.record_workspace_dir(session, path, kind=kind, run_id=run_id, now=made_at)
+        workspace_records.record_workspace_dir(session, path, kind=kind, run_id=run_id, now=made_at)
     return path
 
 
@@ -157,7 +158,7 @@ def test_a_task_whose_directory_cannot_be_recorded_ends_as_a_system_error(api, m
     def staged(*args, **kwargs):
         raise AssertionError("an input was copied into an unrecorded directory")
 
-    monkeypatch.setattr(workspaces.repo, "record_workspace_dir", refuse)
+    monkeypatch.setattr(workspace_records, "record_workspace_dir", refuse)
     monkeypatch.setattr(tasks, "stage_in", staged)
     (api.exchange / "coorte.vcf").write_text("x\n")
     task_id = api.client.post("/v1/tasks", headers=alice(), json=task(
@@ -225,11 +226,11 @@ def test_a_directory_a_dead_listener_left_is_found_ended_and_removed(world, monk
         try:
             with TestClient(second) as client2:
                 engine = second.state.engine
-                found = events(world, workspaces.EVENT_FOUND)
+                found = events(world, workspace_records.EVENT_FOUND)
                 assert [(e["directory"], e["source"], e["task_id"], e["remove_at"])
                         for e in found] == [(name, "tes", task_id, DUE.isoformat())]
                 assert "run_id" not in found[0]
-                checked = events(world, workspaces.EVENT_CHECKED)
+                checked = events(world, workspace_records.EVENT_CHECKED)
                 assert [(e["found"], e["source"], e["at"]) for e in checked] == [
                     (0, "tes", ARRIVES.isoformat()), (1, "tes", STARTS.isoformat())]
                 assert second_runner.finished == [(path, True)], \
@@ -244,7 +245,7 @@ def test_a_directory_a_dead_listener_left_is_found_ended_and_removed(world, monk
                 assert engine.remove_due() == [path]
                 assert not os.path.exists(path)
                 assert rows(world) == {}
-                removed = events(world, workspaces.EVENT_REMOVED)
+                removed = events(world, workspace_records.EVENT_REMOVED)
                 assert [(e["directory"], e["source"], e["task_id"], e["at"])
                         for e in removed] == [(name, "tes", task_id, DUE.isoformat())]
         finally:
@@ -269,7 +270,7 @@ def test_found_again_after_another_restart_its_time_starts_again(world, monkeypa
     with TestClient(listener(world, Ending())):
         pass
     assert rows(world)[path].remove_at == later + timedelta(seconds=KEEP)
-    assert [e["found"] for e in events(world, workspaces.EVENT_CHECKED)] == [1, 1]
+    assert [e["found"] for e in events(world, workspace_records.EVENT_CHECKED)] == [1, 1]
 
 
 def test_a_record_whose_directory_is_gone_is_dropped_at_start(world, monkeypatch):
@@ -281,7 +282,7 @@ def test_a_record_whose_directory_is_gone_is_dropped_at_start(world, monkeypatch
         pass
     assert rows(world) == {}
     assert runner_.finished == []
-    assert [e["found"] for e in events(world, workspaces.EVENT_CHECKED)] == [0]
+    assert [e["found"] for e in events(world, workspace_records.EVENT_CHECKED)] == [0]
 
 
 def test_a_runner_that_cannot_end_it_is_audited_with_the_task(world, monkeypatch):
@@ -294,7 +295,7 @@ def test_a_runner_that_cannot_end_it_is_audited_with_the_task(world, monkeypatch
 
     with TestClient(listener(world, Refusing())):
         pass
-    failed = events(world, workspaces.EVENT_NOT_FINISHED)
+    failed = events(world, workspace_records.EVENT_NOT_FINISHED)
     assert [(e["directory"], e["source"], e["task_id"], e["reason"]) for e in failed] == [
         (os.path.basename(path), "tes", "task-k7pq", "podman rm exited 125")]
     assert rows(world)[path].remove_at == STARTS + timedelta(seconds=KEEP)
@@ -321,7 +322,7 @@ def test_one_that_stays_on_disk_is_audited_once_and_tried_again_only_at_the_next
                 clock.moment = DUE + timedelta(seconds=seconds)
                 assert engine.remove_due() == []
             assert os.path.isdir(path)
-            stuck = events(world, workspaces.EVENT_NOT_REMOVED)
+            stuck = events(world, workspace_records.EVENT_NOT_REMOVED)
             assert [(e["directory"], e["source"], e["task_id"]) for e in stuck] == [
                 (os.path.basename(path), "tes", "task-k7pq")]
             assert rows(world)[path].removal_failed_at == DUE
@@ -333,7 +334,7 @@ def test_one_that_stays_on_disk_is_audited_once_and_tried_again_only_at_the_next
             clock.moment += timedelta(seconds=KEEP)
             assert app.state.engine.remove_due() == [path]
         assert not os.path.exists(path)
-        assert len(events(world, workspaces.EVENT_NOT_REMOVED)) == 1
+        assert len(events(world, workspace_records.EVENT_NOT_REMOVED)) == 1
     finally:
         if os.path.isdir(inner):
             os.chmod(inner, 0o700)
@@ -356,14 +357,14 @@ def test_what_is_not_a_task_directory_directly_in_the_root_is_kept_and_audited(
     link = os.path.join(os.path.realpath(str(world.runs)), "biochef-run-link")
     os.symlink(elsewhere, link)
     with db.writing(bind_of(world)) as session:
-        repo.record_workspace_dir(session, unnamed, kind="tes_task", run_id="task-unnamed",
+        workspace_records.record_workspace_dir(session, unnamed, kind="tes_task", run_id="task-unnamed",
                                   now=ARRIVES)
-        repo.record_workspace_dir(session, link, kind="tes_task", run_id="task-link",
+        workspace_records.record_workspace_dir(session, link, kind="tes_task", run_id="task-link",
                                   now=ARRIVES)
     with TestClient(listener(world, Ending())):
         pass
     kept = {e["task_id"]: (e["reason"], e["source"])
-            for e in events(world, workspaces.EVENT_KEPT)}
+            for e in events(world, workspace_records.EVENT_KEPT)}
     assert kept == {"task-nested": ("not directly inside BIOCHEF_RUN_ROOT", "tes"),
                     "task-unnamed": ("not named like a run directory", "tes"),
                     "task-link": ("a link", "tes")}
@@ -386,7 +387,7 @@ def test_a_directory_replaced_by_a_link_before_it_is_due_is_not_followed(
         clock.moment = DUE
         assert app.state.engine.remove_due() == []
     assert (elsewhere / "keep.txt").exists() and os.path.islink(path)
-    assert [e["reason"] for e in events(world, workspaces.EVENT_KEPT)] == ["a link"]
+    assert [e["reason"] for e in events(world, workspace_records.EVENT_KEPT)] == ["a link"]
 
 
 # R4: each process touches only its own directories (case 6)
@@ -404,8 +405,8 @@ def test_the_listener_never_touches_the_api_process_s_directories(world, monkeyp
     assert runner_.finished == []
     assert all(row.remove_at is None for row in rows(world).values())
     assert os.path.isdir(run_dir) and os.path.isdir(check_dir)
-    assert events(world, workspaces.EVENT_FOUND) == []
-    assert [e["found"] for e in events(world, workspaces.EVENT_CHECKED)] == [0]
+    assert events(world, workspace_records.EVENT_FOUND) == []
+    assert [e["found"] for e in events(world, workspace_records.EVENT_CHECKED)] == [0]
 
 
 def test_the_api_process_never_touches_a_running_task_s_directory(world, monkeypatch):
@@ -431,11 +432,11 @@ def test_the_api_process_never_touches_a_running_task_s_directory(world, monkeyp
                     finished.append(ws.path)
 
             with db.writing(bind) as session:
-                found = workspaces.find_left_behind(
+                found = api_workspaces.find_left_behind(
                     session, str(world.runs), started_at=later, keep_seconds=0, now=later)
-            workspaces.finish_left_behind(found, Ending_(), str(world.runs))
+            api_workspaces.finish_left_behind(found, Ending_(), str(world.runs))
             with db.writing(bind) as session:
-                removed = workspaces.remove_due(session, str(world.runs),
+                removed = api_workspaces.remove_due(session, str(world.runs),
                                                 now=later + timedelta(days=1))
             assert found == [] and finished == [] and removed == []
             assert rows(world)[path].remove_at is None
@@ -474,10 +475,10 @@ def test_a_network_check_whose_directory_cannot_be_recorded_does_not_run(world,
     def refuse(*args, **kwargs):
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(workspaces.repo, "record_workspace_dir", refuse)
+    monkeypatch.setattr(workspace_records, "record_workspace_dir", refuse)
     seen = []
     check = tes_main.start_checks(world.config(), Isolating(seen, world), bind_of(world))
-    with pytest.raises(workspaces.NotRecorded):
+    with pytest.raises(workspace_records.NotRecorded):
         check()
     assert seen == [] and os.listdir(world.runs) == []
 
@@ -495,8 +496,8 @@ def test_without_a_run_root_nothing_is_looked_for_or_removed(world, monkeypatch)
         assert app.state.engine.remove_due() == []
     assert runner_.finished == []
     assert rows(world)[path].remove_at is None and os.path.isdir(path)
-    assert events(world, workspaces.EVENT_CHECKED) == []
-    assert events(world, workspaces.EVENT_FOUND) == []
+    assert events(world, workspace_records.EVENT_CHECKED) == []
+    assert events(world, workspace_records.EVENT_FOUND) == []
 
 
 def test_each_start_with_a_run_root_says_how_many_it_found(world, monkeypatch):
@@ -507,7 +508,7 @@ def test_each_start_with_a_run_root_says_how_many_it_found(world, monkeypatch):
     left_by_a_listener(world, run_id="task-b")
     with TestClient(listener(world, Ending())):
         pass
-    assert [(e["found"], e["source"]) for e in events(world, workspaces.EVENT_CHECKED)] == [
+    assert [(e["found"], e["source"]) for e in events(world, workspace_records.EVENT_CHECKED)] == [
         (0, "tes"), (2, "tes")]
 
 
@@ -525,7 +526,7 @@ def test_a_listener_that_lost_its_place_removes_nothing(world, monkeypatch):
         assert engine.remove_due() == []
         engine.lost = False
     assert os.path.isdir(path)
-    assert events(world, workspaces.EVENT_REMOVED) == []
+    assert events(world, workspace_records.EVENT_REMOVED) == []
 
 
 def test_losing_the_place_mid_sweep_stops_the_removals(world, monkeypatch):
@@ -536,14 +537,14 @@ def test_losing_the_place_mid_sweep_stops_the_removals(world, monkeypatch):
     app = listener(world, Ending())
     with TestClient(app):
         engine = app.state.engine
-        real = workspaces._remove
+        real = workspace_records._remove
 
         def remove_then_lose(path, root):
             outcome = real(path, root)
             engine.lost = True
             return outcome
 
-        monkeypatch.setattr(workspaces, "_remove", remove_then_lose)
+        monkeypatch.setattr(workspace_records, "_remove", remove_then_lose)
         clock.moment = DUE
         removed = engine.remove_due()
         engine.lost = False
@@ -560,13 +561,13 @@ def test_the_sweep_does_not_hold_the_database_while_it_removes(world, monkeypatc
     renewed = []
     with TestClient(app):
         engine = app.state.engine
-        real = workspaces._remove
+        real = workspace_records._remove
 
         def slow(path, root):
             renewed.append(records.beat(bind_of(world), engine.holder))
             return real(path, root)
 
-        monkeypatch.setattr(workspaces, "_remove", slow)
+        monkeypatch.setattr(workspace_records, "_remove", slow)
         clock.moment = DUE
         assert len(engine.remove_due()) == 2
     assert renewed == [True, True]

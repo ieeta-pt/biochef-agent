@@ -12,7 +12,7 @@ The workspace is recorded in the node database before anything is copied into it
 and a task whose workspace cannot be recorded does not start. A listener that
 stopped mid-task leaves the workspace and its copies on disk; the next listener
 finds them from those records, ends what the lost task left, and removes them
-after the usual retention time (node/workspaces.py, SPEC.md 6.5 and 14.4).
+after the usual retention time (workspace_records.py, SPEC.md 6.5 and 14.4).
 
 Accepted, narrower than TES: one executor; `command` is an argument list;
 `workdir` is /work or absent; no env, stdin, stdout, stderr, volumes or resources,
@@ -41,7 +41,7 @@ from starlette.concurrency import run_in_threadpool
 
 import audit
 import retention
-from node import workspaces as node_workspaces
+import workspace_records
 from tesapi import records
 from tesapi.config import MAX_KEPT_TASKS
 from tesapi.policy import WORKDIR, Policy, Refused
@@ -423,7 +423,7 @@ class Engine:
         self._running = set()
         # Every directory this listener makes is recorded, when there is a database.
         self.registry = (None if bind is None
-                         else node_workspaces.Registry(bind, noun="task"))
+                         else workspace_records.Registry(bind, noun="task"))
         self.started_at = None
         self.left_behind: List[str] = []
         self._left_ids = {}
@@ -457,7 +457,7 @@ class Engine:
                 self.audit("tes.task.state", task, state="SYSTEM_ERROR",
                            error="restarted", was=was)
             self.tasks[task.id] = task
-        self.started_at = node_workspaces.now()
+        self.started_at = workspace_records.now()
         self.find_left_behind()
 
     def find_left_behind(self):
@@ -472,10 +472,10 @@ class Engine:
         if self.bind is None or not root:
             return
         self._left_ids = {}
-        self.left_behind = node_workspaces.look_for_left_behind(
+        self.left_behind = workspace_records.look_for_left_behind(
             self.bind, root, started_at=self.started_at,
             keep_seconds=retention.KEEP_OUTPUTS_SECONDS,
-            kinds=node_workspaces.TES_KINDS, source=SOURCE, ids=self._left_ids)
+            kinds=workspace_records.TES_KINDS, source=SOURCE, ids=self._left_ids)
 
     def finish_left_behind(self):
         """End what each lost task left, with this listener's runner: its containers go.
@@ -485,7 +485,7 @@ class Engine:
         """
         paths, self.left_behind = self.left_behind, []
         if paths:
-            node_workspaces.finish_left_behind(paths, self.runner, self.config.run_root,
+            workspace_records.finish_left_behind(paths, self.runner, self.config.run_root,
                                                source=SOURCE, ids=self._left_ids)
 
     def remove_due(self, now=None):
@@ -497,9 +497,9 @@ class Engine:
         root = self.config.run_root
         if self.bind is None or not root or self.lost:
             return []
-        return node_workspaces.remove_due_unlocked(
-            self.bind, root, now=now or node_workspaces.now(),
-            kinds=node_workspaces.TES_KINDS, source=SOURCE,
+        return workspace_records.remove_due_unlocked(
+            self.bind, root, now=now or workspace_records.now(),
+            kinds=workspace_records.TES_KINDS, source=SOURCE,
             may_go=lambda: not self.lost)
 
     async def sweep(self, interval=None):
@@ -700,7 +700,7 @@ class Engine:
             if self.registry is not None:
                 try:
                     self.registry.created(workspace, kind="tes_task", run_id=task.id)
-                except node_workspaces.NotRecorded as refused:
+                except workspace_records.NotRecorded as refused:
                     # Nothing is copied into a directory a restart could not find.
                     workspace.cleanup()
                     workspace = None

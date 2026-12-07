@@ -19,6 +19,7 @@ from store.states import (FAILED_RUN_STATES, TES_LEASE_SECONDS, TES_STATES, Acti
                           MessageKind, ResultRecipients, SubjectType, Verdict,
                           VersionState)
 from ui import compare, format as fmt
+import workspace_records
 
 UNKNOWN_MEMBER = "unknown member"
 
@@ -1084,7 +1085,7 @@ def _not_removed(session, settings):
         return []
     return [f"{os.path.basename(row.path)} · "
             f"{'TES listener' if row.kind.startswith('tes_') else 'API process'}"
-            for row in repo.leftover_workspace_dirs(session)
+            for row in workspace_records.leftover_workspace_dirs(session)
             if row.removal_failed_at is not None]
 
 

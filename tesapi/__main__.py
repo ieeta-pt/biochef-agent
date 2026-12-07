@@ -17,7 +17,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import audit  # noqa: E402
-from node import workspaces as node_workspaces  # noqa: E402
+import workspace_records  # noqa: E402
 from runner import (ENFORCED, check_network, get_runner,  # noqa: E402
                     require_network_isolation)
 from store import db  # noqa: E402
@@ -59,7 +59,7 @@ def start_checks(config, provider, bind=None):
     """`bind`, when given, is where the network check's directory is recorded."""
     made = removed = None
     if bind is not None:
-        registry = node_workspaces.Registry(bind, noun="network check")
+        registry = workspace_records.Registry(bind, noun="network check")
         made = lambda path: registry.made(path, kind="tes_check")    # noqa: E731
         removed = registry.forget
 

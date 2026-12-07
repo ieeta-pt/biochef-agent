@@ -17,6 +17,7 @@ from runs import RunState   # noqa: E402
 from store import db, repo   # noqa: E402
 from tests.store_support import fresh_database   # noqa: E402
 from workspace import make_workspace   # noqa: E402
+import workspace_records   # noqa: E402
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def node(service, tmp_path, monkeypatch):
 
 def rows(bind):
     with db.reading(bind) as session:
-        return repo.workspace_dirs(session)
+        return workspace_records.workspace_dirs(session)
 
 
 def test_a_run_s_directory_is_recorded_before_its_steps_and_dropped_after(
@@ -83,12 +84,12 @@ def test_a_node_looks_for_directories_left_behind_when_it_starts(tmp_path, monke
     left = make_workspace(root)
     left.close()
     with db.writing(bind) as session:
-        repo.record_workspace_dir(session, left.path, kind="run",
+        workspace_records.record_workspace_dir(session, left.path, kind="run",
                                   now=workspaces.now() - timedelta(hours=1))
     kept = make_workspace(root)
     kept.close()
     with db.writing(bind) as session:
-        repo.record_workspace_dir(session, kept.path, kind="run", run_id="run_kept",
+        workspace_records.record_workspace_dir(session, kept.path, kind="run", run_id="run_kept",
                                   now=workspaces.now() - timedelta(hours=1))
         repo.save_run(session, "run_kept", state="COMPLETE", workspace_path=kept.path)
     from retention import Retained
@@ -162,7 +163,7 @@ def _start_a_node(tmp_path, monkeypatch, root):
 def _checked(tmp_path):
     import audit
     return [event for event in audit.read(str(tmp_path / "audit.jsonl"))
-            if event["event"] == workspaces.EVENT_CHECKED]
+            if event["event"] == workspace_records.EVENT_CHECKED]
 
 
 def test_a_start_of_the_api_process_leaves_a_tes_task_s_directory_alone(tmp_path,
@@ -175,9 +176,9 @@ def test_a_start_of_the_api_process_leaves_a_tes_task_s_directory_alone(tmp_path
     lost.close()
     earlier = workspaces.now() - timedelta(hours=1)
     with db.writing(bind) as session:
-        repo.record_workspace_dir(session, task_dir.path, kind="tes_task",
+        workspace_records.record_workspace_dir(session, task_dir.path, kind="tes_task",
                                   run_id="task-running", now=earlier)
-        repo.record_workspace_dir(session, lost.path, kind="run", now=earlier)
+        workspace_records.record_workspace_dir(session, lost.path, kind="run", now=earlier)
     assert main.prepare_node_workspaces() is not None
     loop = main.start_node_worker()
     try:

@@ -2,9 +2,9 @@
 
 The one place the listener opens the database for its tasks, and it touches two
 tables: `tes_task`, its tasks, and `tes_listener`, the lease that lets one listener
-hold the database. The listener writes one more, through node/workspaces.py:
-`workspace_dir`, where each directory it makes is recorded, and only rows of its own
-kinds (`tes_task`, `tes_check`). No study, request, decision, dataset binding or run
+hold the database. The listener writes one more, through workspace_records.py, a
+module that knows no other table: `workspace_dir`, where each directory it makes is
+recorded, and only rows of its own kinds (`tes_task`, `tes_check`). No study, request, decision, dataset binding or run
 of the federated side is read or written by the listener. Tests hold it to that.
 
 What is kept is what the caller was told: the plan's name, image, command and the

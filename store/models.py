@@ -304,7 +304,8 @@ class WorkspaceDir(SQLModel, table=True):
     in the database and not in the directory, where a run's steps could change
     it. The row goes when the directory is removed the usual way. One a restart
     left behind is found from here at the next start, given the usual retention
-    time (`remove_at`), and removed when it runs out.
+    time (`remove_at`), and removed when it runs out. Read and written only through
+    workspace_records.py, which both processes use.
     """
 
     __tablename__ = "workspace_dir"

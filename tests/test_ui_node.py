@@ -7,6 +7,7 @@ import pytest
 from sqlmodel import select
 
 import audit
+import workspace_records
 from node import decisions, review
 from store import db, repo, seed
 from store.fixtures import mock
@@ -549,12 +550,12 @@ def test_one_still_on_disk_is_said_and_named_with_whose_it_is(engine, trail):
             directory="biochef-run-k7pq", **TES)
     when = datetime(2026, 12, 7, 11, 7, tzinfo=timezone.utc)
     with db.writing(engine) as session:
-        repo.record_workspace_dir(session, "/srv/runs/biochef-run-k7pq", kind="tes_task",
+        workspace_records.record_workspace_dir(session, "/srv/runs/biochef-run-k7pq", kind="tes_task",
                                   run_id="task-1")
-        row = session.get(repo.WorkspaceDir, "/srv/runs/biochef-run-k7pq")
+        row = session.get(workspace_records.WorkspaceDir, "/srv/runs/biochef-run-k7pq")
         row.remove_at = row.removal_failed_at = when
-        repo.record_workspace_dir(session, "/srv/runs/biochef-run-r2", kind="run")
-        row = session.get(repo.WorkspaceDir, "/srv/runs/biochef-run-r2")
+        workspace_records.record_workspace_dir(session, "/srv/runs/biochef-run-r2", kind="run")
+        row = session.get(workspace_records.WorkspaceDir, "/srv/runs/biochef-run-r2")
         row.remove_at = row.removal_failed_at = when
     text = web(engine, run_root="/srv/runs").get("/ui/node").text
     _, task = lines(text)
