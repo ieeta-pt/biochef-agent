@@ -112,9 +112,9 @@ class Replay(Exception):
 class Run:
     """One submitted workflow, and whatever is known about it so far."""
 
-    def __init__(self, run_id: str, request_id: str = None):
+    def __init__(self, run_id: str, http_request_id: str = None):
         self.run_id = run_id
-        self.request_id = request_id
+        self.http_request_id = http_request_id
         """The id of the request that asked for this run, when there was one.
 
         A hub whose submission response was lost in transit -- a timeout, a
@@ -124,6 +124,9 @@ class Run:
 
         None for a run created without a request behind it, which is every run
         in a test that builds a store directly.
+
+        Not `request_id`: that is the node request behind a run, on a node, and it
+        never takes a value that came with an HTTP request.
         """
         self.idempotency_key = None
         """The key that created this run, when the caller offered one (#87).
@@ -155,6 +158,9 @@ class Run:
         path -- it names a node and a handle, and this says what that means."""
         self.step_status = {}
         self.node_logs = {}
+        self.exit_code = None
+        self.request_id = None
+        """The node request behind this run, on a node. None for the plain API."""
         self.pgid = None
         """The process group executing this run, once there is one.
 
@@ -185,11 +191,11 @@ class Run:
             "failed_steps": self.failed_steps,
             "node_logs": self.node_logs,
         }
-        if self.request_id is not None:
+        if self.http_request_id is not None:
             # Same as as_dict. This endpoint already repeats run_id and state,
             # and a hub fetching logs should not have to fetch the run as well
             # to learn which of its submissions they belong to.
-            body["request_id"] = self.request_id
+            body["http_request_id"] = self.http_request_id
         return body
 
     def as_dict(self) -> dict:
@@ -202,11 +208,11 @@ class Run:
         is not one.
         """
         body = {"run_id": self.run_id, "state": self.state.value}
-        if self.request_id is not None:
+        if self.http_request_id is not None:
             # Present whenever a request asked for this run, which is every run
             # the route creates. Absent rather than null when there was none, to
             # match how error and outputs behave.
-            body["request_id"] = self.request_id
+            body["http_request_id"] = self.http_request_id
         if self.idempotency_key is not None:
             # So a caller holding a key can confirm the run it got back is the
             # one that key created, rather than taking it on trust.
@@ -247,9 +253,17 @@ class RunStore:
         self._max = MAX_RUNS if max_runs is None else max_runs
         if self._max < 1:
             raise ValueError("max_runs must be positive")
+        self.observer = None
+        """Called with a run after it changes. On a node, this is the mirror."""
+
+    def _notify(self, run):
+        # Outside the lock: an observer that writes to a database must not hold
+        # up every other run behind it.
+        if self.observer is not None and run is not None:
+            self.observer(run)
 
     def create(self, caller=None, authenticated_by=None,
-               request_id: str = None,
+               http_request_id: str = None,
                idempotency_key: str = None) -> Run:
         """Admit a run, or refuse because this key already admitted one.
 
@@ -280,7 +294,7 @@ class RunStore:
             # Eviction cannot take this key's run: the check above means the
             # key has none, so there is nothing here to protect from it.
             self._evict_if_needed()
-            run = Run(uuid.uuid4().hex, request_id=request_id)
+            run = Run(uuid.uuid4().hex, http_request_id=http_request_id)
             run.idempotency_key = idempotency_key
             # Set before the run is published into _runs, and inside the lock
             # that publishes it, so no reader can ever see a run whose caller is
@@ -292,6 +306,7 @@ class RunStore:
             self._runs[run.run_id] = run
             if idempotency_key is not None:
                 self._by_key[idempotency_key] = run.run_id
+        self._notify(run)
         return run
 
     @staticmethod
@@ -452,7 +467,8 @@ class RunStore:
                 run.outputs = outputs
             if error is not None:
                 run.error = error
-            return run
+        self._notify(run)
+        return run
 
     def attach(self, run_id: str, pgid: int) -> bool:
         """Record the group and report if cancellation arrived before it did."""
@@ -487,9 +503,10 @@ class RunStore:
             run = self._runs.get(run_id)
             if run is not None:
                 run.step_status = dict(step_status)
+        self._notify(run)
 
     def record_logs(self, run_id: str, stdout, stderr, steps,
-                    node_logs=None) -> None:
+                    node_logs=None, exit_code=None) -> None:
         """Keep bounded stream tails, node logs, and diagnostic blocks.
 
         The attribution arrives finished rather than being worked out here.
@@ -505,6 +522,9 @@ class RunStore:
             run.stderr = clamp(stderr)
             run.failed_steps = steps
             run.node_logs = node_logs or {}
+            if exit_code is not None:
+                run.exit_code = exit_code
+        self._notify(run)
 
     def detach(self, run_id: str) -> None:
         """Forget the process group, because it no longer exists.

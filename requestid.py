@@ -114,7 +114,7 @@ class RequestIdMiddleware:
         # Where a handler reads it from. scope["state"] is what request.state
         # is a view of, so a route can take it without this module being
         # imported there.
-        scope.setdefault("state", {})["request_id"] = request_id
+        scope.setdefault("state", {})["http_request_id"] = request_id
 
         async def tagged(message):
             if message["type"] == "http.response.start":

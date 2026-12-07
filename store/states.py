@@ -70,9 +70,9 @@ class Action(str, Enum):
 
 
 class Verdict(str, Enum):
+    """What a request got, stored once. A repeat of it is counted, not stored."""
     ACCEPTED = "accepted"
     REFUSED = "refused"
-    JOINED = "joined"
 
 
 class RefusalCode(str, Enum):
@@ -82,6 +82,7 @@ class RefusalCode(str, Enum):
     WRONG_NODE = "wrong_node"
     STUDY_NOT_APPROVED = "study_not_approved"
     WORKFLOW_NOT_APPROVED = "workflow_not_approved"
+    DATASET_NOT_IN_STUDY = "dataset_not_in_study"
     EXPIRED = "expired"
     REPLAY = "replay"
     CANNOT_DECRYPT = "cannot_decrypt"
@@ -106,10 +107,16 @@ EGRESS_ALLOWED = {
                                 EgressState.AWAITING_REVIEW},
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
-    EgressState.RELEASED: {EgressState.SENT},
+    # Withheld after a release when the files are no longer what was released.
+    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD},
     EgressState.WITHHELD: set(),
     EgressState.SENT: set(),
 }
+
+class MessageKind(str, Enum):
+    """What waits in the outbox for the coordinator."""
+    WITHHELD_RESULT = "withheld_result"
+
 
 EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD})
 """Where the retention clock starts. Before this, outputs are still needed."""
@@ -124,6 +131,10 @@ CANCELLABLE_RUN_STATES = frozenset({"QUEUED", "INITIALIZING", "RUNNING"})
 
 BUSY_RUN_STATES = frozenset({"INITIALIZING", "RUNNING", "CANCELING"})
 """A run holding a slot of BIOCHEF_MAX_CONCURRENT_RUNS."""
+
+FAILED_RUN_STATES = frozenset({"EXECUTOR_ERROR", "SYSTEM_ERROR"})
+"""A run that ended with an error. One of a request has nothing to send, so it does
+not wait for egress: its retention clock starts when it ends."""
 
 
 class BindingSource(str, Enum):

@@ -83,7 +83,9 @@ def client(monkeypatch):
             app.router.routes.append(route)
 
     # main.py's order, and the order matters: the body size limit is innermost,
-    # authentication next, the request id outermost. A separate test pins that
+    # authentication next, the request id outermost. CORS, which main.py adds
+    # only when origins are set, sits between authentication and the request id;
+    # tests/test_cors.py builds the stack with it. A separate test pins that
     # main.py really is in this order, so this fixture keeps describing it.
     app.add_middleware(bodylimit.BodySizeLimitMiddleware)
     app.add_middleware(auth.AuthenticationMiddleware, provider=provider)
@@ -159,7 +161,7 @@ def test_an_accepted_run_carries_the_id_back(client):
     )
     assert accepted.status_code == 202
     assert accepted.headers["x-request-id"] == SENT
-    assert accepted.json()["request_id"] == SENT, (
+    assert accepted.json()["http_request_id"] == SENT, (
         "in the body as well as the header: a hub whose response was lost in "
         "transit never learned the run_id, and polling is how it recovers"
     )
@@ -175,7 +177,7 @@ def test_the_run_still_carries_it_when_polled_later(client):
 
     polled = client.get(f"/runs/{run_id}",
                         headers={"Authorization": f"Bearer {TOKEN}"})
-    assert polled.json()["request_id"] == SENT, (
+    assert polled.json()["http_request_id"] == SENT, (
         "the run's own id, not the id of the request doing the polling"
     )
 
@@ -193,21 +195,40 @@ def test_the_logs_say_which_request_they_belong_to(client):
 
     logs = client.get(f"/runs/{run_id}/logs",
                       headers={"Authorization": f"Bearer {TOKEN}"})
-    assert logs.json()["request_id"] == SENT
+    assert logs.json()["http_request_id"] == SENT
 
 
 def test_both_views_of_a_run_agree_about_which_request_asked_for_it():
     """They are two shapes of the same record, so they cannot disagree."""
-    run = RunStore().create(request_id="hub-9")
-    assert run.as_dict()["request_id"] == run.logs_as_dict()["request_id"]
+    run = RunStore().create(http_request_id="hub-9")
+    assert run.as_dict()["http_request_id"] == run.logs_as_dict()["http_request_id"]
+
+
+def test_the_callers_id_never_reaches_the_node_request_field(client):
+    """request_id is the node request behind a run; on a node, a run that has one
+    keeps its directory until egress is decided. A caller's id must not land
+    there, or every run of POST /runs would be held, and a full store of held
+    runs refuses everything with 503."""
+    run_id = client.post(
+        "/runs",
+        data={"biochef_workflow": "not json"},
+        files=[("files", ("input-1-out", b"in", "application/octet-stream"))],
+        headers={"Authorization": f"Bearer {TOKEN}", "X-Request-Id": SENT},
+    ).json()["run_id"]
+    run = main.RUNS.get(run_id)
+    assert run.http_request_id == SENT
+    assert run.request_id is None
+
+    made = RunStore().create(http_request_id="hub-10")
+    assert made.http_request_id == "hub-10" and made.request_id is None
 
 
 def test_a_run_with_no_request_behind_it_omits_the_field():
     """Absent rather than null, matching how error and outputs behave."""
     run = RunStore().create()
-    assert "request_id" not in run.as_dict()
-    assert "request_id" not in run.logs_as_dict()
-    assert run.request_id is None
+    assert "http_request_id" not in run.as_dict()
+    assert "http_request_id" not in run.logs_as_dict()
+    assert run.http_request_id is None
 
 
 # --- what gets accepted, and what gets replaced -----------------------------
@@ -445,7 +466,7 @@ def test_it_is_the_outermost_layer():
     positions = {
         name: code.index(f"add_middleware({name}")
         for name in ("BodySizeLimitMiddleware", "AuthenticationMiddleware",
-                     "RequestIdMiddleware")
+                     "CORSMiddleware", "RequestIdMiddleware")
     }
     assert positions["RequestIdMiddleware"] == max(positions.values()), (
         f"RequestIdMiddleware must be added last; order is "
@@ -461,6 +482,6 @@ def test_a_handler_reads_the_validated_value_and_not_the_raw_header():
     """
     source = (REPO_ROOT / "main.py").read_text()
     # _admit_run reads it from the request's state, where the middleware put it.
-    assert 'state.get("request_id")' in source
+    assert 'state.get("http_request_id")' in source
     assert 'headers.get("x-request-id")' not in source.lower()
     assert 'headers["x-request-id"]' not in source.lower()
