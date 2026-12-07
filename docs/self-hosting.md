@@ -13,7 +13,7 @@ In BioChef nothing connects to an agent. The editor submits jobs to the coordina
 
 The coordinator's side of this is not built yet, so for now you call the agent directly, from the same machine (below).
 
-The agent will also have a frontend of its own: the agent page, where a node's data manager approves studies and workflows, follows runs and releases outputs. It is a separate process on its own port, reachable only inside the TRE, and it is not in this stack yet. It is a different thing from the editor, which researchers use.
+The agent also has a frontend of its own: the agent page (`python -m ui`), where a node's data manager approves studies and workflows, follows runs and releases outputs. It is a separate process on its own port, reachable only inside the TRE, and it is not in this stack. It is a different thing from the editor, which researchers use.
 
 ## This repository's stack
 
@@ -65,7 +65,7 @@ In `make up`, each silo runs this image. What it needs there:
 | Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the silo's synthetic data store |
 | Start order | The registry must answer before the agent starts: the agent logs in to it at start and exits if it cannot |
 | Who calls it | Only the silo's shell (`make shell`), until the agent polls the coordinator |
-| Agent page | Once it exists, it runs next to the agent on its own port, reachable from inside the silo only, never published |
+| Agent page | It runs next to the agent as a second process, on its own port or unix socket, reachable from inside the silo only, never published |
 | Steps | In the agent's own container for now; the container is the boundary on a laptop |
 
 The image runs as an unprivileged user (uid 10001), and `/app` is writable by it, because the agent writes uploads and tool bundles under its working directory.
