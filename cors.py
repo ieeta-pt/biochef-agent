@@ -51,9 +51,11 @@ def middleware_options(origins):
     return dict(
         allow_origins=origins,
         allow_methods=["GET", "HEAD", "POST"],
-        allow_headers=["Authorization", "Content-Type"],
+        # X-Request-Id both ways, so a page can number its requests and read the
+        # number of any answer, a refusal included (requestid.py).
+        allow_headers=["Authorization", "Content-Type", "X-Request-Id"],
         # Retry-After rides on the 503 at capacity; a page needs it to back off.
-        expose_headers=["Retry-After"],
+        expose_headers=["Retry-After", "X-Request-Id"],
         # Bearer travels in a header, not a cookie, so credentials mode is not
         # needed -- and leaving it off keeps cookies out of it entirely.
         allow_credentials=False,

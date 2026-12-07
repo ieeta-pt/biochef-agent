@@ -39,8 +39,10 @@ TOKEN = "a-shared-secret"
 
 
 def _app(origins):
-    """main's stack, in main's order: body limit, auth, then CORS outermost."""
+    """main's stack, in main's order: body limit, auth, CORS, then the request id
+    outermost."""
     import bodylimit
+    import requestid
 
     app = FastAPI()
     for route in main.app.routes:
@@ -52,6 +54,7 @@ def _app(origins):
     if origins:
         # The same options main uses, not a copy of them.
         app.add_middleware(CORSMiddleware, **middleware_options(origins))
+    app.add_middleware(requestid.RequestIdMiddleware)
     return TestClient(app)
 
 
@@ -147,6 +150,28 @@ def test_credentials_mode_stays_off():
     """Bearer travels in a header; cookies are kept out of it."""
     response = _preflight(_app([ALLOWED]), ALLOWED)
     assert "access-control-allow-credentials" not in response.headers
+
+
+def test_a_preflight_for_the_request_id_is_answered_and_numbered():
+    response = _app([ALLOWED]).options("/runs/x", headers={
+        "Origin": ALLOWED,
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization, x-request-id",
+    })
+    assert response.status_code == 200
+    assert "x-request-id" in response.headers["access-control-allow-headers"].lower()
+    assert response.headers["x-request-id"], "the request id layer is outside CORS"
+
+
+def test_a_refusal_carries_the_origin_and_the_id_and_exposes_both_headers():
+    response = _app([ALLOWED]).get("/runs/x", headers={"Origin": ALLOWED,
+                                                       "X-Request-Id": "page-1"})
+    assert response.status_code == 401
+    assert response.headers["access-control-allow-origin"] == ALLOWED
+    assert response.headers["x-request-id"] == "page-1"
+    exposed = {h.strip() for h in
+               response.headers["access-control-expose-headers"].lower().split(",")}
+    assert {"x-request-id", "retry-after"} <= exposed
 
 
 # --- wiring in main ----------------------------------------------------------
