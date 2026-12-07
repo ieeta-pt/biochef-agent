@@ -10,7 +10,7 @@ waiting for it.
 """
 
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, update
 from sqlmodel import select
@@ -18,12 +18,14 @@ from sqlmodel import select
 from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
                           IllegalTransition, NotFound, StaleList)
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
-                          NodeStatus, Request, RunSummary, Study, StudyVersion,
-                          WorkflowVersion)
+                          NodeStatus, OutgoingMessage, Request, RunSummary, Study,
+                          StudyVersion, WorkflowVersion)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
-                          EGRESS_ALLOWED, EGRESS_FINISHED, STUDY_ALLOWED,
+                          EGRESS_ALLOWED, EGRESS_FINISHED, FAILED_RUN_STATES,
+                          STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
-                          RefusalCode, VersionState, Verdict)
+                          Action, MessageKind, RefusalCode, SubjectType,
+                          VersionState, Verdict)
 
 
 SHORT_ID_LENGTH = 8
@@ -285,6 +287,44 @@ def withdraw_study_version(session, version_id, now=None):
     return version
 
 
+def studies_with_versions(session):
+    """Every study id with at least one version, oldest first."""
+    return list(session.exec(select(Study.id).order_by(Study.created_at, Study.id)))
+
+
+def restore_version(session, row, state, now=None):
+    """Put a version back where an undone decision found it.
+
+    Outside the state tables on purpose: those say what may happen next, and
+    this says that something did not happen after all. Only node/review.py calls
+    it, after checking that nothing has been built on the decision.
+    """
+    row.state = state.value
+    row.state_changed_at = now or utcnow()
+    session.flush()
+    return row
+
+
+def versions_replaced_at(session, version):
+    """The approved version this one superseded when it was approved, if any.
+
+    Older versions still pending are superseded at the same moment; the one that
+    was approved is told apart by the withdrawal written for it. A version that
+    was only ever pending has no decision at all.
+    """
+    for row in session.exec(select(StudyVersion).where(
+            StudyVersion.study_id == version.study_id,
+            StudyVersion.state == VersionState.SUPERSEDED.value,
+            StudyVersion.state_changed_at == version.state_changed_at)):
+        withdrawals = session.exec(select(func.count()).select_from(Decision).where(
+            Decision.subject_type == SubjectType.STUDY_VERSION.value,
+            Decision.subject_id == str(row.id),
+            Decision.action == Action.WITHDRAW.value)).one()
+        if withdrawals:
+            return row
+    return None
+
+
 # Workflow versions
 
 
@@ -383,6 +423,10 @@ def decisions_about(session, subject_type, subject_id):
         .order_by(Decision.at.desc(), Decision.id.desc())))
 
 
+def get_decision(session, decision_id):
+    return _get(session, Decision, decision_id)
+
+
 def unposted_decisions(session):
     """What the coordinator has not been told yet, oldest first."""
     return list(session.exec(
@@ -471,8 +515,7 @@ def get_request(session, request_id):
     return _get(session, Request, request_id)
 
 
-def set_verdict(session, request_id, verdict, *, failed_check=None,
-                joined_request_id=None, run_id=None):
+def set_verdict(session, request_id, verdict, *, failed_check=None, run_id=None):
     """Record the outcome of the checks, once.
 
     The combinations are refused here, so a screen never has to work out what a
@@ -483,26 +526,42 @@ def set_verdict(session, request_id, verdict, *, failed_check=None,
         raise Conflict(f"request {request_id} already has a verdict")
     if (verdict is Verdict.REFUSED) != (failed_check is not None):
         raise Conflict("a refusal needs a failed check, and only a refusal has one")
-    if (verdict is Verdict.JOINED) != (joined_request_id is not None):
-        raise Conflict("a joined request names the request it joined, and only "
-                       "a joined request does")
     if failed_check is not None:
         failed_check = RefusalCode(failed_check).value
     row.verdict = verdict.value
     row.failed_check = failed_check
-    row.joined_request_id = joined_request_id
     row.run_id = run_id
     return row
 
 
-def first_with_payload(session, payload_digest, *, excluding):
-    """The earliest checked request carrying this payload, for the replay check."""
-    return session.exec(
-        select(Request)
-        .where(Request.payload_digest == payload_digest,
-               Request.request_id != excluding,
-               Request.verdict.is_not(None))
-        .order_by(Request.received_at, Request.request_id)).first()
+def find_request(session, request_id):
+    """The request with this id, or None: how a repeat is told from a new one."""
+    return session.get(Request, request_id)
+
+
+def request_as_delivered(*, request_id, study_id, study_version, study_digest,
+                         workflow_digest, member, node, datasets, not_after,
+                         payload_digest, raw, now=None):
+    """A delivery as a Request, never added to the session.
+
+    A repeat is checked like a new request and must not replace the one stored,
+    so it is checked as this.
+    """
+    return Request(
+        request_id=request_id, study_id=study_id, study_version=study_version,
+        study_digest=study_digest, workflow_digest=workflow_digest, member=member,
+        node=node, datasets=datasets, not_after=not_after,
+        payload_digest=payload_digest, raw=raw, received_at=now or utcnow())
+
+
+def note_repeat(session, request_id, now=None):
+    """The same request delivered again. Its verdict does not change."""
+    row = get_request(session, request_id)
+    if row.verdict is None:
+        raise Conflict(f"request {request_id} has not been checked yet")
+    row.repeats += 1
+    row.last_repeat_at = now or utcnow()
+    return row
 
 
 def requests_since(session, since, verdicts=None):
@@ -524,6 +583,28 @@ def requests_of_study(session, study_id, *, limit=20, offset=0):
 def count_requests_of_study(session, study_id):
     return session.exec(select(func.count()).select_from(Request).where(
         Request.study_id == study_id)).one()
+
+
+def count_requests_of_workflow(session, study_id, study_version, digest):
+    return session.exec(select(func.count()).select_from(Request).where(
+        Request.study_id == study_id, Request.study_version == study_version,
+        Request.workflow_digest == digest)).one()
+
+
+def count_requests_run_under(session, study_id, study_version, digest=None):
+    """Requests already accepted under a version, or under a workflow."""
+    query = select(func.count()).select_from(Request).where(
+        Request.study_id == study_id, Request.study_version == study_version,
+        Request.verdict == Verdict.ACCEPTED.value)
+    if digest is not None:
+        query = query.where(Request.workflow_digest == digest)
+    return session.exec(query).one()
+
+
+def count_refused_since(session, since):
+    return session.exec(select(func.count()).select_from(Request).where(
+        Request.received_at >= since,
+        Request.verdict == Verdict.REFUSED.value)).one()
 
 
 # Runs
@@ -593,6 +674,101 @@ def set_egress_state(session, run_id, state, now=None, *, retain_seconds=None):
     return row
 
 
+def runs_in_egress_state(session, state):
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.egress_state == state.value)))
+
+
+def runs_not_finished(session):
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state.in_(("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")))))
+
+
+def runs_ready_for_egress(session):
+    """Finished runs of a request that no output rule has looked at yet."""
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state == "COMPLETE",
+        RunSummary.request_id.is_not(None),
+        RunSummary.workspace_path.is_not(None),
+        RunSummary.egress_state == EgressState.NOT_READY.value)))
+
+
+def failed_runs_without_clock(session):
+    """Runs of a request that ended with an error, kept and with no clock yet."""
+    return list(session.exec(select(RunSummary).where(
+        RunSummary.state.in_(FAILED_RUN_STATES),
+        RunSummary.request_id.is_not(None),
+        RunSummary.workspace_path.is_not(None),
+        RunSummary.retain_until.is_(None),
+        RunSummary.egress_state == EgressState.NOT_READY.value)))
+
+
+def start_clock_of_failed_run(session, run_id, now=None, *, retain_seconds):
+    """The retention clock of a request's run that ended with an error.
+
+    It has nothing to send, so it does not wait for egress: it is kept for the
+    usual time, counted from when it ended, as a run with no egress is. The first
+    clock stays.
+    """
+    row = get_run(session, run_id)
+    if (row.request_id is None or row.state not in FAILED_RUN_STATES
+            or row.egress_state != EgressState.NOT_READY.value):
+        raise Conflict(f"run {run_id} is not a request's run that ended with an error")
+    if row.retain_until is None:
+        start = row.ended_at or now or utcnow()
+        row.retain_until = start + timedelta(seconds=retain_seconds)
+    return row
+
+
+def reopen_review(session, run_id):
+    """Undo of a person's release or withholding, and the only way back."""
+    row = get_run(session, run_id)
+    row.egress_state = EgressState.AWAITING_REVIEW.value
+    row.retain_until = None
+    return row
+
+
+def add_message(session, run_id, kind, document, now=None):
+    """Keep a signed document for the coordinator. One of each kind per run."""
+    get_run(session, run_id)
+    row = OutgoingMessage(run_id=run_id, kind=MessageKind(kind).value,
+                          document=document, created_at=now or utcnow())
+    session.add(row)
+    session.flush()
+    return row
+
+
+def message_of(session, run_id, kind):
+    return session.exec(select(OutgoingMessage).where(
+        OutgoingMessage.run_id == run_id,
+        OutgoingMessage.kind == MessageKind(kind).value)).first()
+
+
+def unsent_messages(session):
+    """What is waiting for the coordinator, oldest first. Sending it is part 8."""
+    return list(session.exec(select(OutgoingMessage)
+                             .where(OutgoingMessage.sent_at.is_(None))
+                             .order_by(OutgoingMessage.created_at, OutgoingMessage.id)))
+
+
+def mark_message_sent(session, message_id, now=None):
+    row = _get(session, OutgoingMessage, message_id)
+    if row.sent_at is not None:
+        raise AlreadyPosted(f"message {message_id} was already sent")
+    row.sent_at = now or utcnow()
+    return row
+
+
+def delete_unsent_message(session, run_id, kind):
+    """Undo of what the message says. Refused once it has gone, in one statement."""
+    result = session.exec(delete(OutgoingMessage).where(
+        OutgoingMessage.run_id == run_id,
+        OutgoingMessage.kind == MessageKind(kind).value,
+        OutgoingMessage.sent_at.is_(None)))
+    if result.rowcount == 0 and message_of(session, run_id, kind) is not None:
+        raise AlreadyPosted(f"the {kind} message of {run_id} was already sent")
+
+
 def runs_with_workspaces(session):
     """What the API process needs to rebuild retention after a restart."""
     return list(session.exec(select(RunSummary).where(
@@ -616,14 +792,24 @@ def count_busy_runs(session):
 # Dataset bindings
 
 
+def open_versions(session):
+    """Study versions that still count: pending or approved, newest first."""
+    return list(session.exec(
+        select(StudyVersion)
+        .where(StudyVersion.state.in_([VersionState.PENDING.value,
+                                       VersionState.APPROVED.value]))
+        .order_by(StudyVersion.received_at.desc())))
+
+
+
 def bind_dataset(session, *, dataset_id, source, type, location, bound_by,
-                 now=None):
+                 visa_value=None, now=None):
     """Bind a dataset. The config file always wins over the page."""
     row = session.get(DatasetBinding, dataset_id)
     if row is None:
         row = DatasetBinding(dataset_id=dataset_id, source=source.value,
-                             type=type, location=location, bound_by=bound_by,
-                             bound_at=now or utcnow())
+                             type=type, location=location, visa_value=visa_value,
+                             bound_by=bound_by, bound_at=now or utcnow())
         session.add(row)
     elif (row.source == BindingSource.CONFIG.value
           and source is BindingSource.PAGE):
@@ -632,10 +818,16 @@ def bind_dataset(session, *, dataset_id, source, type, location, bound_by,
         row.source = source.value
         row.type = type
         row.location = location
+        row.visa_value = visa_value
         row.bound_by = bound_by
         row.bound_at = now or utcnow()
     session.flush()
     return row
+
+
+def drop_config_binding(session, dataset_id):
+    """Only the config sync does this: page rows go through unbind_dataset."""
+    session.delete(_get(session, DatasetBinding, dataset_id))
 
 
 def unbind_dataset(session, dataset_id):
@@ -662,11 +854,18 @@ def latest_federation_list(session):
                         .order_by(FederationList.version.desc())).first()
 
 
-def store_federation_list(session, *, version, raw, signature, nodes, now=None):
+def site_list_expired(session, now):
+    """Whether the newest site list has expired. False when there is none yet."""
+    latest = latest_federation_list(session)
+    return latest is not None and latest.expires_at <= now
+
+
+def store_federation_list(session, *, version, raw, signature, nodes, expires_at,
+                          now=None):
     """Keep a signed site list, refusing one older than the newest stored.
 
     Going backwards is how a removed node would come back. Verifying the
-    signature is the caller's job; this only keeps what passed.
+    signature and the expiry is the caller's job; this only keeps what passed.
     """
     latest = latest_federation_list(session)
     if latest is not None:
@@ -678,7 +877,8 @@ def store_federation_list(session, *, version, raw, signature, nodes, now=None):
                 raise Conflict(f"site list v{version} differs from the one stored")
             return latest
     row = FederationList(version=version, raw=raw, signature=signature,
-                         nodes=nodes, received_at=now or utcnow())
+                         nodes=nodes, expires_at=expires_at,
+                         received_at=now or utcnow())
     session.add(row)
     session.flush()
     return row

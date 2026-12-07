@@ -363,16 +363,25 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_LOCAL_ROOT` | | the only directory `localpath` may read from |
 | `BIOCHEF_RUN_ROOT` | the system temp directory | where a run's private directory is created |
 | `BIOCHEF_RUN_TIMEOUT` | `900` | seconds before a run's whole process group is killed |
+| `BIOCHEF_PROFILE` | *(unset)* | a named starting point: `dev`, `server` or `tre` |
 | `BIOCHEF_AUDIT_LOG` | *(unset)* | path to an append-only JSONL audit trail; unset writes none. Required by the [UI](#the-page-for-a-nodes-data-manager) |
 | `BIOCHEF_DB_URL` | `sqlite:////var/lib/biochef/agent.db` | the node's database, see [The node's store](#the-nodes-store) |
 | `BIOCHEF_NODE_SIGNING_KEY` | | path of the node's Ed25519 private key, see [The node's keys](#the-nodes-keys) |
 | `BIOCHEF_NODE_ENCRYPTION_KEY` | | path of the node's X25519 private key |
 | `BIOCHEF_NODE_NAME` | | this node's name, required by the UI |
+| `BIOCHEF_FEDERATION_KEY` | | path of the PEM public key that signs the site list |
+| `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; three intervals with no success shows it as offline |
+| `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
+| `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
+| `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
+| `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens |
+| `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those tokens |
 | `BIOCHEF_UI_HOST` | `127.0.0.1` | interface the UI binds to |
 | `BIOCHEF_UI_PORT` | `8081` | UI port |
 | `BIOCHEF_UI_IDENTITY` | | `header` or `dev`, no default, see [The page for a node's data manager](#the-page-for-a-nodes-data-manager) |
 | `BIOCHEF_UI_IDENTITY_HEADER` | | header carrying the user name, required with `header` |
-| `BIOCHEF_UI_TRUSTED_PROXIES` | | comma separated CIDRs allowed to set that header, required with `header` |
+| `BIOCHEF_UI_TRUSTED_PROXIES` | | comma separated CIDRs allowed to set that header, required with `header` unless `BIOCHEF_UI_SOCKET` is set |
+| `BIOCHEF_UI_SOCKET` | | unix socket the UI listens on instead of `BIOCHEF_UI_HOST` and `BIOCHEF_UI_PORT`, `header` only; whoever can open it is the proxy |
 | `BIOCHEF_UI_DEV_USER` | | fixed user, required with `dev` |
 | `BIOCHEF_POLICY_ENGINE_URL` | | where "Open Policy Engine" points; unset hides the link |
 | `BIOCHEF_KEEP_WORKSPACE` | `false` | leave a run's directory behind, for debugging |
@@ -385,6 +394,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_AGENT_VERSION` | *(unset)* | what this deployment reports as its version at `/capacity`; `null` when unset |
 | `BIOCHEF_AUTH` | `none` | who may call it: `none` or `bearer` |
 | `BIOCHEF_AUTH_TOKEN` | | the shared token, required when `BIOCHEF_AUTH=bearer` |
+| `BIOCHEF_CORS_ORIGINS` | *(unset)* | browser origins allowed to call the agent, comma separated; unset sends no CORS headers |
 | `BIOCHEF_PASSPORT_ISSUER` | *(unset)* | the issuer whose passports are accepted, when `BIOCHEF_AUTH=passport` |
 | `BIOCHEF_PASSPORT_AUDIENCE` | *(required)* | the audience a passport must name; `any` to accept tokens minted for other services |
 | `BIOCHEF_PASSPORT_JWKS_URL` | *(discovered)* | override the issuer's published key set URL |
@@ -392,10 +402,16 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_PASSPORT_VISA_ISSUERS` | *(unset)* | comma-separated issuers whose visas count |
 | `BIOCHEF_PASSPORT_REQUIRE_VISA` | *(unset)* | a visa type a caller must hold to be let in |
 | `BIOCHEF_PASSPORT_REQUIRE_VISA_VALUE` | *(unset)* | the exact value that visa must carry |
-| `BIOCHEF_RUNNER` | `subprocess` | how a workflow executes: `subprocess` or `apptainer` |
+| `BIOCHEF_PASSPORT_VISA_MAX_AGE` | *(unset)* | on a node, the oldest visa accepted for a request, in seconds from its `asserted` time; required there, no default |
+| `BIOCHEF_RUNNER` | `subprocess` | how a workflow executes: `subprocess`, `apptainer` or `podman` |
+| `BIOCHEF_PODMAN_MODE` | | `rootless` or `rootful`, required with `podman`, see [Running it](#running-it) |
+| `BIOCHEF_PODMAN_SELINUX` | | `disable` or `keep`, required with rootless `podman` |
+| `BIOCHEF_STEP_PIDS` | | the most processes a step may have, required with rootless `podman` |
+| `BIOCHEF_STEP_MEMORY` | | the most memory a step may use, such as `4g`, with no swap past it, required with rootless `podman` |
+| `BIOCHEF_PODMAN_HELPER` | | the absolute path of the installed `podman-step-root`, required with rootful `podman` |
 | `BIOCHEF_CONTAINER_IMAGE` | `docker://debian:stable-slim` | image each step runs in, under the `apptainer` runner |
 | `BIOCHEF_APPTAINER_CACHE` | `apptainer-cache` | where pulled container images are kept between runs |
-| `BIOCHEF_APPTAINER_ARGS` | `--contain --cleanenv` | extra flags for apptainer itself |
+| `BIOCHEF_APPTAINER_ARGS` | `--contain --cleanenv --net --network none` | extra flags for apptainer itself |
 | `BIOCHEF_TOOL_CATALOG` | `required` | `required` or `off`: whether every tool is resolved through the signed catalog |
 | `BIOCHEF_CATALOG_PUBLIC_JWK` | *(the web app's key)* | the catalog's EC P-256 public key, as JSON, for a registry with its own catalog key |
 | `BIOCHEF_CATALOG_PACKAGE` | `biochef-plugins-index` | the repository the catalog is published under |
@@ -412,6 +428,19 @@ not identity -- every holder is the same caller -- but it is the difference
 between an open endpoint and a closed one. Selecting `bearer` without a token
 stops the service from starting rather than letting it run with a token nobody
 has to guess.
+
+`BIOCHEF_CORS_ORIGINS` lets a page on another origin — the editor — read the
+agent's responses. It is unset by default, which sends no CORS headers. Name
+each origin exactly as a browser sends it, `scheme://host[:port]` with no path
+or trailing slash; `*` and anything else that is not an origin stop the service
+from starting. Without it, a browser calling `/convert` still sends the request
+and the agent still runs the workflow — only the response is withheld from the
+page. CORS is not access control: a request from an unlisted origin is still
+served, the browser only hides the reply. Who may run anything is decided by
+`BIOCHEF_AUTH`.
+Set `BIOCHEF_CORS_ORIGINS` only for the standalone stack, where the editor
+calls a local agent itself. A node in a TRE leaves it empty: there the editor
+talks only to the coordinator, never to an agent.
 
 **The audit trail records a caller only when the provider says its return names
 one.** Every provider has to declare that, and one that does not stops the
@@ -448,6 +477,98 @@ symlink inside it pointing outward is refused too.
 The root and its parent directories must not be modifiable by untrusted users
 or tools: validation and opening are separate operations. This provider does
 not enforce filesystem permissions or prevent changes between those operations.
+
+## Profiles
+
+There are more settings here than anyone configures correctly from scratch, and
+the two that decide how exposed a run is both default to the unguarded option.
+`BIOCHEF_PROFILE` names a starting point:
+
+| profile | for | authentication | tools run | tool signatures |
+|---|---|---|---|---|
+| `dev` | a laptop | none | on the host | not checked (the default) |
+| `server` | somewhere other people can reach | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default | `strict` |
+| `tre` | a trusted research environment | bearer token | in a container, with `BIOCHEF_APPTAINER_ARGS` at its default | `strict` |
+
+A profile sets **defaults**. Anything already in the environment — including
+anything in `.env` — wins, because a configuration system that silently discards
+what an operator explicitly set is worse than one that makes them set more.
+
+A profile covers the agent's API process only. The data manager's page
+(`python -m ui`) reads its own settings and ignores `BIOCHEF_PROFILE`.
+
+That means a profile can be undone by a stray variable, so startup prints what
+actually took effect and names every setting the profile did not get to decide:
+
+```
+Profile 'tre':
+  BIOCHEF_KEEP_WORKSPACE=false
+  BIOCHEF_RUNNER=apptainer
+  BIOCHEF_SIGNING_MODE=strict
+  REGISTRY_INSECURE=false
+  BIOCHEF_AUTH=none   (profile asks for bearer; the environment already set this and wins)
+  which means:
+    - this service will answer anybody who can reach it
+  egress is expected to be restricted to, from the settings that took effect:
+    - the OCI registry registry.biochef.app, for tool bundles and the signed catalog
+    - Sigstore, which cosign and slsa-verifier may reach for its trust root and transparency log when they check a keyless signature
+  which this service states and does NOT enforce.
+```
+
+Selecting `tre` and having authentication off is something you might genuinely
+want and something you might do by accident. Those are indistinguishable unless
+startup says so.
+
+The **which means** lines are the point. `BIOCHEF_AUTH=none` only repeats the
+value you already typed; what you need to know is that it means this service
+answers anybody. Those lines are read from what actually took effect, not from
+what the profile asked for — so the example above says the service is open even
+though it says `tre` two lines earlier, which is exactly the situation worth
+seeing.
+
+`strict` signing fails closed: without cosign, slsa-verifier or a policy that
+loads, every tool is refused. So startup says what is missing before the first
+run finds out:
+
+```
+  BIOCHEF_SIGNING_MODE=strict is missing what it needs, so every tool will be refused:
+    - cosign cannot be found (BIOCHEF_COSIGN)
+    - slsa-verifier cannot be found (BIOCHEF_SLSA_VERIFIER)
+    - BIOCHEF_SIGNING_POLICY is not set, and verification cannot be done without the identities to verify against
+```
+
+### `server` and `tre` are currently identical
+
+Not an oversight. Both run only bundles with a signature the policy accepts, and
+with the settings this service has today there is nothing further to tighten for
+a TRE; what distinguishes it is the egress statement below, which nothing here
+enforces. A test asserts `tre` is never *weaker* than
+`server`, because the tempting way to differentiate them later is to relax
+something in `server`.
+
+An unrecognised profile name refuses to start rather than falling back to a
+default nobody chose.
+
+### What `tre` does not do
+
+`tre` states the egress it expects and **does not enforce it**. The list is read
+from the settings that took effect and names only what this build contacts:
+
+- the registry named by `REGISTRY_URL`, for tool bundles and the signed catalog;
+- with `BIOCHEF_AUTH=passport`, the passport issuer (and `BIOCHEF_PASSPORT_JWKS_URL`
+  or `BIOCHEF_PASSPORT_USERINFO_URL` if set) and each issuer in
+  `BIOCHEF_PASSPORT_VISA_ISSUERS`;
+- while signatures are checked (`strict` or `warn`), Sigstore: as cosign is called
+  today, checking a keyless signature may reach its trust root and transparency
+  log, so a TRE that blocks Sigstore has every tool refused under `strict`.
+
+The coordinator joins the list when the agent has a client for it. Enforcement
+at this stage is an external proxy, a systemd unit or a network policy. The
+profile exists so whatever does enforce it has a written list to be checked
+against; a Python dictionary does not constrain outbound traffic, and
+documentation implying otherwise would be the dangerous kind.
+
+## The settings that decide isolation
 
 Three more decide how isolated a run is, and are worth reading twice before
 changing.
@@ -509,7 +630,43 @@ not, and base-image security updates never arrive. A digest —
 which is the only way that cache invalidates. Deleting `apptainer-cache/` forces
 a re-pull in the meantime.
 
-`BIOCHEF_APPTAINER_ARGS` defaults to `--contain --cleanenv`. Without `--contain`, apptainer binds the host's `/tmp` into the container, and that is where a run's directory lives unless `BIOCHEF_RUN_ROOT` says otherwise. Without it, a containerised tool is walled off from `/usr` and `/etc` while still able to read **every other run's data**. Without `--cleanenv`, the tool process also inherits the Agent's environment. Emptying this variable turns both protections off deliberately.
+`BIOCHEF_RUNNER=podman` runs each step with podman instead, through the `podman-step` script, which Snakemake uses as the shell for its rules. It needs a `docker://` image. Its steps have `--network=none`, a fixed choice with no setting, no capabilities, `no-new-privileges`, a read-only root filesystem with a fresh `/tmp`, limits on processes and memory with no swap past the memory limit, and only the run's workspace mounted. A container that a killed run leaves behind is removed afterwards. The agent refuses to start as root with this runner.
+
+`BIOCHEF_PODMAN_MODE` must be set, with no default:
+
+- `rootless` runs podman as the agent's user, and each step keeps that user. `BIOCHEF_PODMAN_SELINUX`, `BIOCHEF_STEP_PIDS` and `BIOCHEF_STEP_MEMORY` are required.
+- `rootful` is for a host where podman runs as root, such as Debian 11's podman 3.0.1. Under root, `--userns=keep-id` does not keep the agent's user: it becomes the host's user namespace with uid 0, so a step would run as root on the host. The agent still does not run as root. It calls `podman-step-root` through one sudo rule, and each step runs as a dedicated user, never root and never the agent's own.
+
+For `rootful`:
+
+1. Make a group for the steps and put the agent's user in it, and pick a user id for the steps that is neither root nor the agent's. It needs no account.
+2. Install `podman-step-root` owned by root, in a directory owned by root, neither writable by anyone else:
+   `install -o root -g root -m 0755 podman-step-root /usr/local/libexec/biochef-agent/podman-step-root`
+3. Write `/etc/biochef-agent/podman-step.conf`, owned by root and writable only by root, in a directory that is too. The path is fixed in the script. Every key is required, and an unknown or repeated one stops it:
+
+   ```
+   RUN_ROOT=/var/lib/biochef/runs
+   STEP_UID=1601
+   STEP_GID=1600
+   IMAGE=docker://debian:stable-slim
+   PIDS=256
+   MEMORY=4g
+   SELINUX=disable
+   ```
+
+   `RUN_ROOT` must be the agent's `BIOCHEF_RUN_ROOT`, a directory the agent owns, and `IMAGE` its `BIOCHEF_CONTAINER_IMAGE`. Under rootful podman this file decides the user, the image, the limits and SELinux. The agent reads it to check that its own settings agree and refuses to start if they do not, so leave `BIOCHEF_PODMAN_SELINUX`, `BIOCHEF_STEP_PIDS` and `BIOCHEF_STEP_MEMORY` unset or equal to it.
+4. Allow the agent's user exactly that script, and nothing else, in sudoers, then set `BIOCHEF_PODMAN_HELPER` to the same path:
+   `biochef ALL=(root) NOPASSWD: /usr/local/libexec/biochef-agent/podman-step-root`
+5. Install `catatonit` if the distribution has it only as a recommendation of podman, as Debian 11 does: the steps run with `--init`.
+
+The script runs a workspace only if it is a directory directly under `RUN_ROOT`, named by no symlink, owned by the agent's user and in the steps' group. Before a run, the agent puts the workspace in that group and gives the group the owner's permissions. Snakemake and the steps then run with umask `007`, so what they write stays readable by the agent and by nobody else. After a run, the script removes the run's containers and gives everything in the workspace back to the agent's user, whatever modes a step left, so the agent can delete it. CI sets this up in a Debian 11 container with its podman 3.0.1 and checks it for real: the sudo rule, the script's refusals, and from inside a step the user, the read-only root, the limits, a memory overrun, the network and another run's directory (`ci/podman-rootful.sh`).
+
+`BIOCHEF_PODMAN_SELINUX`, or `SELINUX` under rootful, must be set, because the right value depends on the host:
+
+- `disable` runs each step with `--security-opt=label=disable`: no SELinux separation for the container, and the workspace mount works without relabelling anything. The other confinements stay: no network, no capabilities, `no-new-privileges`, the read-only root, the limits, the step's user and only the run's workspace mounted.
+- `keep` leaves podman's SELinux labelling on, so a step runs confined as `container_t`. The workspace is not relabelled, so on a host with SELinux enforcing, the directory runs are made in (`BIOCHEF_RUN_ROOT`) has to carry a label containers may use, such as `container_file_t`, or every step fails with permission denied. On a host without SELinux it changes nothing.
+
+`BIOCHEF_APPTAINER_ARGS` defaults to `--contain --cleanenv --net --network none`. The last two give each step a network namespace with only loopback in it, so a tool cannot send data anywhere. On a host where apptainer refuses them the run fails, because carrying on with the network would be the worse outcome. Without `--contain`, apptainer binds the host's `/tmp` into the container, and that is where a run's directory lives unless `BIOCHEF_RUN_ROOT` says otherwise. Without it, a containerised tool is walled off from `/usr` and `/etc` while still able to read **every other run's data**. Without `--cleanenv`, the tool process also inherits the Agent's environment. Emptying this variable turns both protections off deliberately.
 
 ## The audit trail
 
@@ -675,12 +832,14 @@ It prints both public fingerprints, for registering the node, and refuses to rep
 
 ## The page for a node's data manager
 
-A second process, on its own port, for the people who run a node inside a TRE. It shares the database and the audit trail with the API and nothing else: it never mounts the API's routes, and the API never serves it. So far this is the shell: the sidebar, identity, CSRF protection and five empty screens.
+A second process, on its own port, for the people who run a node inside a TRE. It shares the database and the audit trail with the API and nothing else: it never mounts the API's routes, and the API never serves it. So far it has the Inbox, Studies and the workflow screens, where study and workflow versions are approved, refused, withdrawn and undone. Requests, Datasets and Node are still empty.
 
 ```sh
 ./run-ui.sh          # uses the settings in the environment or .env
-./run-ui.sh --dev    # a fixed user on 127.0.0.1, marked in red on every page
+./run-ui.sh --dev    # a seeded database and a fixed user on 127.0.0.1, marked in red on every page
 ```
+
+`--dev` keeps its database, keys and audit trail in `~/.cache/biochef-agent-dev`. Its seed is invented data, and its Policy Engine is a fake that the page labels as one. Delete that directory for a fresh seed.
 
 It needs Python 3.11 to 3.14, like `run.sh`, and refuses to start on any other.
 
@@ -692,13 +851,66 @@ The agent has no accounts. The TRE decides who may open the page, and `BIOCHEF_U
 In `header` mode:
 
 - The proxy has to set the header itself, replacing any value the browser sent. If it passes one through or appends to it, the browser names the user.
-- Every process that can connect from a trusted address can name any user. If you trust `127.0.0.1`, that includes every local process and every workflow step: `subprocess` runs steps on this host, and `apptainer` with the default `BIOCHEF_APPTAINER_ARGS` shares its network. Prefer a proxy on its own address.
+- Every process that can connect from a trusted address can name any user. If you trust `127.0.0.1`, that includes every local process and every workflow step: `subprocess` runs steps on this host, and `apptainer` with the default `BIOCHEF_APPTAINER_ARGS` shares its network. Prefer a proxy on its own address, or a unix socket.
+- With `BIOCHEF_UI_SOCKET=/run/biochef-ui/ui.sock`, the page listens on that socket instead of a port, and whoever can open it is the proxy. Leave `BIOCHEF_UI_TRUSTED_PROXIES`, `BIOCHEF_UI_HOST` and `BIOCHEF_UI_PORT` unset; the page refuses to start with any of them. uvicorn makes the socket writable by every user, so its directory is what keeps them out: make it `0750`, owned by the user the page runs as, with the proxy's group. The page refuses to start if every user can enter it, if its group can write to it, or if another user owns it. In nginx, `proxy_pass http://unix:/run/biochef-ui/ui.sock;`. This keeps out other users, and steps that cannot see the directory. `subprocess` steps run as the agent's user, so to keep them out as well, run the page as a user of its own.
 - The browser has to reach the proxy over https. The CSRF cookie is `__Host-` and `Secure`, so over plain http the browser drops it, and every change on the page is refused with 403. Only `localhost` is exempt.
 - Publish the page at the root of its own host, for example `https://agent.tre.example/`, not under a path such as `/agent/`. The pages link to `/ui/...`, and the cookie needs `Path=/`.
 
-The page refuses to start without `BIOCHEF_AUDIT_LOG`, because every decision made there has to reach the trail. `run-ui.sh` starts `python -m ui`, which keeps uvicorn's proxy headers off. If you run `uvicorn ui.app:app` yourself, pass `--no-proxy-headers`. Otherwise uvicorn takes the client address from `X-Forwarded-For` for any connection from 127.0.0.1, so any local process can pose as a trusted proxy and name any user.
+The page refuses to start without `BIOCHEF_AUDIT_LOG`, because every decision made there has to reach the trail, and without the node's signing key or a migrated database. `run-ui.sh` starts `python -m ui`, which keeps uvicorn's proxy headers off, and it is the only way to start the page. There is no `ui.app:app` for `uvicorn` to import, because uvicorn started that way takes the client address from `X-Forwarded-For` for any connection from 127.0.0.1, and then any local process could pose as a trusted proxy and name any user.
 
 Everything the page loads is served by the agent: htmx, the fonts and the stylesheet are in `ui/static/`, and `ui/static.sha256` records the vendored files. `ui/static/app.css` is built and committed, so nothing else is needed at runtime. After changing a template or `ui/tailwind/input.css`, run `make css`, which downloads the pinned Tailwind CLI, checks it against `ui/tailwind/SHA256SUMS` and rebuilds the file. CI fails if the committed file differs.
+
+## The site list
+
+`node/federation.py` keeps the site list, the list of nodes in the federation, only with a valid signature from `BIOCHEF_FEDERATION_KEY`, and refuses a version older than the newest one held, because going backwards is how a removed node comes back. A list carries an expiry, and one already past it is refused. While the list held has expired, a request delivered to the node is kept unchecked, audited as `node.request.held`, and checked on the first delivery after a current list arrives, and the Node screen shows "Expired since" in place of "Up to date". Otherwise a node that stopped receiving lists would keep trusting the last one, including a node removed or a key replaced since. Nothing receives a list yet: the coordinator client does that. The format is an assumption until the coordinator defines it, and the module says which one.
+
+## The Node screen
+
+The Node screen shows the keys' fingerprints, the site list, the coordinator, the runner and the settings, all read only, and the newest 50 events of the audit trail. "Export" downloads the whole trail. The page process reads the file itself, and the API still has no route to it.
+
+A decision's audit event is written before its transaction commits, so a commit that fails leaves an event for a decision that does not exist. The screen crosses the trail with the `decision` table and lists any such event. Nothing repairs the trail. An event is matched on its decision id, subject, action and user, and one followed by an undo is accounted for.
+
+## Egress
+
+A node sets `BIOCHEF_EGRESS_MODE` to `airlock` or `manual`. That also turns on the mirror: the API process copies each run into `run_summary`, carries out cancellations asked for on the page, and rebuilds retained workspaces after a restart, because the database is the only channel between the two processes. A plain agent leaves it unset and needs no database.
+
+Output rules judge every file first, and a file held back never leaves in either mode. Then the TRE's airlock decides, or a data manager releases or withholds on the Run screen with a signed decision. A released run is encrypted for the member who submitted the request (`result_recipients: submitter`, the only value for now), signed with the node key and posted. A withheld one gets a signed notice with no files, made when it is withheld and kept until the coordinator can be told.
+
+The retention clock of `BIOCHEF_KEEP_OUTPUTS` starts at `sent` or `withheld`, not when the run ends. A run waiting for egress is never evicted, and when such runs fill `BIOCHEF_MAX_RETAINED_RUNS` a new run gets 503.
+
+The Policy Engine, the airlock and the coordinator's result endpoint are protocols in `node/` with fakes. Until the Policy Engine is connected, the agent checks `types` and `max_bytes` itself, from each file's name and size, and marks `min_count` and `aggregates_only` as not verified on every file that passes. A data manager releasing such a run ticks an explicit confirmation, and the signed decision names the rules that were not verified; in airlock mode the airlock receives the same marking. Without an airlock, an airlock node's runs wait: nothing skips that stage.
+
+## Requests
+
+A request is checked in the eleven steps of the specification (section 6.3), and the first failure stops the rest. Every verdict writes an audit event, and a refusal is also a signed decision. A repeat is the same `request_id`, which the member signs: delivered again, it joins the run of an accepted request and gets the same refusal as a refused one, and only a count is kept. A new `request_id` is a new request even with the same payload, and the same `request_id` on a different signed request is refused as `replay`. Check 6 comes first, so a request_id is held to this until its `not_after`. Every dataset a request names has to be in its study version (check 5): a member of two studies holds visas for the datasets of both, and a request under one study must not read the other's. Visas are checked on every request (check 10), so the node needs all three of these: `BIOCHEF_PASSPORT_REQUIRE_VISA` names the visa type required for each dataset, `BIOCHEF_PASSPORT_VISA_ISSUERS` the issuers trusted to sign one, and `BIOCHEF_PASSPORT_VISA_MAX_AGE` the oldest visa accepted, in seconds from its `asserted` time, with no default because the age is the data access committee's to set. The visa's value must be exactly the `visa_value` of the dataset's binding, and the visa must belong to the member: its subject is the member's LS AAI id, or a LinkedIdentities visa of the member, from a trusted issuer and within the age, names its subject and issuer. A binding with no `visa_value` matches no visa. The UI refuses to start without `BIOCHEF_PASSPORT_REQUIRE_VISA`.
+
+The payload is decrypted with `pyrage`, and an accepted payload is kept in memory only.
+
+The coordinator's agent API does not exist yet, so `node/verify.py` lists three details of the format that are assumptions until it does.
+
+## Dataset bindings
+
+A study names datasets by id, and a binding says which folder under `BIOCHEF_LOCAL_ROOT` holds one. Both ways of binding need `localpath` in `BIOCHEF_DATA_SOURCES` and an existing `BIOCHEF_LOCAL_ROOT`.
+
+```yaml
+# BIOCHEF_DATASET_BINDINGS_FILE
+EGAD00001009912:
+  type: localpath
+  location: cardio/2019_2024/
+  visa_value: https://dac.example.org/datasets/EGAD00001009912
+```
+
+`visa_value` is the exact value the data access committee issues in a visa for this dataset, usually a URL. A request is compared with it and with nothing else, so a dataset with no `visa_value` refuses every request as `visa_missing`, and the Datasets page says so.
+
+The file is read when the page starts. Its bindings are locked on the page, and it wins over anything bound there: a page binding it replaces gets a signed `unbind`, and the page reports it. With `BIOCHEF_DATASET_BINDINGS_FROM_UI=true` a data manager can bind, edit and remove the others, each as a signed decision. Anything that resolves outside the root is refused, with the same check `localpath` applies to a run's inputs.
+
+A binding names a folder and a run reads files: `node/datasets.file_in_binding` turns a file named relative to the dataset into a `localpath` path, and refuses anything that leaves the dataset's own folder.
+
+## Member identity
+
+A study version lists each member's keys next to an LS Login ID token. `node/identity.py` checks the token: signed by LS Login, through the keys at `BIOCHEF_LS_LOGIN_ISSUER`, made for `BIOCHEF_EDITOR_CLIENT_ID` (its `aud`, and its `azp` when it has one or names several audiences), unexpired, and with a `sub` equal to the member's `ls_aai_id`. A member's name comes only from the `name` claim of a token that passed; the editor asks for the scope `openid profile` so that the token carries it.
+
+The token's nonce ties it to the member's keys. The agent builds the object `{"v": "biochef.member-keys.v1", "result_key": ..., "signing_key": ...}` from the keys the study version lists, serializes it with RFC 8785, and the nonce must be exactly the SHA-256 of those bytes in base64url without padding. `signing_key` is the public JWK with only `crv`, `kty`, `x` and `y`, the coordinates as 43 characters of base64url with their leading zeros, and `result_key` is the age recipient in lowercase. Keys in any other form are refused, not normalised. A member whose nonce does not match counts as not verified, with that reason shown on the page, and leaves no name. The test vector is in `tests/test_node_identity.py`.
 
 ## Before deploying this
 
