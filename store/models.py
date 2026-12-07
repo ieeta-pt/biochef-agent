@@ -24,7 +24,8 @@ from sqlmodel import Field, Session, SQLModel
 from store.errors import ImmutableField
 from store.types import UtcDateTime
 from store.states import (RUN_STATES, Action, BindingSource, EgressState,
-                          ResultRecipients, RefusalCode, SubjectType,
+                          MessageKind, RefusalCode, ResultRecipients,
+                          SubjectType,
                           VersionState, Verdict)
 
 # Named constraints, because SQLite can only alter a table by rebuilding it and
@@ -172,14 +173,11 @@ class Request(SQLModel, table=True):
     __table_args__ = (
         _one_of("verdict", Verdict),
         _one_of("failed_check", RefusalCode),
-        # The pairs repo.set_verdict refuses, refused here too: a refusal and
-        # only a refusal names a check, a join and only a join names a request.
+        # What repo.set_verdict refuses, refused here too: a refusal and only a
+        # refusal names a check.
         CheckConstraint("(COALESCE(verdict, '') = 'refused') = (failed_check IS NOT NULL)",
                         name="refusal_names_a_check"),
-        CheckConstraint("(COALESCE(verdict, '') = 'joined') = (joined_request_id IS NOT NULL)",
-                        name="join_names_a_request"),
         Index("request_received", "received_at"),
-        Index("request_payload", "payload_digest"),
     )
 
     request_id: str = Field(primary_key=True)
@@ -198,9 +196,11 @@ class Request(SQLModel, table=True):
     received_at: datetime = _moment(nullable=False)
     verdict: Optional[str] = None
     failed_check: Optional[str] = None
-    joined_request_id: Optional[str] = Field(default=None,
-                                             foreign_key="request.request_id")
     run_id: Optional[str] = None
+    # The same request_id delivered again: it joins the run or repeats the refusal
+    # (section 6.3, check 6), and only the count and the last time are kept.
+    repeats: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    last_repeat_at: Optional[datetime] = _moment(nullable=True)
 
 
 class RunSummary(SQLModel, table=True):
@@ -237,8 +237,30 @@ class DatasetBinding(SQLModel, table=True):
     source: str
     type: str
     location: str
+    # The value the data access committee puts in a visa for this dataset, usually
+    # a URL. A dataset id is this node's name for the data, and visas do not use it.
+    visa_value: Optional[str] = None
     bound_by: str
     bound_at: datetime = _moment(nullable=False)
+
+
+class OutgoingMessage(SQLModel, table=True):
+    """A signed document for the coordinator, kept until something sends it.
+
+    Signed when the decision is made, so what goes out is what was decided then,
+    whenever the sending happens.
+    """
+
+    __tablename__ = "outgoing_message"
+    __table_args__ = (_one_of("kind", MessageKind),
+                      UniqueConstraint("run_id", "kind", name="one_message_per_kind"))
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(foreign_key="run_summary.run_id")
+    kind: str
+    document: bytes = _raw()
+    created_at: datetime = _moment(nullable=False)
+    sent_at: Optional[datetime] = _moment(nullable=True)
 
 
 class FederationList(SQLModel, table=True):
@@ -248,6 +270,7 @@ class FederationList(SQLModel, table=True):
     raw: bytes = _raw()
     signature: str = Field(sa_column=Column(Text, nullable=False))
     nodes: List[Any] = _json()
+    expires_at: datetime = _moment(nullable=False)
     received_at: datetime = _moment(nullable=False)
 
 
@@ -270,10 +293,11 @@ IMMUTABLE = {
                 "result_key", "binding_token"),
     Request: ("study_id", "study_version", "study_digest", "workflow_digest",
               "payload_digest", "raw"),
+    OutgoingMessage: ("run_id", "kind", "document", "created_at"),
     Decision: ("subject_type", "subject_id", "subject_hash", "action", "user",
                "comment", "dac_confirmed", "reason", "at", "object_raw",
                "signature"),
-    FederationList: ("version", "raw", "signature", "nodes"),
+    FederationList: ("version", "raw", "signature", "nodes", "expires_at"),
 }
 """Fields no update may touch.
 

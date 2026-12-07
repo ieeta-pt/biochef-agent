@@ -17,11 +17,24 @@ from intermediate import IO, IOMode, Node, Param, Workflow
 from dotenv import load_dotenv
 
 import catalog
-import signing
 import evidence_verification
+import profiles
+import signing
 from workspace import UnsafeName, check_name
 
 load_dotenv()
+
+# After the .env file and before the first getenv below, because every setting
+# in this service is read at import. A profile that arrived later would be
+# describing a service that had already decided who may call it and whether
+# tools run in a container.
+#
+# .env is treated as something the operator set, so it wins over the profile.
+# Applied here, reported by main. Importing this module must not print: the
+# catalogue converter and the test suite both import it, and a module that
+# writes to stdout as a side effect of being imported interleaves with whatever
+# its importer was saying.
+PROFILE = profiles.apply()
 
 REGISTRY_URL = os.getenv("REGISTRY_URL", "registry.biochef.app")
 REGISTRY_USERNAME = os.getenv("REGISTRY_USERNAME", " ")
@@ -30,15 +43,39 @@ REGISTRY_INSECURE = os.getenv("REGISTRY_INSECURE", "false").lower() == "true"
 ORAS_AUTH_BACKEND = os.getenv("ORAS_AUTH_BACKEND", "token")
 
 app = FastAPI()
-client = oras.client.OrasClient(
-    hostname=REGISTRY_URL,
-    insecure=REGISTRY_INSECURE,
-    auth_backend=ORAS_AUTH_BACKEND
-)
-client.login(
-    username=REGISTRY_USERNAME,
-    password=REGISTRY_PASSWORD
-)
+
+
+class _Registry:
+    """The registry client, logged in the first time something needs it.
+
+    Not at import: a process that only reads a workflow has no reason to reach a
+    registry, and may have no network to reach one with.
+    """
+
+    def __init__(self):
+        self._client = None
+        self._lock = threading.Lock()
+
+    def _connected(self):
+        with self._lock:
+            if self._client is None:
+                connected = oras.client.OrasClient(
+                    hostname=REGISTRY_URL,
+                    insecure=REGISTRY_INSECURE,
+                    auth_backend=ORAS_AUTH_BACKEND
+                )
+                connected.login(
+                    username=REGISTRY_USERNAME,
+                    password=REGISTRY_PASSWORD
+                )
+                self._client = connected
+            return self._client
+
+    def __getattr__(self, name):
+        return getattr(self._connected(), name)
+
+
+client = _Registry()
 
 WRITE_INTERMEDIATE = os.getenv("BIOCHEF_WRITE_INTERMEDIATE", "false").lower() == "true"
 """Feature flag for the intermediate artifact (#2).
@@ -214,6 +251,40 @@ def cache_matches(directory, manifest, target):
         verify_against_manifest(target, directory, manifest=manifest)
     except ToolIntegrityError:
         return False
+    return _only_named_files(directory, manifest)
+
+
+def _only_named_files(directory, manifest):
+    """Whether the directory holds the manifest's files and nothing else.
+
+    Every named file matching its digest is not enough: a file the manifest does
+    not name would still sit in the cache beside the tool, and a symlink to
+    another named file with the same bytes would pass every hash. So every
+    entry must be a regular file the manifest names, or a directory on the way
+    to one.
+    """
+    names = {
+        os.path.normpath((layer.get("annotations") or {}).get(_ANNOTATION_TITLE) or "")
+        for layer in manifest.get("layers") or []
+    }
+    parents = set()
+    for name in names:
+        parent = os.path.dirname(name)
+        while parent:
+            parents.add(parent)
+            parent = os.path.dirname(parent)
+
+    for root, dirs, files in os.walk(directory):
+        for entry in dirs + files:
+            path = os.path.join(root, entry)
+            relative = os.path.relpath(path, directory)
+            if os.path.islink(path):
+                return False
+            if entry in dirs:
+                if relative not in parents:
+                    return False
+            elif relative not in names or not os.path.isfile(path):
+                return False
     return True
 
 
@@ -257,6 +328,37 @@ def refuse_unusable_layers(target, manifest):
                 f"the files of a bundle. Refusing rather than storing it "
                 f"beside the tool."
             )
+
+
+def download_layers(target, staging, manifest):
+    """Download each layer of the checked manifest by its digest, into staging.
+
+    Not client.pull: that fetches the manifest again and downloads what the
+    second copy names, so everything checked so far would only cover the first
+    copy, and a registry that answered differently the second time could put
+    other files in the cache. It also extracts a directory layer as it goes.
+    Here the manifest is the one already checked, each blob is asked for by the
+    digest that manifest gives, and each lands as one plain file under its
+    title. verify_against_manifest then hashes what arrived. fetch_tool has
+    already run refuse_unusable_layers, so every layer has a digest and a title.
+    """
+    container = client.get_container(target)
+    for layer in manifest["layers"]:
+        name = layer["annotations"][_ANNOTATION_TITLE]
+        path = _contained_path(staging, name, target)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+        except OSError as error:
+            raise ToolIntegrityError(
+                f"{target}: the manifest names {name!r}, whose directory "
+                f"cannot be made beside the bundle's other files: {error}"
+            ) from error
+        if os.path.lexists(path):
+            raise ToolIntegrityError(
+                f"{target}: the manifest names {name!r} twice, or as a "
+                f"directory of another file"
+            )
+        client.download_blob(container, layer["digest"], path)
 
 
 def verify_against_manifest(target, staging, manifest=None):
@@ -433,7 +535,7 @@ def fetch_tool(tool_id, repo):
             staging = f"{outdir}.part.{uuid.uuid4().hex}"
             os.makedirs(staging)
             try:
-                client.pull(target=pull_target, outdir=staging)
+                download_layers(pull_target, staging, manifest)
                 verify_against_manifest(pull_target, staging, manifest=manifest)
                 evidence_verification.verify_pulled(
                     staging, subject, tool_id, evidence, log=print
@@ -462,6 +564,25 @@ def fetch_tool(tool_id, repo):
         tools[tool_id] = bundle
         provenance[tool_id] = evidence
         return ToolBundle(bundle, evidence)
+
+class ToolNotCached(Exception):
+    """A tool's bundle is not on this machine."""
+
+
+def cached_tool(tool_id, repo):
+    """A bundle already in the cache, read without touching the registry.
+
+    For showing what a workflow would become, never for running it: without the
+    registry's manifest nothing proves this is the bundle `repo` pins, which is
+    what fetch_tool establishes before a run.
+    """
+    tool_id = check_name(tool_id.split("-")[0])
+    try:
+        with open(os.path.join(TOOL_CACHE, tool_id, "bundle.json"), "r") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        raise ToolNotCached(f"{tool_id} ({repo})") from None
+
 
 def _bundle_evidence(directory, manifest, target):
     """What this bundle is, in the terms the registry stated it.
@@ -814,7 +935,13 @@ class WorkflowInputError(ValueError):
     pass
 
 
-def parse_biochef_workflow(biochef_workflow):
+def parse_biochef_workflow(biochef_workflow, resolve=None):
+    """The intermediate workflow. `resolve` finds a tool, by default in the registry.
+
+    The module's fetch_tool is looked up here rather than bound as a default, so
+    that replacing it, as the tests and the catalogue sweep do, keeps working.
+    """
+    fetch_tool = resolve or globals()["fetch_tool"]
     node_list, edge_list = biochef_workflow["nodes"], biochef_workflow["edges"]
     new_workflow: Workflow = Workflow()
 
@@ -1056,11 +1183,16 @@ def convert_to_snakemake(workflow: Workflow, step_logs=None):
             if output.mode == IOMode.STDOUT:
                 redirects.append(f"> {sh_field(f'output.{output_var}')}")
             elif output.mode == IOMode.FILE:
+                # The frontend's three cases (toolUtils.js): a flag names the
+                # path, "" makes it positional, and no flag at all leaves it off
+                # the command line, because the tool picks its own file name.
                 if output.flag:
                     cmd.append(sh_literal(output.flag))
                     cmd.append(sh_field(f"output.{output_var}"))
-                else:
-                    trailing.append(sh_field(f"output.{output_var}"))
+                elif output.flag == "":
+                    trailing.append(
+                        sh_literal(output.hardcoded_file) if output.hardcoded_file
+                        else sh_field(f"output.{output_var}"))
                 if output.hardcoded_file and not output.flag:
                     extra_cms.append(
                         f"cp {sh_literal(output.hardcoded_file)} "

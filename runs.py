@@ -107,12 +107,22 @@ class Run:
         path -- it names a node and a handle, and this says what that means."""
         self.step_status = {}
         self.node_logs = {}
+        self.exit_code = None
+        self.request_id = None
+        """The node request behind this run, on a node. None for the plain API."""
         self.pgid = None
         """The process group executing this run, once there is one.
 
         A run waiting for a slot has none yet, and cancelling it is a matter of
         state alone. A run that has started needs the group ended, which is the
         same lever the timeout pulls.
+        """
+        self.holds_slot = False
+        """Whether this run's worker holds an execution slot right now.
+
+        Recorded by the worker, not read from the state. A run cancelled while
+        QUEUED is CANCELING without ever having held a slot, and a run that has
+        just been given one is still QUEUED until it starts.
         """
 
     def logs_as_dict(self) -> dict:
@@ -167,6 +177,14 @@ class RunStore:
         self._max = MAX_RUNS if max_runs is None else max_runs
         if self._max < 1:
             raise ValueError("max_runs must be positive")
+        self.observer = None
+        """Called with a run after it changes. On a node, this is the mirror."""
+
+    def _notify(self, run):
+        # Outside the lock: an observer that writes to a database must not hold
+        # up every other run behind it.
+        if self.observer is not None and run is not None:
+            self.observer(run)
 
     def create(self, caller=None, authenticated_by=None) -> Run:
         with self._lock:
@@ -180,6 +198,7 @@ class RunStore:
             run.authenticated_by = authenticated_by
             self._record_state(run, RunState.QUEUED)
             self._runs[run.run_id] = run
+        self._notify(run)
         return run
 
     @staticmethod
@@ -222,6 +241,41 @@ class RunStore:
             for run in self._runs.values():
                 counts[run.state.value] = counts.get(run.state.value, 0) + 1
         return counts
+
+    def accepting(self) -> bool:
+        """Whether create() would admit a run right now.
+
+        Separate from free slots, and not derivable from them. A full set of
+        non-terminal runs refuses new work with 503 even with every execution
+        slot idle -- reachable with MAX_RUNS queued runs and nothing running --
+        so an agent can be simultaneously `free: 4` and refusing everything. A
+        hub told only about slots routes work there and gets the 503.
+
+        This restates _evict_if_needed's rule, which is a drift risk, so a test
+        compares this against what create() actually does at each boundary
+        rather than against a second copy of the condition.
+        """
+        with self._lock:
+            return (len(self._runs) < self._max
+                    or any(run.state in TERMINAL
+                           for run in self._runs.values()))
+
+    def retained(self) -> int:
+        """How many run records are held, against the cap that evicts them."""
+        with self._lock:
+            return len(self._runs)
+
+    def hold_slot(self, run_id: str, held: bool) -> None:
+        """Record that a run's worker took its slot, or gave it back."""
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None:
+                run.holds_slot = held
+
+    def in_flight(self) -> int:
+        """How many runs hold an execution slot right now."""
+        with self._lock:
+            return sum(1 for run in self._runs.values() if run.holds_slot)
 
     def all(self):
         """Every run still held, newest first.
@@ -288,7 +342,8 @@ class RunStore:
                 run.outputs = outputs
             if error is not None:
                 run.error = error
-            return run
+        self._notify(run)
+        return run
 
     def attach(self, run_id: str, pgid: int) -> bool:
         """Record the group and report if cancellation arrived before it did."""
@@ -323,9 +378,10 @@ class RunStore:
             run = self._runs.get(run_id)
             if run is not None:
                 run.step_status = dict(step_status)
+        self._notify(run)
 
     def record_logs(self, run_id: str, stdout, stderr, steps,
-                    node_logs=None) -> None:
+                    node_logs=None, exit_code=None) -> None:
         """Keep bounded stream tails, node logs, and diagnostic blocks.
 
         The attribution arrives finished rather than being worked out here.
@@ -341,6 +397,9 @@ class RunStore:
             run.stderr = clamp(stderr)
             run.failed_steps = steps
             run.node_logs = node_logs or {}
+            if exit_code is not None:
+                run.exit_code = exit_code
+        self._notify(run)
 
     def detach(self, run_id: str) -> None:
         """Forget the process group, because it no longer exists.
