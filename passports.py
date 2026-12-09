@@ -47,6 +47,9 @@ from jwt import PyJWKSet
 ALGORITHMS = ("RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256",
               "PS384", "PS512")
 
+# Which kind of key verifies each family of algorithm above.
+_KEY_TYPE_OF = {"RS": "RSA", "PS": "RSA", "ES": "EC"}
+
 VISA_CLAIM = "ga4gh_visa_v1"
 PASSPORT_CLAIM = "ga4gh_passport_v1"
 
@@ -314,6 +317,11 @@ def verify(token, keyset, *, issuer, audience=None):
         # routine-looking 401, which is the most effective way to hide a bug
         # that exists.
         raise PassportError(f"the issuer's keys could not be fetched: {exc}") from exc
+    # The header's algorithm has to be one this kind of key verifies. PyJWT
+    # raises a TypeError otherwise, which is not a PyJWTError and would leave
+    # here as a crash instead of a refusal.
+    if _KEY_TYPE_OF.get(str(header.get("alg"))[:2]) != key.key_type:
+        raise PassportError("token rejected: its algorithm does not fit its key")
     options = {"require": ["exp", "iss"], "verify_aud": audience is not None}
     try:
         return jwt.decode(
