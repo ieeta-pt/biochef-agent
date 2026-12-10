@@ -91,8 +91,22 @@ if MAX_RUNS < 1:
 class Run:
     """One submitted workflow, and whatever is known about it so far."""
 
-    def __init__(self, run_id: str):
+    def __init__(self, run_id: str, http_request_id: str = None):
         self.run_id = run_id
+        self.http_request_id = http_request_id
+        """The id of the request that asked for this run, when there was one.
+
+        A hub whose submission response was lost in transit -- a timeout, a
+        proxy hiccup -- never learned the run_id, and the run is then executing
+        here and unknown there. Carrying the caller's own id back means it can
+        recognise the run as the one it asked for.
+
+        None for a run created without a request behind it, which is every run
+        in a test that builds a store directly.
+
+        Not `request_id`: that is the node request behind a run, on a node, and it
+        never takes a value that came with an HTTP request.
+        """
         self.state = RunState.QUEUED
         self.outputs = None
         self.error = None
@@ -132,7 +146,7 @@ class Run:
         stderr headings. Tool output can imitate those headings. `node_logs`
         comes from separate files opened for each executed rule.
         """
-        return {
+        body = {
             "run_id": self.run_id,
             "state": self.state.value,
             "stdout": self.stdout,
@@ -140,6 +154,12 @@ class Run:
             "failed_steps": self.failed_steps,
             "node_logs": self.node_logs,
         }
+        if self.http_request_id is not None:
+            # Same as as_dict. This endpoint already repeats run_id and state,
+            # and a hub fetching logs should not have to fetch the run as well
+            # to learn which of its submissions they belong to.
+            body["http_request_id"] = self.http_request_id
+        return body
 
     def as_dict(self) -> dict:
         """What a caller is told about this run.
@@ -151,6 +171,11 @@ class Run:
         is not one.
         """
         body = {"run_id": self.run_id, "state": self.state.value}
+        if self.http_request_id is not None:
+            # Present whenever a request asked for this run, which is every run
+            # the route creates. Absent rather than null when there was none, to
+            # match how error and outputs behave.
+            body["http_request_id"] = self.http_request_id
         if self.step_status:
             # What the editor paints on each node. Present as soon as the
             # workflow starts, because the output is read as it arrives rather
@@ -186,10 +211,11 @@ class RunStore:
         if self.observer is not None and run is not None:
             self.observer(run)
 
-    def create(self, caller=None, authenticated_by=None) -> Run:
+    def create(self, caller=None, authenticated_by=None,
+               http_request_id: str = None) -> Run:
         with self._lock:
             self._evict_if_needed()
-            run = Run(uuid.uuid4().hex)
+            run = Run(uuid.uuid4().hex, http_request_id=http_request_id)
             # Set before the run is published into _runs, and inside the lock
             # that publishes it, so no reader can ever see a run whose caller is
             # not yet recorded -- an audit trail with a gap in it is worse than
