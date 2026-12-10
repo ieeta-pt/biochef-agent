@@ -14,7 +14,7 @@ from jwt.algorithms import ECAlgorithm
 import audit
 import passports
 import pyrage
-from node import age, decisions, requests, verify
+from node import age, datasets, decisions, requests, verify
 from node.keys import generate
 from node.requests import RequestError, VisaCheck
 from store import db, repo
@@ -387,6 +387,36 @@ def test_7_every_repeat_writes_an_audit_event(engine, tmp_path):
     assert [row.get("repeat", False) for row in events] == [False, True, True]
 
 
+def checked_events(tmp_path):
+    return [row for row in audit.read(str(tmp_path / "audit.jsonl"))
+            if row["event"] == "node.request.checked"]
+
+
+def test_a_checked_request_records_the_binding_it_was_checked_against(engine,
+                                                                      tmp_path):
+    with db.writing(engine) as session:
+        datasets.sync(session, KEYS, NODE, {"EGAD1": datasets.Entry("x", VALUE)})
+    deliver(engine, datasets=("EGAD1", "EGAD2"))
+    with db.reading(engine) as session:
+        [bound] = repo.decisions_about(session, SubjectType.DATASET_BINDING, "EGAD1")
+    [event] = checked_events(tmp_path)
+    assert event["bindings"] == {"EGAD1": bound.subject_hash, "EGAD2": None}
+
+
+def test_a_request_after_the_visa_value_changed_records_the_new_binding(engine,
+                                                                        tmp_path):
+    other = "https://dac.test/datasets/EGAD1/v2"
+    with db.writing(engine) as session:
+        datasets.sync(session, KEYS, NODE, {"EGAD1": datasets.Entry("x", VALUE)})
+    deliver(engine, request_id="req_1")
+    with db.writing(engine) as session:
+        datasets.sync(session, KEYS, NODE, {"EGAD1": datasets.Entry("x", other)})
+    deliver(engine, request_id="req_2")
+    before, after = [event["bindings"]["EGAD1"] for event in checked_events(tmp_path)]
+    assert before == datasets.binding_hash("x", VALUE, datasets.LOCALPATH)
+    assert after == datasets.binding_hash("x", other, datasets.LOCALPATH)
+
+
 def test_7_verify_on_a_repeat_before_its_first_check_is_refused(engine):
     raw = signed_request(MEMBER, RECIPIENT, now=NOW)
     with db.writing(engine) as session:
@@ -753,3 +783,16 @@ def test_the_nodes_recipient_is_the_form_age_uses():
 def test_a_round_trip_through_age():
     box = pyrage.encrypt(b"hello", [pyrage.x25519.Recipient.from_str(RECIPIENT)])
     assert age.decrypt(KEYS, box) == b"hello"
+
+
+def test_a_request_after_only_the_type_changed_records_the_new_binding(engine,
+                                                                       tmp_path):
+    with db.writing(engine) as session:
+        datasets.sync(session, KEYS, NODE, {"EGAD1": datasets.Entry("x", VALUE)})
+    deliver(engine, request_id="req_1")
+    with db.writing(engine) as session:
+        repo.dataset_binding(session, "EGAD1").type = "sda"
+    deliver(engine, request_id="req_2")
+    before, after = [event["bindings"]["EGAD1"] for event in checked_events(tmp_path)]
+    assert before == datasets.binding_hash("x", VALUE, "localpath")
+    assert after == datasets.binding_hash("x", VALUE, "sda") != before

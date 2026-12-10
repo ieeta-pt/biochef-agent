@@ -6,7 +6,7 @@ from urllib.parse import unquote
 
 import audit
 import passports
-from node import decisions, verify as checks
+from node import datasets, decisions, verify as checks
 from store import repo
 from node.verify import Outcome
 from store.states import Action, RefusalCode, SubjectType, Verdict
@@ -199,6 +199,24 @@ def repeat(session, keys, raw, *, node, visas, now=None):
     return result
 
 
+def _bindings(session, request):
+    """{dataset: hash of the binding stored now, or None}, for each dataset named.
+
+    The hash is the one the binding's decisions sign, so a checked request can be
+    matched to the binding it was checked against even after that binding moved.
+    """
+    named = request.datasets if isinstance(request.datasets, list) else []
+    hashes = {}
+    for dataset in named:
+        if not isinstance(dataset, str):
+            continue
+        row = repo.dataset_binding(session, dataset)
+        hashes[dataset] = (None if row is None
+                           else datasets.binding_hash(row.location, row.visa_value,
+                                                      row.type))
+    return hashes
+
+
 def check(session, keys, request_id, *, node, visas, now=None):
     """Check a request and record the verdict, once. Returns the Result, or None.
 
@@ -211,12 +229,13 @@ def check(session, keys, request_id, *, node, visas, now=None):
     if request.verdict is not None:
         return None
     result = checks.verify(request, session, keys, now, node=node, visas=visas)
+    bindings = _bindings(session, request)
     code = result.failed_check.value if result.failed_check else None
     repo.set_verdict(session, request_id, Verdict(result.outcome.value),
                      failed_check=code, run_id=result.run_id)
     audit.record(EVENT_CHECKED, request_id=request_id, study_id=request.study_id,
                  study_version=request.study_version, member=request.member,
-                 verdict=result.outcome.value, failed_check=code)
+                 verdict=result.outcome.value, failed_check=code, bindings=bindings)
     if result.outcome is Outcome.REFUSED:
         decisions.decide(session, keys, node=node, subject_type=SubjectType.REQUEST,
                          subject_id=request_id, action=Action.REFUSE,
