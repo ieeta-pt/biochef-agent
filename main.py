@@ -35,7 +35,7 @@ from node import keys as node_keys
 from node import runtime as node_runtime
 from node import workspaces as node_workspaces
 from retention import Retained
-from store import db
+from store import db, migrate
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
                       make_step_log_names, read_node_logs)
 from bodylimit import BodySizeLimitMiddleware, MAX_UPLOAD_BYTES
@@ -56,6 +56,7 @@ async def _node_lifespan(_app):
     does, with one step, and the agent does not start if it does not.
     """
     require_run_root()
+    require_current_schema()
     record_isolation_choice()
     prepare_node_workspaces()
     await asyncio.to_thread(check_runner_network)
@@ -969,6 +970,28 @@ def require_run_root():
             f"and a node does not start without one: its runs' directories are "
             f"made there, and only there is what a restart leaves behind found "
             f"and removed. The agent does not create it. See UPGRADING.md")
+
+
+class SchemaNotCurrent(RuntimeError):
+    """A node was started against a database that is not at the latest migration."""
+
+
+def require_current_schema():
+    """On a node, refuse to start against a database that is not at the latest migration.
+
+    The page and the TES listener already refuse it. Against an older database
+    the API process would fail later, with an error from the database that does
+    not say what to do. Checked right after BIOCHEF_RUN_ROOT, before anything is
+    written to the audit log. An agent that is not a node checks nothing.
+    """
+    if node_runtime.mode() is None:
+        return
+    bind = db.engine()
+    if not migrate.is_current(bind):
+        raise SchemaNotCurrent(
+            f"the database schema is not current; run: python -m store migrate. "
+            f"It is at {migrate.current(bind) or 'no migration'}, and this agent "
+            f"needs {migrate.head()}. See UPGRADING.md")
 
 
 class NetworkCheckFailed(RuntimeError):

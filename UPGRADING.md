@@ -72,3 +72,23 @@ Without it, the directory of a run, and of a TES task, is made in the system's s
 ### What to do
 
 Create a directory of the agent's own and set `BIOCHEF_RUN_ROOT` to it, for the API process and for the TES listener if you run it. The agent does not create the directory. A node under rootful podman already has it set, because that runner does not start without it.
+
+## A node checks its database at start
+
+### What you will see
+
+After the update, a node whose database has not been migrated stops at start with:
+
+```
+the database schema is not current; run: python -m store migrate ...
+```
+
+The page and `python -m tesapi` already stopped this way. Now the API process does too, before it writes anything.
+
+### Why
+
+Before this change the API process started against an older database and failed later, with an error from the database that did not say what to do.
+
+### What to do
+
+Run `python -m store migrate` after updating, before starting the agent. This update brings migration 0009, the record of the directories a node makes.

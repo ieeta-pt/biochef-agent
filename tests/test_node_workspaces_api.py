@@ -283,3 +283,75 @@ def test_the_listener_without_a_run_root_points_to_the_upgrade_note(tmp_path):
         settings.load({"BIOCHEF_AUDIT_LOG": str(tmp_path / "audit.jsonl")})
     assert "BIOCHEF_RUN_ROOT" in str(refused.value)
     assert "UPGRADING.md" in str(refused.value)
+
+
+# A node's API process does not start against a database that is not current
+
+REFUSAL = "the database schema is not current; run: python -m store migrate"
+
+
+def _at(tmp_path, monkeypatch, revision):
+    """The service's database, at `revision`, or never migrated when it is None."""
+    from store import migrate
+    url = f"sqlite:///{tmp_path}/older.db"
+    if revision is not None:
+        migrate.upgrade(url, revision)
+    bind = db.make_engine(url)
+    monkeypatch.setattr(db, "engine", lambda: bind)
+    return bind
+
+
+def _a_run_root(tmp_path):
+    root = tmp_path / "runs"
+    root.mkdir()
+    return str(root)
+
+
+@pytest.mark.parametrize("revision", ["0008", None], ids=["older", "never-migrated"])
+def test_a_node_whose_database_is_not_current_does_not_start(tmp_path, monkeypatch,
+                                                              revision):
+    from fastapi.testclient import TestClient
+    _start_the_service(tmp_path, monkeypatch, _a_run_root(tmp_path))
+    _at(tmp_path, monkeypatch, revision)
+    with pytest.raises(main.SchemaNotCurrent) as refused:
+        with TestClient(main.app):
+            pass
+    assert str(refused.value).startswith(REFUSAL)
+    assert "UPGRADING.md" in str(refused.value)
+    assert _trail(tmp_path) == []
+
+
+def test_a_node_whose_database_is_current_starts(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from store import migrate
+    _start_the_service(tmp_path, monkeypatch, _a_run_root(tmp_path))
+    assert migrate.is_current(db.engine())
+    with TestClient(main.app):
+        pass
+    assert main.WORKSPACES is not None
+
+
+def test_an_agent_that_is_not_a_node_starts_against_a_database_never_migrated(
+        tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    _start_the_service(tmp_path, monkeypatch, None)
+    _at(tmp_path, monkeypatch, None)
+    monkeypatch.delenv("BIOCHEF_EGRESS_MODE")
+    with TestClient(main.app):
+        pass
+
+
+def test_the_upgrade_note_quotes_the_message_a_node_with_an_older_database_gives(
+        tmp_path, monkeypatch):
+    """UPGRADING.md tells an operator what they will see; it must be what they see."""
+    import re
+    from fastapi.testclient import TestClient
+    note = (Path(__file__).resolve().parent.parent / "UPGRADING.md").read_text()
+    section = note[note.index("## A node checks its database at start"):]
+    quoted = re.search(r"```\n(.+?) \.\.\.\n```", section).group(1)
+    _start_the_service(tmp_path, monkeypatch, _a_run_root(tmp_path))
+    _at(tmp_path, monkeypatch, "0008")
+    with pytest.raises(main.SchemaNotCurrent) as refused:
+        with TestClient(main.app):
+            pass
+    assert str(refused.value).startswith(quoted)
