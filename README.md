@@ -331,6 +331,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
+| `BIOCHEF_MEMBER_TOKEN` | | `none`, `request` or `own`, required on a node and in `python -m node.keys export`: whether the node needs a member's LS Login token, and keeps one of its own, see [Member tokens](#member-tokens) |
 | `BIOCHEF_LS_LOGIN_ISSUER` | | LS Login issuer URL, for checking members' ID tokens and reading a member's Passport with the token in their request |
 | `BIOCHEF_EDITOR_CLIENT_ID` | | the editor's LS Login client id, the audience of those ID tokens |
 | `BIOCHEF_LS_LOGIN_CLIENT_ID` | | the node's own LS Login client, for exchanging a member's token for one the node keeps (`own` mode) |
@@ -888,6 +889,20 @@ python -m node.keys init --out /etc/biochef/keys
 ```
 
 It prints both public fingerprints, for registering the node, and refuses to replace a key that exists. The files must stay readable by their owner only. Point `BIOCHEF_NODE_SIGNING_KEY` and `BIOCHEF_NODE_ENCRYPTION_KEY` at them; a key that is missing, exposed, inside the repository or of the wrong type is refused.
+
+With those set, `BIOCHEF_NODE_NAME` and `BIOCHEF_MEMBER_TOKEN`, `python -m node.keys export` prints the node's public document (`biochef.node.v1`: name, age recipient and its fingerprint, signing key, `member_token`, and outside `none` the `member_token_scope`). The TRE serves it at `/.well-known/biochef-node.json`. The editor reads `member_token` there, and for a node that needs it seals a member's access token with that scope to the age recipient, in each job request.
+
+#### Member tokens
+
+Where a node's data is decides whether it needs the member's LS Login token, so the node chooses with `BIOCHEF_MEMBER_TOKEN`, which has no default (SPEC 6.8):
+
+| Mode | For data | The node |
+|---|---|---|
+| `none` | inside the TRE | receives no member token and keeps none; REMS decides, so it needs `BIOCHEF_REMS_URL`, and an `sda` binding is refused at start |
+| `request` | in an archive that needs the member's token, read as soon as the request arrives | uses the access token sealed into each request for that run, then drops it |
+| `own` | in such an archive, with queues or reads longer than the token lasts | exchanges the request's token for a refresh token of its own LS Login client (`BIOCHEF_LS_LOGIN_CLIENT_ID` and its secret file), and keeps that |
+
+No refresh token travels with a request or an acceptance: only the member's short-lived access token, in the request, sealed to this node.
 
 ## The page for a node's data manager
 
