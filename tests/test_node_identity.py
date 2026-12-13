@@ -186,6 +186,17 @@ def test_keys_that_cannot_be_fetched_are_a_reason_not_a_crash():
     assert refused(LOGIN.token(), chosen=chosen) == identity.NO_KEYS
 
 
+
+def test_a_second_check_while_the_keys_are_down_is_still_no_keys():
+    # The second check comes inside the refetch interval, so the keys are not
+    # asked for again. The member is not marked as failing the LS Login checks.
+    def down(url):
+        raise OSError("no route")
+    chosen = Verifier(ISSUER, EDITOR,
+                      keyset=passports.KeySet("https://login.test/jwks", fetch=down))
+    assert refused(LOGIN.token(), chosen=chosen) == identity.NO_KEYS
+    assert refused(LOGIN.token(), chosen=chosen) == identity.NO_KEYS
+
 def test_the_vector_gives_its_bytes_and_its_nonce():
     assert identity.member_keys_bytes(SIGNING_KEY, RESULT_KEY) == CANONICAL.encode()
     assert identity.member_keys_nonce(SIGNING_KEY, RESULT_KEY) == NONCE
