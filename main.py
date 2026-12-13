@@ -33,6 +33,8 @@ from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
 from node import runtime as node_runtime
+from node import member_token as node_member_token
+from node import tokens as node_tokens
 from node import workspaces as node_workspaces
 from retention import Retained
 from store import db, migrate
@@ -1070,9 +1072,11 @@ def start_node_worker():
             node_workspaces.checked(left_behind)
     # Outside the transaction: under rootful podman this waits on root's helper.
     node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
+    keys = node_keys.load()
     worker = node_runtime.NodeWorker(
-        bind, cancel=cancel_from_store, retained=RETAINED, keys=node_keys.load(),
-        node=os.getenv("BIOCHEF_NODE_NAME") or "", run_root=RUN_ROOT)
+        bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
+        node=os.getenv("BIOCHEF_NODE_NAME") or "", run_root=RUN_ROOT,
+        vault=node_tokens.Vault.from_settings(bind, keys, node_member_token.from_settings()))
     return _NodeLoop(worker)
 
 

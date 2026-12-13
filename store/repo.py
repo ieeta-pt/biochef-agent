@@ -19,13 +19,13 @@ from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
                           IllegalTransition, NotFound, StaleList)
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
                           NodeStatus, OutgoingMessage, Request, RunSummary, Study,
-                          StudyVersion, TesListener, TesTask, WorkflowVersion)
+                          MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
                           EGRESS_ALLOWED, EGRESS_FINISHED, FAILED_RUN_STATES,
                           STUDY_ALLOWED,
                           WORKFLOW_ALLOWED, BindingSource, EgressState,
                           Action, MessageKind, RefusalCode, SubjectType,
-                          VersionState, Verdict)
+                          TokenState, VersionState, Verdict)
 
 
 SHORT_ID_LENGTH = 8
@@ -937,3 +937,85 @@ def latest_tes_tasks(session, limit=10):
         select(TesTask.id, TesTask.name, TesTask.owner, TesTask.image, TesTask.state,
                TesTask.created_at)
         .order_by(TesTask.created_at.desc(), TesTask.id).limit(limit)))
+
+
+# Member tokens (SPEC.md, section 6.8). node/tokens.py is the only writer.
+
+LIVE_TOKENS = (TokenState.NEW.value, TokenState.ACTIVE.value)
+
+
+def add_member_token(session, *, study_version_id, member, ls_aai_id, request_id, token,
+                     ends_at, now=None):
+    """The node's own token, as exchanged from a request's token (`token` encrypted)."""
+    if token_from_request(session, study_version_id, member, request_id) is not None:
+        raise Conflict(f"{member} already has a token from request {request_id}")
+    now = now or utcnow()
+    row = MemberToken(study_version_id=study_version_id, member=member,
+                      ls_aai_id=ls_aai_id, request_id=request_id, token=token,
+                      ends_at=ends_at, received_at=now, renewed_at=now)
+    session.add(row)
+    session.flush()
+    return row
+
+
+def get_member_token(session, token_id):
+    return _get(session, MemberToken, token_id)
+
+
+def token_from_request(session, study_version_id, member, request_id):
+    """The node's token exchanged from this request's token, in any state, or None."""
+    return session.exec(select(MemberToken).where(
+        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
+        MemberToken.request_id == request_id)).first()
+
+
+def current_token(session, study_version_id, member):
+    """The member's newest live token for the version, or None."""
+    return session.exec(select(MemberToken).where(
+        MemberToken.study_version_id == study_version_id, MemberToken.member == member,
+        MemberToken.state.in_(LIVE_TOKENS)).order_by(MemberToken.id.desc())).first()
+
+
+def live_tokens(session):
+    return list(session.exec(select(MemberToken).where(
+        MemberToken.state.in_(LIVE_TOKENS)).order_by(MemberToken.id)))
+
+
+def rejected_tokens(session):
+    return list(session.exec(select(MemberToken).where(
+        MemberToken.state == TokenState.REJECTED.value).order_by(MemberToken.id.desc())))
+
+
+def ended_for_good(session, version_ids):
+    """{id: state} for the versions among these that can no longer run here, ever.
+
+    Refused, withdrawn or superseded by a decision that has left this node, so no
+    undo can bring the version back (node/review.py). Until then its members'
+    tokens stay, and an undo finds them as they were. A version superseded while
+    it was pending has no decision of its own: the approval that replaced it
+    counts, and once any newer version's approval has left, nothing can reopen it.
+    """
+    ended = {}
+    for version_id in version_ids:
+        version = get_study_version(session, version_id)
+        state = VersionState(version.state)
+        about = decisions_about(session, SubjectType.STUDY_VERSION, version.id)
+        if state in (VersionState.REFUSED, VersionState.WITHDRAWN):
+            final = bool(about) and has_left(about[0])
+        elif state is VersionState.SUPERSEDED:
+            withdrawal = next((row for row in about
+                               if row.action == Action.WITHDRAW.value), None)
+            if withdrawal is not None:
+                final = has_left(withdrawal)
+            else:
+                final = any(
+                    row.action == Action.APPROVE.value and has_left(row)
+                    for newer in study_versions(session, version.study_id)
+                    if newer.version > version.version
+                    for row in decisions_about(session, SubjectType.STUDY_VERSION,
+                                               newer.id))
+        else:
+            final = False
+        if final:
+            ended[version_id] = state.value
+    return ended
