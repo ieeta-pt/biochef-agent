@@ -357,6 +357,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_PASSPORT_JWKS_URL` | *(discovered)* | override the issuer's published key set URL |
 | `BIOCHEF_PASSPORT_USERINFO_URL` | *(discovered)* | override the issuer's published UserInfo endpoint |
 | `BIOCHEF_PASSPORT_VISA_ISSUERS` | *(unset)* | comma-separated issuers whose visas count |
+| `BIOCHEF_PASSPORT_VISA_JWKS` | *(unset)* | `issuer=url,…`: where an issuer without OIDC discovery keeps its keys, such as REMS at `/api/jwk`; tried before discovery. A visa's own `jku` is never used |
 | `BIOCHEF_PASSPORT_REQUIRE_VISA` | *(unset)* | a visa type a caller must hold to be let in |
 | `BIOCHEF_PASSPORT_REQUIRE_VISA_VALUE` | *(unset)* | the exact value that visa must carry |
 | `BIOCHEF_PASSPORT_VISA_MAX_AGE` | *(unset)* | on a node, the oldest visa accepted for a request, in seconds from its `asserted` time; required there, no default |
