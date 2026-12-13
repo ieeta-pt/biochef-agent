@@ -322,6 +322,8 @@ jobs:
         # the requests: no token, an unlisted image, a URL that is not file://, a
         # path outside the listed directories, a dataset and an env are refused.
         # From the trail: each event has "source": "tes", and no secret is in it.
+        # Last, a listener in a process of its own is killed mid-task: the next one
+        # finds the task's directory, ends its container and removes the directory.
         run: |
           podman pull "docker://${BIOCHEF_TESAPI_IMAGE}"
           python ci/tes_api_check.py

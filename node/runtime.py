@@ -246,7 +246,11 @@ class NodeWorker:
         if self.vault is not None:
             self.vault.sweep(now)
         if self.intake is not None:
-            self.intake.advance(now)
+            try:
+                self.intake.advance(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever a study or REMS sends, the rest of the tick goes on.
+                logger.exception("the intake failed; the tick goes on")
         if self.requests is not None:
             self.requests.tick(now)
         self._clocks(now)

@@ -58,12 +58,20 @@ def create_app(config: Config, runner, start_checks=None, bind=None) -> FastAPI:
     async def lifespan(_app):
         await asyncio.to_thread(engine.open)
         beating = asyncio.create_task(engine.heartbeat())
+        sweeping = None
         try:
+            # What a lost task left is ended only once the lease is being renewed:
+            # under podman it can take longer than the lease.
+            await engine.heartbeat_started()
+            await asyncio.to_thread(engine.finish_left_behind)
+            sweeping = asyncio.create_task(engine.sweep())
             if start_checks is not None:
                 await asyncio.to_thread(start_checks)
             yield
         finally:
             beating.cancel()
+            if sweeping is not None:
+                sweeping.cancel()
             await asyncio.to_thread(engine.close)
 
     app = FastAPI(title="TES", docs_url=None, redoc_url=None, openapi_url=None,
