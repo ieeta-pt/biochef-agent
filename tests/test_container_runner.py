@@ -876,3 +876,38 @@ def test_the_helper_refuses_anyone_but_root(tmp_path):
     done = subprocess.run([str(STEP_ROOT), "run", str(tmp_path), "true"],
                           capture_output=True, text=True)
     assert done.returncode == 2 and "must run as root" in done.stderr
+
+
+# finish: what after_run does, saying when it could not (a lost run's directory, 6.5)
+
+
+def test_rootful_finish_says_when_the_helper_fails(host, tmp_path, monkeypatch):
+    from runner import RunnerError
+    runner = host.make()
+    fake_sudo(tmp_path, monkeypatch, allowed=False)
+    with pytest.raises(RunnerError, match="finish exited 1"):
+        runner.finish(_Workspace("/runs/run-1"))
+    runner.after_run(_Workspace("/runs/run-1"))
+
+
+def test_rootless_finish_says_when_podman_cannot_be_asked(tmp_path, monkeypatch):
+    from runner import RunnerError
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(RunnerError, match="podman could not be asked"):
+        PodmanRunner(selinux="disable").finish(_Workspace("/runs/run-1"))
+
+
+def test_rootless_finish_says_when_podman_refuses(tmp_path, monkeypatch):
+    from runner import RunnerError
+    script = tmp_path / "podman"
+    script.write_text("#!/bin/sh\nexit 125\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    with pytest.raises(RunnerError, match="podman ps exited 125"):
+        PodmanRunner(selinux="disable").finish(_Workspace("/runs/run-1"))
+
+
+def test_rootless_finish_removes_what_a_lost_run_left(tmp_path, monkeypatch):
+    calls = fake_podman(tmp_path, monkeypatch, listed="abc123")
+    PodmanRunner(selinux="disable").finish(_Workspace("/runs/run-1"))
+    assert "rm --force abc123" in calls.read_text()

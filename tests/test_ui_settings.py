@@ -547,3 +547,10 @@ def test_a_number_is_a_number(dev, name):
     dev.setenv(name, "soon")
     with pytest.raises(SettingsError, match=name):
         settings.load()
+
+
+def test_the_node_screen_reads_the_run_root(dev):
+    dev.delenv("BIOCHEF_RUN_ROOT", raising=False)
+    assert settings.load().run_root is None
+    dev.setenv("BIOCHEF_RUN_ROOT", "/srv/biochef/runs")
+    assert settings.load().run_root == "/srv/biochef/runs"

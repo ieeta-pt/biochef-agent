@@ -55,6 +55,7 @@ class Settings:
     policy_engine_url: str | None = None
     required_visa: str | None = None
     local_root: str | None = None
+    run_root: str | None = None
     bindings_file: str | None = None
     bindings_from_ui: bool = False
     egress_mode: str = "airlock"
@@ -202,6 +203,7 @@ def _node_facts():
     """What the Node screen reports. The processes that use them still decide them."""
     return {
         "runner": _setting(os.getenv("BIOCHEF_RUNNER")) or "subprocess",
+        "run_root": _setting(os.getenv("BIOCHEF_RUN_ROOT")),
         "signing_mode": (_setting(os.getenv("BIOCHEF_SIGNING_MODE")) or "off").lower(),
         "max_concurrent_runs": _whole(
             "BIOCHEF_MAX_CONCURRENT_RUNS",
