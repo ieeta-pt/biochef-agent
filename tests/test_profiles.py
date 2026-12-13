@@ -133,6 +133,11 @@ def test_a_hardened_profile_reports_no_consequences_to_warn_about(verifiable):
     assert "which means" not in text
 
 
+def test_accepting_rems_licenses_for_members_is_reported(verifiable):
+    environ = {"BIOCHEF_PROFILE": "tre", "BIOCHEF_REMS_ACCEPT_LICENSES": "true", **verifiable}
+    assert "terms they may never have seen" in profiles.describe(profiles.apply(environ))
+
+
 def test_importing_convert_does_not_print():
     """A module that writes to stdout when imported interleaves with whatever
     its importer was saying. The catalogue converter imports this."""
