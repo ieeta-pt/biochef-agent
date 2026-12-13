@@ -138,6 +138,11 @@ def test_accepting_rems_licenses_for_members_is_reported(verifiable):
     assert "terms they may never have seen" in profiles.describe(profiles.apply(environ))
 
 
+def test_sending_tokens_to_the_archive_in_the_clear_is_reported(verifiable):
+    environ = {"BIOCHEF_PROFILE": "tre", "BIOCHEF_SDA_INSECURE_HTTP": "true", **verifiable}
+    assert "plain HTTP" in profiles.describe(profiles.apply(environ))
+
+
 def test_importing_convert_does_not_print():
     """A module that writes to stdout when imported interleaves with whatever
     its importer was saying. The catalogue converter imports this."""
