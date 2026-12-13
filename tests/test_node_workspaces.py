@@ -14,6 +14,7 @@ from node.keys import generate
 from retention import Retained
 from store import db, repo
 from tests.store_support import NOW, fresh_database
+from tests.test_node_runtime import seeded_run
 from workspace import Workspace, make_workspace
 
 KEEP = 3600
@@ -378,3 +379,66 @@ def test_a_runner_that_cannot_end_it_does_not_stop_the_start(engine, root, tmp_p
     failed = events(tmp_path, workspace_records.EVENT_NOT_FINISHED)
     assert {event["reason"] for event in failed} == {"podman ps exited 125"}
     assert len(failed) == 2
+
+
+# A record dropped inside a write that is already open
+
+
+def test_at_start_what_expired_while_the_node_was_down_leaves_no_record(engine, root):
+    registry = workspaces.Registry(engine)
+    paths = []
+    for run_id in ("run_1", "run_2"):
+        ws = registry.created(make_workspace(root), kind="run", run_id=run_id)
+        ws.close()
+        seeded_run(engine, run_id, "sent", workspace_path=ws.path)
+        paths.append(ws.path)
+    kept = Retained(keep_seconds=KEEP, max_retained=8)
+    with db.writing(engine) as session:
+        runtime.rebuild_retention(session, kept, registry.reopen, KEEP,
+                                  now=NOW + timedelta(hours=2))
+    assert not any(os.path.exists(path) for path in paths)
+    assert recorded(engine) == {}
+
+
+def test_looking_a_directory_up_inside_a_write_drops_what_expired(engine, root):
+    registry = workspaces.Registry(engine)
+    expired = registry.created(make_workspace(root), kind="run", run_id="run_old")
+    current = registry.created(make_workspace(root), kind="run", run_id="run_new")
+    expired.close()
+    current.close()
+    kept = Retained(keep_seconds=KEEP, max_retained=8)
+    kept.adopt("run_old", registry.reopen(expired.path), 0)
+    kept.adopt("run_new", registry.reopen(current.path), 3000)
+    with db.writing(engine) as session:
+        workspace_records.workspace_dirs(session)
+        found = kept.workspace("run_new", now=KEEP + 100)
+    assert found.path == current.path
+    assert set(recorded(engine)) == {current.path}
+
+
+def test_outside_any_write_forget_drops_the_record_in_a_write_of_its_own(engine,
+                                                                         root):
+    registry = workspaces.Registry(engine)
+    path = make_workspace(root).path
+    registry.made(path, kind="run")
+    registry.forget(path)
+    assert recorded(engine) == {}
+
+
+def test_a_forget_that_fails_inside_a_write_leaves_that_write_as_it_was(
+        engine, root, monkeypatch):
+    registry = workspaces.Registry(engine)
+    path = make_workspace(root).path
+    other = make_workspace(root).path
+    registry.made(path, kind="run")
+    real = workspace_records.forget_workspace_dir
+
+    def fails_after_the_delete(session, dropped):
+        real(session, dropped)
+        raise RuntimeError("disk I/O error")
+
+    monkeypatch.setattr(workspace_records, "forget_workspace_dir", fails_after_the_delete)
+    with db.writing(engine) as session:
+        workspace_records.record_workspace_dir(session, other, kind="run")
+        registry.forget(path)
+    assert set(recorded(engine)) == {os.path.realpath(path), os.path.realpath(other)}

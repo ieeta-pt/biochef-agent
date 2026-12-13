@@ -156,8 +156,17 @@ class Registry:
 
     def forget(self, path):
         try:
-            with db.writing(self.bind) as session:
-                forget_workspace_dir(session, os.path.realpath(path))
+            # The start of a node and looking a run's directory up both remove
+            # what expired while they hold a write on this database. A write of
+            # its own would wait for theirs, so the record goes in theirs, in a
+            # savepoint that leaves it as it was if this fails.
+            session = db.open_write(self.bind)
+            if session is not None:
+                with session.begin_nested():
+                    forget_workspace_dir(session, os.path.realpath(path))
+            else:
+                with db.writing(self.bind) as session:
+                    forget_workspace_dir(session, os.path.realpath(path))
         except Exception:                            # noqa: BLE001
             # The next start drops a record whose directory is gone.
             logger.exception("could not drop the record of %s", path)
