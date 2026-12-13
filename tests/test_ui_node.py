@@ -7,6 +7,7 @@ import pytest
 from sqlmodel import select
 
 import audit
+import workspace_records
 from node import decisions, review
 from store import db, repo, seed
 from store.fixtures import mock
@@ -454,42 +455,131 @@ def test_a_runner_event_without_its_fields_still_reads(engine, trail):
     assert "Network isolation turned off for the runner runner" in text
 
 
-# Run directories a restart left behind (6.5)
+# Directories a restart left behind, as the last start of each process found them
+# (6.5, 14.4). Read from the audit trail, so the line stays until the next start.
+
+
+def written(trail, event, at, **fields):
+    """An event as audit.record writes it, at a chosen moment."""
+    with open(trail, "a") as stream:
+        stream.write(json.dumps({"schema": 1, "event": event, "at": at, **fields}) + "\n")
+
+
+START = "2026-12-07T10:07:00+00:00"
+DUE = "2026-12-07T11:07:00+00:00"
+TES = {"source": "tes"}
+
+
+def a_start(trail, found=1, tes=False, name="biochef-run-k7pq", at=START, due=DUE):
+    whose = ({"source": "tes", "task_id": "task-1"} if tes else {"run_id": "run_1"})
+    for number in range(found):
+        written(trail, "node.workspace.orphan_found", at,
+                directory=name if number == 0 else f"{name}{number}", remove_at=due,
+                **whose)
+    written(trail, "node.workspace.orphans_checked", at, found=found,
+            **({"source": "tes"} if tes else {}))
+
+
+def lines(text):
+    """The two lines, the API process's and the listener's."""
+    run = text.split("Run directories left by a restart</span>")[1].split("</div>")[0]
+    task = text.split("Task directories left by a restart</span>")[1].split("</div>")[0]
+    return run, task
 
 
 def test_without_a_run_root_the_node_says_nothing_is_looked_for(engine):
-    text = web(engine).get("/ui/node").text
-    assert "Run directories left by a restart" in text
-    assert "Not looked for: BIOCHEF_RUN_ROOT is not set" in text
+    run, task = lines(web(engine).get("/ui/node").text)
+    assert "Not looked for: BIOCHEF_RUN_ROOT is not set, so run directories" in run
+    assert "Not looked for: BIOCHEF_RUN_ROOT is not set, so task directories" in task
 
 
-def test_with_a_run_root_and_none_left_the_node_says_so(engine):
-    text = web(engine, run_root="/srv/runs").get("/ui/node").text
-    assert "None waiting to be removed" in text
+def test_with_a_run_root_and_no_start_in_the_trail_it_says_so(engine):
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    assert "Not looked for yet: no start is in the audit trail" in run
+    assert "Not looked for yet: no start is in the audit trail" in task
 
 
-def test_directories_left_by_a_restart_are_counted_with_when_they_go(engine):
+@pytest.mark.parametrize("tes", [False, True])
+def test_none_found_at_the_last_start(engine, trail, tes):
+    a_start(trail, found=0, tes=tes)
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    mine, other = (task, run) if tes else (run, task)
+    assert "None found at the last start (7 Dec 10:07)" in mine
+    assert "Not looked for yet" in other, "one process's start says nothing of the other's"
+
+
+@pytest.mark.parametrize("tes", [False, True])
+def test_found_and_waiting_says_when_they_go(engine, trail, tes):
+    a_start(trail, found=1, tes=tes)
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    mine = task if tes else run
+    assert "1 found at the last start (7 Dec 10:07), removed by 11:07" in mine
+    assert "text-warn" in mine
+
+
+@pytest.mark.parametrize("tes", [False, True])
+def test_found_and_removed_says_when_they_went_until_the_next_start(engine, trail, tes):
+    a_start(trail, found=1, tes=tes)
+    # Removed a little after it was due, when the next pass came round.
+    written(trail, "node.workspace.orphan_removed", "2026-12-07T11:09:05+00:00",
+            directory="biochef-run-k7pq", **(TES if tes else {}))
+    # The next day, with other events in between, it still says what that start found.
+    written(trail, "run.state", "2026-12-08T09:00:00+00:00", run_id="run_2")
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    mine = task if tes else run
+    assert "1 found at the last start (7 Dec 10:07), removed at 11:09" in mine
+
+
+def test_the_next_start_replaces_what_the_last_one_found(engine, trail):
+    a_start(trail, found=2)
+    a_start(trail, found=0, at="2026-12-08T08:00:00+00:00")
+    run, _ = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    assert "None found at the last start (8 Dec 08:00)" in run
+
+
+def test_a_removal_on_another_day_names_the_day(engine, trail):
+    a_start(trail, found=1, due="2026-12-08T10:07:00+00:00")
+    run, _ = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    assert "removed by 8 Dec 10:07" in run
+
+
+def test_one_still_on_disk_is_said_and_named_with_whose_it_is(engine, trail):
     from datetime import datetime, timezone
-    from store import db, repo
-    when = datetime(2026, 12, 4, 15, 30, tzinfo=timezone.utc)
+    a_start(trail, found=1, tes=True)
+    written(trail, "node.workspace.orphan_not_removed", "2026-12-07T11:07:05+00:00",
+            directory="biochef-run-k7pq", **TES)
+    when = datetime(2026, 12, 7, 11, 7, tzinfo=timezone.utc)
     with db.writing(engine) as session:
-        for name in ("biochef-run-a", "biochef-run-b"):
-            repo.record_workspace_dir(session, f"/srv/runs/{name}", kind="run")
-            session.get(repo.WorkspaceDir, f"/srv/runs/{name}").remove_at = when
-        repo.record_workspace_dir(session, "/srv/runs/biochef-run-live", kind="run")
-    text = web(engine, run_root="/srv/runs").get("/ui/node").text
-    assert "2 found at the last start, removed by" in text and "15:30" in text
-
-
-def test_a_directory_that_stayed_on_disk_is_named_with_what_to_do(engine):
-    from datetime import datetime, timezone
-    from store import db, repo
-    when = datetime(2026, 12, 4, 15, 30, tzinfo=timezone.utc)
-    with db.writing(engine) as session:
-        repo.record_workspace_dir(session, "/srv/runs/biochef-run-stuck", kind="run")
-        row = session.get(repo.WorkspaceDir, "/srv/runs/biochef-run-stuck")
+        workspace_records.record_workspace_dir(session, "/srv/runs/biochef-run-k7pq", kind="tes_task",
+                                  run_id="task-1")
+        row = session.get(workspace_records.WorkspaceDir, "/srv/runs/biochef-run-k7pq")
+        row.remove_at = row.removal_failed_at = when
+        workspace_records.record_workspace_dir(session, "/srv/runs/biochef-run-r2", kind="run")
+        row = session.get(workspace_records.WorkspaceDir, "/srv/runs/biochef-run-r2")
         row.remove_at = row.removal_failed_at = when
     text = web(engine, run_root="/srv/runs").get("/ui/node").text
-    assert "Could not be removed" in text and "biochef-run-stuck" in text
-    assert "Remove them as a user that may, or restart the agent" in text
-    assert "None waiting to be removed" in text
+    _, task = lines(text)
+    assert "1 found at the last start (7 Dec 10:07): 1 still on disk" in task
+    assert "Could not be removed" in text
+    assert "biochef-run-k7pq · TES listener" in text
+    assert "biochef-run-r2 · API process" in text
+    assert "restart the agent or the TES listener, whichever is named" in text
+
+
+@pytest.mark.parametrize("tes,words", [
+    (False, "Run directories left by a restart looked for at start, 2 found"),
+    (True, "Task directories left by a restart looked for at start, 2 found"),
+])
+def test_the_start_event_is_in_words(engine, trail, tes, words):
+    audit.record("node.workspace.orphans_checked", found=2, **(TES if tes else {}))
+    assert words in audit_text(engine)
+
+
+@pytest.mark.parametrize("name,words", [
+    ("node.workspace.orphan_found", "Task directory left by a restart found, kept for now"),
+    ("node.workspace.orphan_removed", "Task directory left by a restart removed"),
+    ("node.workspace.orphan_not_finished", "What a lost task left could not be ended"),
+])
+def test_the_listeners_events_say_task(engine, trail, name, words):
+    audit.record(name, source="tes", task_id="task-1")
+    assert words in audit_text(engine)
