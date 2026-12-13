@@ -259,3 +259,27 @@ def test_a_node_with_a_run_root_that_exists_starts(tmp_path, monkeypatch):
     with TestClient(main.app):
         pass
     assert main.WORKSPACES is not None
+
+
+def test_the_upgrade_note_quotes_the_message_a_node_without_a_run_root_gives(
+        tmp_path, monkeypatch):
+    """UPGRADING.md tells an operator what they will see; it must be what they see."""
+    import re
+    from fastapi.testclient import TestClient
+    note = (Path(__file__).resolve().parent.parent / "UPGRADING.md").read_text()
+    section = note[note.index("## A node needs `BIOCHEF_RUN_ROOT`"):]
+    quoted = re.search(r"```\n(.+?) \.\.\.\n```", section).group(1)
+    _start_the_service(tmp_path, monkeypatch, None)
+    with pytest.raises(main.RunRootMissing) as refused:
+        with TestClient(main.app):
+            pass
+    assert str(refused.value).startswith(quoted)
+    assert "UPGRADING.md" in str(refused.value)
+
+
+def test_the_listener_without_a_run_root_points_to_the_upgrade_note(tmp_path):
+    from tesapi import config as settings
+    with pytest.raises(settings.ConfigError) as refused:
+        settings.load({"BIOCHEF_AUDIT_LOG": str(tmp_path / "audit.jsonl")})
+    assert "BIOCHEF_RUN_ROOT" in str(refused.value)
+    assert "UPGRADING.md" in str(refused.value)

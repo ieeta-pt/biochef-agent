@@ -968,7 +968,7 @@ def require_run_root():
             f"BIOCHEF_RUN_ROOT={RUN_ROOT or ''!r} is not a directory that exists, "
             f"and a node does not start without one: its runs' directories are "
             f"made there, and only there is what a restart leaves behind found "
-            f"and removed. The agent does not create it.")
+            f"and removed. The agent does not create it. See UPGRADING.md")
 
 
 class NetworkCheckFailed(RuntimeError):

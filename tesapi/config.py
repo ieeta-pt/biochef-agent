@@ -199,7 +199,8 @@ def load(values=None) -> Config:
         raise ConfigError(f"BIOCHEF_RUN_ROOT={run_root!r} must be a directory that "
                           f"exists: the listener runs on a node, and a node does not "
                           f"start without one, where its tasks' directories are made "
-                          f"and what a restart leaves behind is found")
+                          f"and what a restart leaves behind is found. See "
+                          f"UPGRADING.md")
     host = get("BIOCHEF_TESAPI_HOST", "127.0.0.1")
     port = _integer("BIOCHEF_TESAPI_PORT", get("BIOCHEF_TESAPI_PORT", "8082"), 1, 65535)
     cert, key = get("BIOCHEF_TESAPI_TLS_CERT"), get("BIOCHEF_TESAPI_TLS_KEY")
