@@ -12,6 +12,7 @@ payload is a coordinator follow-up.
 
 import hashlib
 import json
+import logging
 import os
 from datetime import timedelta
 
@@ -21,6 +22,7 @@ from node.decisions import canonical
 from node.verify import es256_valid, parse_time
 from store import db, repo
 
+logger = logging.getLogger(__name__)
 
 EVENT_APPLIED = "node.rems.applied"
 
@@ -178,6 +180,10 @@ class Intake:
                 if str(refused) == identity.NO_KEYS:
                     continue    # LS Login unreachable: tried again on the next tick
                 results.append((key, None, str(refused)))
+            except Exception:                                # noqa: BLE001
+                # Not a refusal: this member stays unchecked, the others are written.
+                logger.exception("the identity check of %s in study version %s failed",
+                                 key.member, key.study_version_id)
         with db.writing(self.bind) as session:
             for key, claims, error in results:
                 if claims is not None:
