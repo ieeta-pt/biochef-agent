@@ -45,7 +45,7 @@ from node.request_path import RequestPath
 from node.requests import VisaCheck
 from node.sda import SdaSource
 from retention import Retained
-from store import db
+from store import db, migrate
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
                       make_step_log_names, read_node_logs)
 from bodylimit import BodySizeLimitMiddleware, MAX_UPLOAD_BYTES
@@ -66,6 +66,8 @@ async def _node_lifespan(_app):
     does, with one step, and the agent does not start if it does not.
     """
     global API_LOOP
+    require_run_root()
+    require_current_schema()
     record_isolation_choice()
     prepare_node_workspaces()
     await asyncio.to_thread(check_runner_network)
@@ -963,6 +965,51 @@ def record_isolation_choice():
                         setting="BIOCHEF_REQUIRE_NETWORK_ISOLATION=false")
 
 
+class RunRootMissing(RuntimeError):
+    """A node was started without a directory of its own for its runs."""
+
+
+def require_run_root():
+    """On a node, refuse to start unless BIOCHEF_RUN_ROOT is a directory that exists.
+
+    Without it a run's directory is made in the system's shared temporary
+    directory, where nothing looks for what a restart leaves behind. Checked
+    before anything else at start, so a node that is refused writes nothing and
+    makes no directory. The agent does not create it. An agent that is not a
+    node starts without it.
+    """
+    if node_runtime.mode() is None:
+        return
+    if not RUN_ROOT or not os.path.isdir(RUN_ROOT):
+        raise RunRootMissing(
+            f"BIOCHEF_RUN_ROOT={RUN_ROOT or ''!r} is not a directory that exists, "
+            f"and a node does not start without one: its runs' directories are "
+            f"made there, and only there is what a restart leaves behind found "
+            f"and removed. The agent does not create it. See UPGRADING.md")
+
+
+class SchemaNotCurrent(RuntimeError):
+    """A node was started against a database that is not at the latest migration."""
+
+
+def require_current_schema():
+    """On a node, refuse to start against a database that is not at the latest migration.
+
+    The page and the TES listener already refuse it. Against an older database
+    the API process would fail later, with an error from the database that does
+    not say what to do. Checked right after BIOCHEF_RUN_ROOT, before anything is
+    written to the audit log. An agent that is not a node checks nothing.
+    """
+    if node_runtime.mode() is None:
+        return
+    bind = db.engine()
+    if not migrate.is_current(bind):
+        raise SchemaNotCurrent(
+            f"the database schema is not current; run: python -m store migrate. "
+            f"It is at {migrate.current(bind) or 'no migration'}, and this agent "
+            f"needs {migrate.head()}. See UPGRADING.md")
+
+
 class NetworkCheckFailed(RuntimeError):
     """The runner says it isolates the network, and a step showed it does not."""
 
@@ -1066,6 +1113,9 @@ def start_node_worker():
         left_behind = node_workspaces.find_left_behind(
             session, RUN_ROOT, started_at=NODE_STARTED_AT,
             keep_seconds=retention_keep_seconds(), now=node_workspaces.now())
+        if RUN_ROOT:
+            # What the Node screen says this start found, until the next one.
+            node_workspaces.checked(left_behind)
     # Outside the transaction: under rootful podman this waits on root's helper.
     node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
     keys = node_keys.load()

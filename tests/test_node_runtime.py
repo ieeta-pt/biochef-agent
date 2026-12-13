@@ -311,6 +311,19 @@ def test_a_cancellation_from_the_page_reaches_the_api_process(engine):
     assert cancelled == ["run_1"]
 
 
+def test_an_intake_that_fails_does_not_end_the_tick(engine, monkeypatch, caplog):
+    class Broken:
+        def advance(self, now):
+            raise RuntimeError("not what REMS sends")
+
+    made = worker(engine, intake=Broken())
+    clocks = []
+    monkeypatch.setattr(made, "_clocks", clocks.append)
+    made.tick(NOW)
+    assert clocks == [NOW], "the clean-up clock still runs"
+    assert "the intake failed; the tick goes on" in caplog.text
+
+
 def test_cancelling_uses_the_existing_logic(monkeypatch):
     runs = RunStore()
     monkeypatch.setattr(main, "RUNS", runs)

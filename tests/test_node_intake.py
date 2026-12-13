@@ -318,6 +318,28 @@ def test_the_intake_checks_identities_with_an_issuer_and_needs_no_vault(tmp_path
     assert made.verifier.issuer == "https://login.example.org/oidc/" and made.rems is None
 
 
+def test_an_unexpected_error_checking_one_member_leaves_the_others_checked(node, monkeypatch,
+                                                                         caplog):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+
+    def check(key, verifier):
+        if key.member == ANA.member:
+            raise TypeError("not what a token looks like")
+        return {"sub": key.ls_aai_id}
+
+    monkeypatch.setattr(intake.identity, "check_token", check)
+    step = intake.Intake(engine, verifier=object())
+    step.advance(NOW)
+    with db.reading(engine) as session:
+        found = {key.member: key for key in repo.member_keys(session, row.id)}
+        ana, bruno = found[ANA.member], found[BRUNO.member]
+        assert bruno.identity_verified
+        assert not ana.identity_verified and ana.identity_error is None, "unchecked, not refused"
+        assert [key.member for key in repo.unchecked_member_keys(session)] == [ANA.member]
+    assert "the identity check of m-01" in caplog.text
+
+
 def test_no_application_for_a_member_whose_identity_is_not_verified(node):
     engine, node_keys = node
     row = ready(engine, node_keys)
