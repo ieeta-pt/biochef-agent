@@ -52,3 +52,23 @@ Snakemake has no setting for the binary. It runs `apptainer` if one is on `PATH`
 ### What to do
 
 Set `BIOCHEF_APPTAINER_BINARY` to the absolute path of the binary, for example the output of `command -v apptainer`. The agent refuses to start if the binary does not say `apptainer version`. For SingularityCE, use `BIOCHEF_RUNNER=singularity`, whose binary must say `singularity-ce version`.
+
+## A node needs `BIOCHEF_RUN_ROOT`
+
+### What you will see
+
+After the update, a node whose `BIOCHEF_RUN_ROOT` is unset, or is not a directory that exists, stops at start with:
+
+```
+BIOCHEF_RUN_ROOT='' is not a directory that exists, and a node does not start without one: ...
+```
+
+`python -m tesapi` stops the same way and names the same variable. An agent that is not a node, one with no `BIOCHEF_EGRESS_MODE`, is not affected.
+
+### Why
+
+Without it, the directory of a run, and of a TES task, is made in the system's shared temporary directory. Nothing looks there for what a restart leaves behind, so files made from a study's data could stay on disk for good.
+
+### What to do
+
+Create a directory of the agent's own and set `BIOCHEF_RUN_ROOT` to it, for the API process and for the TES listener if you run it. The agent does not create the directory. A node under rootful podman already has it set, because that runner does not start without it.

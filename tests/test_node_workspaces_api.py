@@ -201,3 +201,85 @@ def test_without_a_run_root_the_api_process_writes_no_start_event(tmp_path, monk
     loop = main.start_node_worker()
     loop.stop()
     assert _checked(tmp_path) == []
+
+
+# A node does not start without BIOCHEF_RUN_ROOT
+
+
+def _start_the_service(tmp_path, monkeypatch, root):
+    """The service's own start, with a runner whose choice goes on the record."""
+    from runner import SubprocessRunner
+    _start_a_node(tmp_path, monkeypatch, root)
+    monkeypatch.setenv("BIOCHEF_REQUIRE_NETWORK_ISOLATION", "false")
+    monkeypatch.setattr(main, "RUNNER", SubprocessRunner())
+    monkeypatch.setattr(main, "check_runner_network", lambda: None)
+
+
+def _trail(tmp_path):
+    trail = tmp_path / "audit.jsonl"
+    return trail.read_text().splitlines() if trail.exists() else []
+
+
+def test_a_node_without_a_run_root_does_not_start(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    _start_the_service(tmp_path, monkeypatch, None)
+    with pytest.raises(main.RunRootMissing, match="BIOCHEF_RUN_ROOT"):
+        with TestClient(main.app):
+            pass
+    assert _trail(tmp_path) == []
+
+
+@pytest.mark.parametrize("kind", ["missing", "a file"])
+def test_a_node_whose_run_root_is_not_a_directory_does_not_start(tmp_path, monkeypatch,
+                                                                kind):
+    from fastapi.testclient import TestClient
+    root = tmp_path / "runs"
+    if kind == "a file":
+        root.write_text("")
+    _start_the_service(tmp_path, monkeypatch, str(root))
+    with pytest.raises(main.RunRootMissing, match="BIOCHEF_RUN_ROOT"):
+        with TestClient(main.app):
+            pass
+    assert _trail(tmp_path) == []
+
+
+def test_an_agent_that_is_not_a_node_starts_without_a_run_root(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    _start_the_service(tmp_path, monkeypatch, None)
+    monkeypatch.delenv("BIOCHEF_EGRESS_MODE")
+    with TestClient(main.app):
+        pass
+
+
+def test_a_node_with_a_run_root_that_exists_starts(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    root = tmp_path / "runs"
+    root.mkdir()
+    _start_the_service(tmp_path, monkeypatch, str(root))
+    with TestClient(main.app):
+        pass
+    assert main.WORKSPACES is not None
+
+
+def test_the_upgrade_note_quotes_the_message_a_node_without_a_run_root_gives(
+        tmp_path, monkeypatch):
+    """UPGRADING.md tells an operator what they will see; it must be what they see."""
+    import re
+    from fastapi.testclient import TestClient
+    note = (Path(__file__).resolve().parent.parent / "UPGRADING.md").read_text()
+    section = note[note.index("## A node needs `BIOCHEF_RUN_ROOT`"):]
+    quoted = re.search(r"```\n(.+?) \.\.\.\n```", section).group(1)
+    _start_the_service(tmp_path, monkeypatch, None)
+    with pytest.raises(main.RunRootMissing) as refused:
+        with TestClient(main.app):
+            pass
+    assert str(refused.value).startswith(quoted)
+    assert "UPGRADING.md" in str(refused.value)
+
+
+def test_the_listener_without_a_run_root_points_to_the_upgrade_note(tmp_path):
+    from tesapi import config as settings
+    with pytest.raises(settings.ConfigError) as refused:
+        settings.load({"BIOCHEF_AUDIT_LOG": str(tmp_path / "audit.jsonl")})
+    assert "BIOCHEF_RUN_ROOT" in str(refused.value)
+    assert "UPGRADING.md" in str(refused.value)

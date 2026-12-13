@@ -55,6 +55,7 @@ async def _node_lifespan(_app):
     Before anything, a runner that says it keeps steps off the network shows it
     does, with one step, and the agent does not start if it does not.
     """
+    require_run_root()
     record_isolation_choice()
     prepare_node_workspaces()
     await asyncio.to_thread(check_runner_network)
@@ -945,6 +946,29 @@ def record_isolation_choice():
     return audit.record(EVENT_ISOLATION_NOT_REQUIRED, runner=RUNNER.name,
                         network=RUNNER.guarantees["network"],
                         setting="BIOCHEF_REQUIRE_NETWORK_ISOLATION=false")
+
+
+class RunRootMissing(RuntimeError):
+    """A node was started without a directory of its own for its runs."""
+
+
+def require_run_root():
+    """On a node, refuse to start unless BIOCHEF_RUN_ROOT is a directory that exists.
+
+    Without it a run's directory is made in the system's shared temporary
+    directory, where nothing looks for what a restart leaves behind. Checked
+    before anything else at start, so a node that is refused writes nothing and
+    makes no directory. The agent does not create it. An agent that is not a
+    node starts without it.
+    """
+    if node_runtime.mode() is None:
+        return
+    if not RUN_ROOT or not os.path.isdir(RUN_ROOT):
+        raise RunRootMissing(
+            f"BIOCHEF_RUN_ROOT={RUN_ROOT or ''!r} is not a directory that exists, "
+            f"and a node does not start without one: its runs' directories are "
+            f"made there, and only there is what a restart leaves behind found "
+            f"and removed. The agent does not create it. See UPGRADING.md")
 
 
 class NetworkCheckFailed(RuntimeError):

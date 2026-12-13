@@ -25,6 +25,7 @@ from runner import RunResult
 from store import db, repo
 from tesapi import records, tasks
 from tesapi import __main__ as tes_main
+from tesapi import config as settings
 from tesapi.app import create_app
 from tests.test_tes_api import (IMAGE, RecordingRunner, alice, api,  # noqa: F401
                                 migrated_database, settled, task, url, wait, world)
@@ -483,21 +484,14 @@ def test_a_network_check_whose_directory_cannot_be_recorded_does_not_run(world,
     assert seen == [] and os.listdir(world.runs) == []
 
 
-# R7 and case 8: without BIOCHEF_RUN_ROOT nothing is looked for
+# R7 and case 8: the listener does not start without BIOCHEF_RUN_ROOT
 
 
-def test_without_a_run_root_nothing_is_looked_for_or_removed(world, monkeypatch):
-    clock = Clock(monkeypatch, STARTS)
-    path = left_by_a_listener(world)
-    runner_ = Ending()
-    app = listener(world, runner_, BIOCHEF_RUN_ROOT="")
-    with TestClient(app):
-        clock.moment = DUE + timedelta(days=1)
-        assert app.state.engine.remove_due() == []
-    assert runner_.finished == []
-    assert rows(world)[path].remove_at is None and os.path.isdir(path)
-    assert events(world, workspace_records.EVENT_CHECKED) == []
-    assert events(world, workspace_records.EVENT_FOUND) == []
+@pytest.mark.parametrize("run_root", ["", "missing"])
+def test_without_a_run_root_the_listener_does_not_start(world, tmp_path, run_root):
+    value = str(tmp_path / run_root) if run_root else ""
+    with pytest.raises(settings.ConfigError, match="BIOCHEF_RUN_ROOT"):
+        world.config(BIOCHEF_RUN_ROOT=value)
 
 
 def test_each_start_with_a_run_root_says_how_many_it_found(world, monkeypatch):
