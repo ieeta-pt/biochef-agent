@@ -23,6 +23,10 @@ For each request not checked yet, the tick:
    is cleared from the request in the same transaction: it is not needed again;
 5. for an accepted request, starts the run in this process with the inputs matched.
 
+In `own`, LS Login refusing the node's own client (lslogin.ClientRejected) is a
+configuration problem, not the member's: the request waits, and the Node screen
+says so until LS Login takes the client again.
+
 Inputs follow a provisional convention until the payload maps them (coordinator
 follow-up): each input node of the workflow takes the one dataset file named after
 it (`reads` takes `reads` or `reads.fastq`). Anything it cannot match is refused,
@@ -39,6 +43,7 @@ import hashlib
 import logging
 import os
 
+import audit
 import datasource
 from datasource import DataSourceError
 from node import age, datasets, lslogin, member_token, rems as rems_client, requests, tokens
@@ -51,6 +56,12 @@ logger = logging.getLogger(__name__)
 
 STAGING_MARGIN = 300
 """Seconds an access token must have left when an archive fetch asks for it."""
+
+EVENT_CLIENT_REFUSED = "node.lslogin.client_refused"
+EVENT_CLIENT_ACCEPTED = "node.lslogin.client_accepted"
+
+_UNREAD = object()
+
 
 class CheckedAgain(Exception):
     """A request refused at checks 1 to 9 passed them when its verdict was written:
@@ -199,9 +210,17 @@ class RequestPath:
         self.can_start = can_start or (lambda: True)
         self.sda = sda
         self.local_root = local_root
+        # What the Node screen last showed about the node's own client (own only).
+        self._client_shown = _UNREAD
 
     def tick(self, now=None):
         now = now or repo.utcnow()
+        try:
+            self._requests(now)
+        finally:
+            self._record_client(now)
+
+    def _requests(self, now):
         with db.reading(self.bind) as session:
             if repo.site_list_expired(session, now):
                 return      # held, unchecked, until the site list is current (7.4)
@@ -211,6 +230,10 @@ class RequestPath:
                 return
             try:
                 self._one(request_id, now)
+            except lslogin.ClientRejected as refused:
+                # The node's own client, not the member: the Node screen says so.
+                logger.warning("request %s waits: LS Login refuses the node's client (%s)",
+                               request_id, refused)
             except (lslogin.Unavailable, rems_client.Unavailable, rems_client.RemsError,
                     ArchiveUnavailable) as failure:
                 # LS Login, REMS or the archive is down, or REMS refused a call:
@@ -222,6 +245,28 @@ class RequestPath:
             except Exception:                            # noqa: BLE001
                 # One request's error leaves it unchecked, and the others go on.
                 logger.exception("request %s could not be checked; it waits", request_id)
+
+    def _record_client(self, now):
+        """In `own`, whether LS Login took the node's own client at its last answer,
+        for the Node screen. Written, and audited, only when that changes."""
+        if self.vault is None:
+            return
+        answer = self.vault.client.client_answer
+        if answer is None:
+            return      # LS Login has not answered the node's client yet
+        refused = None if answer == lslogin.CLIENT_ACCEPTED else answer
+        with db.writing(self.bind) as session:
+            if self._client_shown is _UNREAD:
+                status = repo.node_status(session)
+                self._client_shown = None if status is None else status.lslogin_client_refused
+            if refused == self._client_shown:
+                return
+            repo.record_lslogin_client(session, refused=refused, now=now)
+        if refused is None:
+            audit.record(EVENT_CLIENT_ACCEPTED)
+        else:
+            audit.record(EVENT_CLIENT_REFUSED, code=refused)
+        self._client_shown = refused
 
     def _subject(self, request_id):
         with db.reading(self.bind) as session:

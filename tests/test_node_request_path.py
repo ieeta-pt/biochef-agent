@@ -20,11 +20,22 @@ ONE_INPUT = {"nodes": [{"id": "reads", "type": "inputWorkflowNode"},
                         "targetHandle": "in"}]}
 
 
-class FakeVault:
-    """The node's own tokens (`own`): none held until a request's token is exchanged."""
+class FakeNodeClient:
+    """The vault's LS Login client: only what the Node screen reads of it."""
 
-    def __init__(self, token=None, refuse=False):
+    def __init__(self):
+        self.client_answer = None
+
+
+class FakeVault:
+    """The node's own tokens (`own`): none held until a request's token is exchanged.
+
+    `refuse_client` is LS Login refusing the node's own client, not the token.
+    """
+
+    def __init__(self, token=None, refuse=False, refuse_client=False):
         self.token, self.refuse, self.asked, self.exchanged = token, refuse, [], []
+        self.refuse_client, self.client = refuse_client, FakeNodeClient()
 
     def access_for(self, version_id, member, now=None, *, valid_for=tokens.ACCESS_MARGIN):
         self.asked.append((member, valid_for))
@@ -35,6 +46,10 @@ class FakeVault:
     def exchange_for(self, version_id, member, *, ls_aai_id, request_id, access_token,
                      ends_at, now=None):
         self.exchanged.append((member, ls_aai_id, request_id, access_token))
+        if self.refuse_client:
+            self.client.client_answer = "invalid_client"
+            raise lslogin.ClientRejected("invalid_client")
+        self.client.client_answer = lslogin.CLIENT_ACCEPTED
         if self.refuse:
             raise tokens.NoToken("LS Login refused it")
         self.token = "own-SECRET"
@@ -647,3 +662,42 @@ def test_an_error_in_one_request_leaves_it_unchecked_and_the_others_go_on(  # no
     step.tick(NOW)
     assert verdict(engine, "req_1") == (None, None, None)
     assert verdict(engine, "req_2")[0] == "accepted"
+
+
+# LS Login refusing the node's own client (`own`)
+
+
+def client_events(trail):
+    import json
+    return [json.loads(line)["event"] for line in trail.read_text().splitlines()
+            if '"node.lslogin.client_' in line]
+
+
+def client_refused(engine):  # noqa: F811
+    with db.reading(engine) as session:
+        status = repo.node_status(session)
+        return None if status is None else status.lslogin_client_refused
+
+
+def test_a_refused_node_client_holds_the_request_and_shows_until_it_is_taken(  # noqa: F811
+        engine, data, tmp_path):
+    deliver(engine)
+    vault = FakeVault(refuse_client=True)
+    step = path(engine, data, mode="own", vault=vault)
+    step.tick(NOW)
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None) and sealed_token_of(engine) is not None
+    assert client_refused(engine) == "invalid_client"
+    assert client_events(tmp_path / "audit.jsonl") == ["node.lslogin.client_refused"]
+    vault.refuse_client = False
+    step.tick(NOW)
+    assert verdict(engine)[0] == "accepted"
+    assert client_refused(engine) is None
+    assert client_events(tmp_path / "audit.jsonl") == ["node.lslogin.client_refused",
+                                                       "node.lslogin.client_accepted"]
+
+
+def test_nothing_is_shown_before_ls_login_answers_the_node_client(engine, data):  # noqa: F811
+    path(engine, data, mode="own").tick(NOW)
+    with db.reading(engine) as session:
+        assert repo.node_status(session) is None

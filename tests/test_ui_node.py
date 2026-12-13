@@ -593,3 +593,25 @@ def test_the_listeners_events_say_task(engine, trail, name, words):
 def test_the_member_token_mode_is_on_the_node_page(engine, mode, shown):
     text = web(engine, member_token=mode).get("/ui/node").text
     assert '<span class="text-label">Member token</span>' in text and shown in text
+
+
+@pytest.mark.parametrize(("mode", "refused", "shown"), [
+    ("own", "invalid_client", True),
+    ("own", None, False),
+    ("request", "invalid_client", False),
+])
+def test_a_refused_node_client_is_on_the_node_page_in_own(engine, mode, refused, shown):
+    with db.writing(engine) as session:
+        repo.record_lslogin_client(session, refused=refused)
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert ("LS Login refuses this node&#39;s client (invalid_client)" in text) is shown
+    assert ("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE" in text) is shown
+
+
+@pytest.mark.parametrize("name,words", [
+    ("node.lslogin.client_refused", "LS Login refused the node&#39;s own client (invalid_client)"),
+    ("node.lslogin.client_accepted", "LS Login took the node&#39;s own client again"),
+])
+def test_the_client_events_are_in_words(engine, trail, name, words):
+    audit.record(name, code="invalid_client")
+    assert words in audit_text(engine)
