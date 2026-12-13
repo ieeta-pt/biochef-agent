@@ -413,8 +413,8 @@ def test_a_request_after_the_visa_value_changed_records_the_new_binding(engine,
         datasets.sync(session, KEYS, NODE, {"EGAD1": datasets.Entry("x", other)})
     deliver(engine, request_id="req_2")
     before, after = [event["bindings"]["EGAD1"] for event in checked_events(tmp_path)]
-    assert before == datasets.binding_hash("x", VALUE)
-    assert after == datasets.binding_hash("x", other)
+    assert before == datasets.binding_hash("x", VALUE, datasets.LOCALPATH)
+    assert after == datasets.binding_hash("x", other, datasets.LOCALPATH)
 
 
 def test_7_verify_on_a_repeat_before_its_first_check_is_refused(engine):
