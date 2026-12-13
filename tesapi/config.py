@@ -194,6 +194,12 @@ def load(values=None) -> Config:
     if not get("BIOCHEF_AUDIT_LOG"):
         raise ConfigError("BIOCHEF_AUDIT_LOG must be set: the listener starts "
                           "nothing it cannot put on the record")
+    run_root = get("BIOCHEF_RUN_ROOT")
+    if not run_root or not os.path.isdir(run_root):
+        raise ConfigError(f"BIOCHEF_RUN_ROOT={run_root!r} must be a directory that "
+                          f"exists: the listener runs on a node, and a node does not "
+                          f"start without one, where its tasks' directories are made "
+                          f"and what a restart leaves behind is found")
     host = get("BIOCHEF_TESAPI_HOST", "127.0.0.1")
     port = _integer("BIOCHEF_TESAPI_PORT", get("BIOCHEF_TESAPI_PORT", "8082"), 1, 65535)
     cert, key = get("BIOCHEF_TESAPI_TLS_CERT"), get("BIOCHEF_TESAPI_TLS_KEY")

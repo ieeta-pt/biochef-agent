@@ -12,9 +12,9 @@ A directory whose run or task never finished, because the process stopped first,
 is otherwise known to nobody after a restart, and stays on disk for good. At the
 next start, with BIOCHEF_RUN_ROOT set, each process finds these from its own
 records: one made before this process started is audited, given the usual
-retention time, and removed when it runs out. Without BIOCHEF_RUN_ROOT the
-directories are in the system's shared temporary directory, and nothing is
-looked for there.
+retention time, and removed when it runs out. On an agent that is not a node,
+without BIOCHEF_RUN_ROOT, the directories are in the system's shared temporary
+directory, and nothing is looked for there. A node does not start without it.
 
 Each process only ever touches the kinds it records. The API process never finds,
 ends or removes a directory of the listener's, which may belong to a task that is
