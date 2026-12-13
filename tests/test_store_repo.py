@@ -956,3 +956,41 @@ def test_foreign_keys_are_enforced(engine):
 def test_versions_states_are_the_spec_ones():
     assert {state.value for state in VersionState} == {
         "pending", "approved", "refused", "withdrawn", "superseded"}
+
+
+# A thread's open writes
+
+
+def test_open_write_is_the_session_of_the_write_this_thread_has_open(engine):
+    assert db.open_write(engine) is None
+    with db.writing(engine) as session:
+        assert db.open_write(engine) is session
+    assert db.open_write(engine) is None
+
+
+def test_open_write_is_none_after_a_write_that_ended_in_an_exception(engine):
+    with pytest.raises(RuntimeError):
+        with db.writing(engine):
+            raise RuntimeError("refused")
+    assert db.open_write(engine) is None
+
+
+def test_a_read_is_not_an_open_write(engine):
+    with db.reading(engine):
+        assert db.open_write(engine) is None
+
+
+def test_another_threads_write_is_not_this_ones(engine):
+    seen = []
+    with db.writing(engine):
+        thread = threading.Thread(target=lambda: seen.append(db.open_write(engine)))
+        thread.start()
+        thread.join()
+    assert seen == [None]
+
+
+def test_a_write_on_another_database_is_not_this_ones(engine, tmp_path):
+    (tmp_path / "other").mkdir()
+    other = fresh_database(tmp_path / "other")[1]
+    with db.writing(other):
+        assert db.open_write(engine) is None
