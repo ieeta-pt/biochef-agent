@@ -13,6 +13,8 @@ to do about them is in `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_RUN_ROOT`.** A node, which is an agent with `BIOCHEF_EGRESS_MODE` set, and its TES listener refuse to start unless `BIOCHEF_RUN_ROOT` is a directory that exists. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
+- **A node checks its database at start.** A node's API process refuses to start against a database that is not at the latest migration, as the page and the TES listener already do, and says to run `python -m store migrate`. This update brings migration 0009, the record of the directories a node makes. See `UPGRADING.md`.
+
 ### Added
 
 - **A `tes` runner:** `BIOCHEF_RUNNER=tes` sends each step to a GA4GH TES server that already exists, such as Funnel, through the `tes-step` script. The image is only ever given by digest, the task holds no environment and no secret, and the files that come back are checked by SHA-256 before they are placed. `tes-step-root`, called through one sudo rule, gives the files of a server running as root back to the agent. Its network and filesystem guarantees are `attested` from `BIOCHEF_TES_ISOLATION`, so `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` is needed to use it. See the README. `BIOCHEF_TES_AUTH` is `bearer`, `basic` (a user and a password file) or `none`. Tested in CI against a stand-in and against Funnel v0.12.2, with and without its basic authentication, built from its tag's commit; Funnel mounts inputs read-only, so the step runs in a copy of the workspace.
