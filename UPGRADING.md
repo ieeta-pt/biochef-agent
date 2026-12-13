@@ -33,7 +33,7 @@ Choose one:
 ### Also at start
 
 - A runner whose network isolation is enforced now runs one step when the API process starts, to show that the step has no network. If the step finds a route or an address besides loopback, or cannot read its routes, the agent does not start, and the audit trail says why (`node.runner.network_check`). With `BIOCHEF_NETWORK_PROBE=host:port`, the step also tries to reach a host the agent itself can reach.
-- On a node, run `python -m store migrate` after updating, for migration 0005, and for 0006 and 0007 if you run the TES API (`python -m tesapi` stops at start against a database without it).
+- On a node, run `python -m store migrate` after updating, for migration 0006, and for 0007 and 0008 if you run the TES API (`python -m tesapi` stops at start against a database without it).
 
 ## Apptainer needs the path of its binary
 
@@ -52,3 +52,43 @@ Snakemake has no setting for the binary. It runs `apptainer` if one is on `PATH`
 ### What to do
 
 Set `BIOCHEF_APPTAINER_BINARY` to the absolute path of the binary, for example the output of `command -v apptainer`. The agent refuses to start if the binary does not say `apptainer version`. For SingularityCE, use `BIOCHEF_RUNNER=singularity`, whose binary must say `singularity-ce version`.
+
+## A node needs `BIOCHEF_RUN_ROOT`
+
+### What you will see
+
+After the update, a node whose `BIOCHEF_RUN_ROOT` is unset, or is not a directory that exists, stops at start with:
+
+```
+BIOCHEF_RUN_ROOT='' is not a directory that exists, and a node does not start without one: ...
+```
+
+`python -m tesapi` stops the same way and names the same variable. An agent that is not a node, one with no `BIOCHEF_EGRESS_MODE`, is not affected.
+
+### Why
+
+Without it, the directory of a run, and of a TES task, is made in the system's shared temporary directory. Nothing looks there for what a restart leaves behind, so files made from a study's data could stay on disk for good.
+
+### What to do
+
+Create a directory of the agent's own and set `BIOCHEF_RUN_ROOT` to it, for the API process and for the TES listener if you run it. The agent does not create the directory. A node under rootful podman already has it set, because that runner does not start without it.
+
+## A node checks its database at start
+
+### What you will see
+
+After the update, a node whose database has not been migrated stops at start with:
+
+```
+the database schema is not current; run: python -m store migrate ...
+```
+
+The page and `python -m tesapi` already stopped this way. Now the API process does too, before it writes anything.
+
+### Why
+
+Before this change the API process started against an older database and failed later, with an error from the database that did not say what to do.
+
+### What to do
+
+Run `python -m store migrate` after updating, before starting the agent. This update brings migration 0009, the record of the directories a node makes.
