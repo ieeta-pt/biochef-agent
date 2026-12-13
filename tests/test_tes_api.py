@@ -853,10 +853,21 @@ def test_a_cancelled_task_stays_cancelled(api):
         assert client.get(f"/v1/tasks/{task_id}", headers=alice()).json()["state"] == "CANCELED"
 
 
-def test_the_listener_writes_to_two_tables_only(api):
+def test_the_listener_writes_to_three_tables_only(api, monkeypatch):
+    """Its tasks, its lease, and the directories it makes, of its own kinds only."""
+    import sqlite3
+    import workspace_records
+    kinds = []
+    real = workspace_records.record_workspace_dir
+
+    def seen(session, path, *, kind, run_id=None, now=None):
+        kinds.append(kind)
+        return real(session, path, kind=kind, run_id=run_id, now=now)
+
+    monkeypatch.setattr(workspace_records, "record_workspace_dir", seen)
     created = api.client.post("/v1/tasks", headers=alice(), json=task(api, ["true"]))
     wait(api, created.json()["id"])
-    import sqlite3
+    settled(api)
     with sqlite3.connect(str(api.tmp / "agent.db")) as connection:
         tables = [name for (name,) in connection.execute(
             "select name from sqlite_master where type='table' and name not like "
@@ -864,7 +875,9 @@ def test_the_listener_writes_to_two_tables_only(api):
         counts = {name: connection.execute(f"select count(*) from {name}").fetchone()[0]
                   for name in tables}
     assert counts.pop("tes_task") == 1 and counts.pop("tes_listener") == 1
+    assert counts.pop("workspace_dir") == 0, "the task's directory went, and its record"
     assert not any(counts.values()), counts
+    assert kinds == ["tes_task"]
 
 
 def test_a_task_the_database_cannot_keep_does_not_run(api, monkeypatch):
@@ -1468,7 +1481,7 @@ def test_the_slots_are_not_the_agents(api):
     engine = api.app.state.engine
     assert engine.config.max_concurrent == 1
     code = ("import sys; import tesapi.app, tesapi.tasks, tesapi.__main__; "
-            "bad = [m for m in ('main', 'ui', 'node', 'runs') "
+            "bad = [m for m in ('main', 'ui', 'node', 'runs', 'store.repo') "
             "if m in sys.modules]; print(bad); sys.exit(1 if bad else 0)")
     done = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT,
                           capture_output=True, text=True)
@@ -1491,6 +1504,29 @@ def test_the_listener_opens_two_tables_of_the_database_and_never_the_other_apps(
         "records.py reads and writes tes_task and tes_listener and no other table"
     assert not re.search(r"store\.repo|RunSummary|Study|Request|Decision|DatasetBinding",
                          records_text)
+
+
+def test_the_module_both_processes_record_directories_with_knows_only_its_table():
+    """workspace_records.py is imported by the listener, so it opens nothing more."""
+    import ast
+    tree = ast.parse((REPO_ROOT / "workspace_records.py").read_text())
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {(alias.name, None) for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported |= {(node.module, alias.name) for alias in node.names}
+    assert imported == {
+        ("logging", None), ("os", None), ("stat", None), ("types", None),
+        ("datetime", "datetime"), ("datetime", "timedelta"), ("datetime", "timezone"),
+        ("sqlmodel", "select"), ("audit", None), ("store", "db"),
+        ("store.models", "WorkspaceDir"), ("workspace", "Workspace")}, imported
+    code = ("import sys; import workspace_records; "
+            "bad = [m for m in ('main', 'ui', 'node', 'runs', 'store.repo') "
+            "if m in sys.modules]; print(bad); sys.exit(1 if bad else 0)")
+    done = subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT,
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 # --------------------------------------------------------------------------

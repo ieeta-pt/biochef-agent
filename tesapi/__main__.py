@@ -17,6 +17,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import audit  # noqa: E402
+import workspace_records  # noqa: E402
 from runner import (ENFORCED, check_network, get_runner,  # noqa: E402
                     require_network_isolation)
 from store import db  # noqa: E402
@@ -54,13 +55,20 @@ def prepare(config, provider):
                 from None
 
 
-def start_checks(config, provider):
+def start_checks(config, provider, bind=None):
+    """`bind`, when given, is where the network check's directory is recorded."""
+    made = removed = None
+    if bind is not None:
+        registry = workspace_records.Registry(bind, noun="network check")
+        made = lambda path: registry.made(path, kind="tes_check")    # noqa: E731
+        removed = registry.forget
+
     def run():
         if not require_network_isolation():
             audit.record("node.runner.isolation_not_required", source=SOURCE,
                          runner=provider.name, network=provider.guarantees["network"])
         result = check_network(provider, root=config.run_root or None,
-                               timeout_s=config.timeout_s)
+                               timeout_s=config.timeout_s, made=made, removed=removed)
         if result is not None:
             audit.record("node.runner.network_check", source=SOURCE,
                          runner=provider.name, ok=result.ok, detail=result.detail)
@@ -87,7 +95,7 @@ def main(argv):
     except (settings.ConfigError, ValueError, StoreError, records.RecordError) as refused:
         print(refused, file=sys.stderr)
         return 1
-    app = create_app(config, provider, start_checks(config, provider), bind)
+    app = create_app(config, provider, start_checks(config, provider, bind), bind)
     options = {}
     if config.tls_cert:
         options = {"ssl_certfile": config.tls_cert, "ssl_keyfile": config.tls_key}

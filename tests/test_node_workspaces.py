@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 
 import audit
+import workspace_records
 import runner
 from node import runtime
 from node import workspaces
@@ -44,7 +45,7 @@ def left_by_a_restart(engine, root, made_at=BEFORE, run_id="run_lost"):
     ws = make_workspace(root)
     ws.write_bytes("result.tsv", b"data")
     with db.writing(engine) as session:
-        repo.record_workspace_dir(session, ws.path, kind="run", run_id=run_id,
+        workspace_records.record_workspace_dir(session, ws.path, kind="run", run_id=run_id,
                                   now=made_at)
     ws.close()
     return ws.path
@@ -65,7 +66,7 @@ def worker(engine, root, retained=None):
 
 def recorded(engine):
     with db.reading(engine) as session:
-        return {row.path: row for row in repo.workspace_dirs(session)}
+        return {row.path: row for row in workspace_records.workspace_dirs(session)}
 
 
 # Found at start, kept for the usual time, then removed
@@ -75,7 +76,7 @@ def test_a_directory_left_by_a_restart_is_audited_and_removed_when_its_time_runs
         engine, root, tmp_path):
     path = left_by_a_restart(engine, root)
     assert start(engine, root) == [path]
-    found = events(tmp_path, workspaces.EVENT_FOUND)
+    found = events(tmp_path, workspace_records.EVENT_FOUND)
     assert [event["directory"] for event in found] == [os.path.basename(path)]
     assert "result.tsv" not in str(found)
     assert recorded(engine)[path].remove_at == NOW + timedelta(seconds=KEEP)
@@ -84,7 +85,7 @@ def test_a_directory_left_by_a_restart_is_audited_and_removed_when_its_time_runs
     assert os.path.isdir(path)
     chosen.tick(now=LATER)
     assert not os.path.exists(path)
-    assert [event["directory"] for event in events(tmp_path, workspaces.EVENT_REMOVED)] \
+    assert [event["directory"] for event in events(tmp_path, workspace_records.EVENT_REMOVED)] \
         == [os.path.basename(path)]
     assert recorded(engine) == {}
 
@@ -120,11 +121,11 @@ def test_without_a_run_root_nothing_is_looked_for_or_removed(engine, root, tmp_p
     assert start(engine, None) == []
     assert recorded(engine)[path].remove_at is None
     with db.writing(engine) as session:
-        row = session.get(repo.WorkspaceDir, path)
+        row = session.get(workspace_records.WorkspaceDir, path)
         row.remove_at = NOW
     worker(engine, None).tick(now=LATER)
     assert os.path.isdir(path)
-    assert events(tmp_path, workspaces.EVENT_FOUND) == []
+    assert events(tmp_path, workspace_records.EVENT_FOUND) == []
 
 
 def test_a_prefixed_directory_nothing_recorded_is_left_alone(engine, root):
@@ -160,11 +161,11 @@ def test_a_link_with_a_run_directorys_name_is_not_followed(engine, root, tmp_pat
     link = os.path.join(os.path.realpath(root), "biochef-run-link")
     os.symlink(target, link)
     with db.writing(engine) as session:
-        repo.record_workspace_dir(session, link, kind="run", now=BEFORE)
+        workspace_records.record_workspace_dir(session, link, kind="run", now=BEFORE)
     assert start(engine, root) == []
     worker(engine, root).tick(now=LATER)
     assert os.path.islink(link) and (target / "keep.txt").exists()
-    assert events(tmp_path, workspaces.EVENT_KEPT)[0]["reason"] == "a link"
+    assert events(tmp_path, workspace_records.EVENT_KEPT)[0]["reason"] == "a link"
     assert recorded(engine) == {}
 
 
@@ -186,19 +187,19 @@ def test_only_a_run_directory_directly_in_the_root_is_removed(engine, root, tmp_
         path = os.path.join(real, "biochef-run-file")
         open(path, "w").close()
     with db.writing(engine) as session:
-        repo.record_workspace_dir(session, path, kind="run", now=BEFORE)
-        row = session.get(repo.WorkspaceDir, path)
+        workspace_records.record_workspace_dir(session, path, kind="run", now=BEFORE)
+        row = session.get(workspace_records.WorkspaceDir, path)
         row.remove_at = NOW
     worker(engine, root).tick(now=LATER)
     assert os.path.lexists(path)
-    assert events(tmp_path, workspaces.EVENT_KEPT)[0]["reason"] == reason
+    assert events(tmp_path, workspace_records.EVENT_KEPT)[0]["reason"] == reason
 
 
 def test_the_checks_hold_at_start_too(engine, root, tmp_path):
     path = os.path.join(os.path.realpath(root), "results")
     os.mkdir(path)
     with db.writing(engine) as session:
-        repo.record_workspace_dir(session, path, kind="run", now=BEFORE)
+        workspace_records.record_workspace_dir(session, path, kind="run", now=BEFORE)
     assert start(engine, root) == []
     assert os.path.isdir(path) and recorded(engine) == {}
 
@@ -301,8 +302,8 @@ def test_a_directory_that_stays_on_disk_is_not_said_to_be_removed(engine, root,
         for seconds in (1, 5, 10):
             chosen.tick(now=LATER + timedelta(seconds=seconds))
         assert os.path.isdir(path)
-        assert events(tmp_path, workspaces.EVENT_REMOVED) == []
-        assert len(events(tmp_path, workspaces.EVENT_NOT_REMOVED)) == 1
+        assert events(tmp_path, workspace_records.EVENT_REMOVED) == []
+        assert len(events(tmp_path, workspace_records.EVENT_NOT_REMOVED)) == 1
         assert path in recorded(engine)
     finally:
         unstick(inner)
@@ -318,8 +319,8 @@ def test_a_directory_rmtree_leaves_is_kept_on_record(engine, root, tmp_path,
     for seconds in (1, 5, 10):
         chosen.tick(now=LATER + timedelta(seconds=seconds))
     assert os.path.isdir(path)
-    assert events(tmp_path, workspaces.EVENT_REMOVED) == []
-    not_removed = events(tmp_path, workspaces.EVENT_NOT_REMOVED)
+    assert events(tmp_path, workspace_records.EVENT_REMOVED) == []
+    not_removed = events(tmp_path, workspace_records.EVENT_NOT_REMOVED)
     assert len(not_removed) == 1
     assert not_removed[0]["directory"] == os.path.basename(path)
     assert recorded(engine)[path].removal_failed_at is not None
@@ -339,7 +340,7 @@ def test_one_that_stayed_is_tried_again_at_the_next_start(engine, root, tmp_path
     assert recorded(engine)[path].removal_failed_at is None
     worker(engine, root).tick(now=again + timedelta(seconds=KEEP + 1))
     assert not os.path.exists(path) and recorded(engine) == {}
-    assert len(events(tmp_path, workspaces.EVENT_REMOVED)) == 1
+    assert len(events(tmp_path, workspace_records.EVENT_REMOVED)) == 1
 
 
 class Finishing:
@@ -375,7 +376,7 @@ def test_a_runner_that_cannot_end_it_does_not_stop_the_start(engine, root, tmp_p
     runner_ = Finishing(fail=runner.RunnerError("podman ps exited 125"))
     workspaces.finish_left_behind(start(engine, root), runner_, root)
     assert sorted(runner_.finished) == sorted([path, other])
-    failed = events(tmp_path, workspaces.EVENT_NOT_FINISHED)
+    failed = events(tmp_path, workspace_records.EVENT_NOT_FINISHED)
     assert {event["reason"] for event in failed} == {"podman ps exited 125"}
     assert len(failed) == 2
 
@@ -409,7 +410,7 @@ def test_looking_a_directory_up_inside_a_write_drops_what_expired(engine, root):
     kept.adopt("run_old", registry.reopen(expired.path), 0)
     kept.adopt("run_new", registry.reopen(current.path), 3000)
     with db.writing(engine) as session:
-        repo.workspace_dirs(session)
+        workspace_records.workspace_dirs(session)
         found = kept.workspace("run_new", now=KEEP + 100)
     assert found.path == current.path
     assert set(recorded(engine)) == {current.path}
@@ -430,14 +431,14 @@ def test_a_forget_that_fails_inside_a_write_leaves_that_write_as_it_was(
     path = make_workspace(root).path
     other = make_workspace(root).path
     registry.made(path, kind="run")
-    real = repo.forget_workspace_dir
+    real = workspace_records.forget_workspace_dir
 
     def fails_after_the_delete(session, dropped):
         real(session, dropped)
         raise RuntimeError("disk I/O error")
 
-    monkeypatch.setattr(repo, "forget_workspace_dir", fails_after_the_delete)
+    monkeypatch.setattr(workspace_records, "forget_workspace_dir", fails_after_the_delete)
     with db.writing(engine) as session:
-        repo.record_workspace_dir(session, other, kind="run")
+        workspace_records.record_workspace_dir(session, other, kind="run")
         registry.forget(path)
     assert set(recorded(engine)) == {os.path.realpath(path), os.path.realpath(other)}
