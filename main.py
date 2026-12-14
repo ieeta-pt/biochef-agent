@@ -2,7 +2,9 @@ from convert import *
 from convert import rule_name_for
 from convert import provenance as bundle_provenance
 import asyncio
+import contextlib
 import provenance
+import threading
 import wes
 import tempfile
 import weakref
@@ -16,24 +18,74 @@ from pydantic import BaseModel
 import os
 import signal
 import subprocess
+import sys
 import base64
 import logging
 
 import audit
-from workspace import UnsafeName, check_name, make_workspace
+import profiles
+from workspace import UnsafeName, Workspace, check_name, make_workspace
 from auth import AuthenticationMiddleware, NoAuth, get_auth
-from runs import (IllegalTransition, RunCapacityError, RunState, RunStore,
-                  TERMINAL, UnknownRun)
+from runs import (IllegalTransition, MAX_RUNS, RunCapacityError, RunState,
+                  RunStore, TERMINAL, UnknownRun)
+from contextlib import asynccontextmanager
 from datasource import DataSourceError, get_sources
+import retention
+from node import keys as node_keys
+from node import lslogin as node_lslogin
+from node import runtime as node_runtime
+from node import coordinator as node_coordinator
+from node import deliver as node_deliver
+from node import federation as node_federation
+from node import intake as node_intake
+from node import member_token as node_member_token
+from node import tokens as node_tokens
+from node import workspaces as node_workspaces
+from node.request_path import RequestPath
+from node.requests import VisaCheck
+from node.sda import SdaSource
 from retention import Retained
+from store import db, migrate
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
                       make_step_log_names, read_node_logs)
 from bodylimit import BodySizeLimitMiddleware, MAX_UPLOAD_BYTES
 from evidence_verification import EvidenceVerificationError
-from runner import SubprocessRunner, get_runner
+from runner import (SubprocessRunner, check_network, get_runner,
+                    require_network_isolation)
 from signing import SignatureError
+from starlette.middleware.cors import CORSMiddleware
+from cors import get_cors_origins, middleware_options
 
-app = FastAPI()
+
+
+@asynccontextmanager
+async def _node_lifespan(_app):
+    """On a node, the API process also serves the database channel (section 3.1).
+
+    Before anything, a runner that says it keeps steps off the network shows it
+    does, with one step, and the agent does not start if it does not.
+    """
+    global API_LOOP
+    require_run_root()
+    require_current_schema()
+    record_isolation_choice()
+    prepare_node_workspaces()
+    await asyncio.to_thread(check_runner_network)
+    API_LOOP = asyncio.get_running_loop()
+    worker = start_node_worker()
+    yield
+    if worker is not None:
+        worker.stop()
+
+
+# The service is starting, so say what it is configured to permit. convert
+# applied the profile at import, because every setting here is read at import;
+# this is the first point at which saying so is not a side effect of somebody
+# importing a module. On stderr, with the server's own log, so stdout stays
+# clean for whatever imports main and reads it (test_liveness does).
+print(profiles.describe(PROFILE), file=sys.stderr)
+
+app = FastAPI(lifespan=_node_lifespan)
 logger = logging.getLogger(__name__)
 
 # Before anything reads the body. starlette spools the whole multipart payload
@@ -60,6 +112,17 @@ for bearer without a token, fails to start rather than accepting work.
 # before any of the body is accepted. An anonymous caller should not be able to
 # make this service buffer half a gigabyte before being told no (#10).
 app.add_middleware(AuthenticationMiddleware, provider=AUTH)
+
+CORS_ORIGINS = get_cors_origins()
+"""Browser origins allowed to call this service; empty means no CORS headers."""
+
+# Added after authentication, so it is the OUTERMOST layer. A browser's
+# preflight carries no Authorization header, so beneath authentication it would
+# be refused with 401 and the real request never sent. Outermost, it answers the
+# preflight itself, and it also adds its headers to a 401 the layer below writes
+# -- otherwise the page could not even read why it was refused.
+if CORS_ORIGINS:
+    app.add_middleware(CORSMiddleware, **middleware_options(CORS_ORIGINS))
 
 
 @app.exception_handler(UnsafeName)
@@ -143,7 +206,7 @@ class BiochefWorkflow(BaseModel):
 def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
                 on_finish=None, on_logs=None, cancel_requested=None,
                 on_progress=None, on_outputs=None, retain=None,
-                on_manifest=None, run_id=None):
+                on_manifest=None, run_id=None, sources=None):
     """One run, start to finish, given its inputs already resolved.
 
     Split out of the handler so the synchronous endpoint and the asynchronous one
@@ -164,9 +227,19 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             progress(state)
 
     report(RunState.INITIALIZING)
-    ws = make_workspace(RUN_ROOT)
+
+    # Parsed and shape-checked in one place, and before anything is created, so
+    # a malformed document is a 400 from here rather than a KeyError further in
+    # -- which /convert answered as 500 and /runs recorded as SYSTEM_ERROR,
+    # taking the blame for what the caller sent (#86).
+    #
+    # Ahead of make_workspace so a refused submission leaves nothing behind: it
+    # was briefly below, and every malformed document made a run directory and
+    # then removed it, for a run that never was.
+    workflow_dict = read_workflow_document(biochef_workflow)
+
+    ws = new_workspace(run_id)
     try:
-        workflow_dict = json.loads(biochef_workflow)
         try:
             workflow = through_intermediate(
                 parse_biochef_workflow(workflow_dict),
@@ -204,13 +277,16 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             # Which names are legitimate is settled here, against the workflow,
             # before any provider is asked. A source deciding its own
             # destination is how a fetch becomes a write to somewhere else.
-            source = SOURCES.get(source_name)
+            # A node's run brings its own sources (node/request_path.py), which
+            # the open /runs API never offers.
+            permitted = sources if sources is not None else SOURCES
+            source = permitted.get(source_name)
             if source is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"input {name!r} names source {source_name!r}, which "
                            f"this deployment does not permit; it allows "
-                           f"{sorted(SOURCES)}",
+                           f"{sorted(permitted)}",
                 )
             try:
                 source.fetch(ws, name, spec)
@@ -392,7 +468,10 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             for output_name, output in node.outputs.items():
                 handle_name = output_name.split("-")[-1]
 
-                with ws.open_read(output.file) as file:
+                # Regular files only, opened without waiting: a tool decides
+                # what its outputs are, and one that is not a regular file ends
+                # the run with the reason rather than holding it.
+                with ws.open_read(output.file, regular_only=True) as file:
                     raw = file.read()
                     encoded = base64.b64encode(raw).decode("ascii")
 
@@ -431,7 +510,10 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
         # fail with "output 'out' of 'tool-1' is not there" when it is closed
         # here, which is how this comment came to exist.
         if KEEP_WORKSPACE:
+            # Left for an operator to look at, so not for a node to remove later.
             ws.close()
+            if WORKSPACES is not None:
+                WORKSPACES.forget(ws.path)
         elif retain is not None and retain(ws):
             pass
         else:
@@ -453,7 +535,12 @@ async def convert(
         # written anything over a megabyte to disk; reading it back with
         # await f.read() would undo that and put the whole input in memory.
         inputs = [("spooled", f.filename, f.file) for f in files]
-        return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        try:
+            return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        except node_workspaces.NotRecorded as refused:
+            # On a node: the reason, as /runs gives it, rather than a bare 500.
+            raise HTTPException(status_code=503, detail={
+                "error": "system_error", "message": str(refused)}) from None
 
 
 MAX_CONCURRENT_RUNS = int(os.getenv("BIOCHEF_MAX_CONCURRENT_RUNS", "4"))
@@ -471,6 +558,7 @@ if MAX_CONCURRENT_RUNS < 1:
     raise ValueError("BIOCHEF_MAX_CONCURRENT_RUNS must be positive")
 
 _slots_by_loop = weakref.WeakKeyDictionary()
+_occupied_by_loop = weakref.WeakKeyDictionary()
 
 
 def _slots():
@@ -492,13 +580,49 @@ def _slots():
     much of a bound.
 
     Weakly keyed, so a finished loop takes its semaphore with it.
+
+    It also counts how many slots are held, because /capacity has to report
+    that and a Semaphore's own count is private. Counting run states instead
+    would be wrong: /convert holds a slot for the whole of a synchronous
+    conversion without ever creating a run record, so an agent with every slot
+    busy converting would report itself entirely free -- which is the exact
+    mistake /capacity exists to stop a hub making.
+
+    Decremented in a finally, so a cancelled or failed request gives its slot
+    back in the count as well as in the semaphore. The two are released
+    together or the number drifts until a restart.
     """
     loop = asyncio.get_running_loop()
     semaphore = _slots_by_loop.get(loop)
     if semaphore is None:
         semaphore = asyncio.Semaphore(MAX_CONCURRENT_RUNS)
         _slots_by_loop[loop] = semaphore
-    return semaphore
+    return _holding(loop, semaphore)
+
+
+@contextlib.asynccontextmanager
+async def _holding(loop, semaphore):
+    """Hold a slot, and be counted while holding it."""
+    async with semaphore:
+        _occupied_by_loop[loop] = _occupied_by_loop.get(loop, 0) + 1
+        try:
+            yield
+        finally:
+            _occupied_by_loop[loop] = _occupied_by_loop.get(loop, 1) - 1
+
+
+def slots_busy() -> int:
+    """Slots held right now on the running loop, by either route.
+
+    Clamped, because a number outside the bounds would be reported as fact. If
+    the count ever drifts, a wrong free count is the one thing this endpoint
+    must not produce.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return 0
+    return max(0, min(MAX_CONCURRENT_RUNS, _occupied_by_loop.get(loop, 0)))
 
 _running = set()
 """Strong references to the tasks in flight.
@@ -519,6 +643,18 @@ disk. Disabled by setting either bound to zero, which restores the old behaviour
 of removing a workspace the moment its run ends.
 """
 
+MIRROR = None
+
+WORKSPACES = None
+"""On a node, what records each directory this process makes (node/workspaces.py)."""
+
+NODE_STARTED_AT = None
+"""When this process started, on a node. A recorded directory older than this, that
+no run names, was left behind by an earlier one."""
+"""On a node, what copies runs into the database."""
+
+NODE_TICK_SECONDS = 5
+
 RUNS = RunStore()
 """Runs this process is aware of.
 
@@ -528,7 +664,7 @@ is its own piece of work.
 """
 
 
-async def _execute(run_id: str, biochef_workflow: str, inputs):
+async def _execute(run_id: str, biochef_workflow: str, inputs, sources=None):
     """Do the run, and record how it ended.
 
     Every path out of here reaches a terminal state. A run stuck in RUNNING
@@ -561,7 +697,11 @@ async def _execute(run_id: str, biochef_workflow: str, inputs):
         RUNS.record_manifest(run_id, document)
 
     def retain(ws):
-        return RETAINED.keep(run_id, ws)
+        run = RUNS.get(run_id)
+        kept = RETAINED.keep(run_id, ws, hold=run.request_id is not None)
+        if kept and MIRROR is not None:
+            MIRROR.workspace_kept(run_id, ws, run.manifest, run.output_files)
+        return kept
 
     def logs(exit_code, stdout, stderr, node_ids, node_logs):
         # Attributed here, where the emitter is already imported, so the run
@@ -570,24 +710,34 @@ async def _execute(run_id: str, biochef_workflow: str, inputs):
         # parse a failed workflow, and only from the retained stderr tail.
         steps = (failing_steps(clamp(stderr), node_ids, rule_name_for)
                  if exit_code != 0 else {})
-        RUNS.record_logs(run_id, stdout, stderr, steps, node_logs)
+        RUNS.record_logs(run_id, stdout, stderr, steps, node_logs,
+                         exit_code=exit_code)
 
     try:
         # Waits here while the service is busy, and the run stays QUEUED until a
         # slot frees. Acquiring before anything else means a queued run has not
         # yet made a workspace or pulled a tool.
         async with _slots():
-            # Asked for while queued, and never started. Nothing was executed,
-            # so there is nothing to kill -- only a state to settle.
-            if RUNS.get(run_id).state is RunState.CANCELING:
-                _advance(run_id, RunState.CANCELED)
-                return
-            results = await run_in_threadpool(
-                perform_run, biochef_workflow, inputs, progress, started,
-                finished, logs,
-                cancel_requested=lambda: _was_cancelled(run_id),
-                on_progress=step_progress, on_outputs=outputs, retain=retain,
-                on_manifest=manifest, run_id=run_id)
+            # What /capacity counts as in flight. Held for as long as the slot
+            # is, and no longer, so a run cancelled while it waited never
+            # counts and one that has just been given its slot already does.
+            RUNS.hold_slot(run_id, True)
+            try:
+                # Asked for while queued, and never started. Nothing was
+                # executed, so there is nothing to kill -- only a state to
+                # settle.
+                if RUNS.get(run_id).state is RunState.CANCELING:
+                    _advance(run_id, RunState.CANCELED)
+                    return
+                results = await run_in_threadpool(
+                    perform_run, biochef_workflow, inputs, progress, started,
+                    finished, logs,
+                    cancel_requested=lambda: _was_cancelled(run_id),
+                    on_progress=step_progress, on_outputs=outputs,
+                    retain=retain, on_manifest=manifest, run_id=run_id,
+                    sources=sources)
+            finally:
+                RUNS.hold_slot(run_id, False)
     except HTTPException as refusal:
         if _was_cancelled(run_id):
             _advance(run_id, RunState.CANCELED)
@@ -669,6 +819,10 @@ def _admit_run(request):
     # refusal so a submission the agent is about to turn away is never read, and
     # a test pins it -- spooling first would write every byte of it to disk.
     try:
+        if RETAINED.full:
+            # Every slot holds outputs that are waiting for egress, and those
+            # are never evicted, so another run would have nowhere to keep its own.
+            raise RunCapacityError("every retained slot is waiting for egress")
         return RUNS.create(caller=state.get("caller"),
                            authenticated_by=state.get("authenticated_by"))
     except RunCapacityError:
@@ -748,6 +902,264 @@ async def get_run(run_id: str):
         )
 
 
+def cancel_from_store(run_id):
+    """A cancellation asked for on the page. Only this process can carry it out."""
+    try:
+        run = RUNS.get(run_id)
+    except UnknownRun:
+        return
+    if run.state in TERMINAL:
+        return
+    try:
+        RUNS.advance(run_id, RunState.CANCELING)
+    except IllegalTransition:
+        return
+    pgid = run.pgid
+    if pgid is not None:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+class _NodeLoop:
+    """Runs NodeWorker.tick every few seconds on a thread of its own."""
+
+    def __init__(self, worker, interval=NODE_TICK_SECONDS):
+        self._worker = worker
+        self._interval = interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            try:
+                self._worker.tick()
+            except Exception:                        # noqa: BLE001
+                logger.exception("the node worker failed; trying again")
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(timeout=self._interval + 1)
+
+
+def retention_keep_seconds():
+    return retention.KEEP_OUTPUTS_SECONDS
+
+
+EVENT_NETWORK_CHECK = "node.runner.network_check"
+EVENT_ISOLATION_NOT_REQUIRED = "node.runner.isolation_not_required"
+
+
+def record_isolation_choice():
+    """At start, put a deployment that turned the isolation rule off on the record.
+
+    BIOCHEF_REQUIRE_NETWORK_ISOLATION is on unless set to false, so this is
+    always someone's explicit choice, and the trail says which runner it let in.
+    """
+    if require_network_isolation():
+        return None
+    return audit.record(EVENT_ISOLATION_NOT_REQUIRED, runner=RUNNER.name,
+                        network=RUNNER.guarantees["network"],
+                        setting="BIOCHEF_REQUIRE_NETWORK_ISOLATION=false")
+
+
+class RunRootMissing(RuntimeError):
+    """A node was started without a directory of its own for its runs."""
+
+
+def require_run_root():
+    """On a node, refuse to start unless BIOCHEF_RUN_ROOT is a directory that exists.
+
+    Without it a run's directory is made in the system's shared temporary
+    directory, where nothing looks for what a restart leaves behind. Checked
+    before anything else at start, so a node that is refused writes nothing and
+    makes no directory. The agent does not create it. An agent that is not a
+    node starts without it.
+    """
+    if node_runtime.mode() is None:
+        return
+    if not RUN_ROOT or not os.path.isdir(RUN_ROOT):
+        raise RunRootMissing(
+            f"BIOCHEF_RUN_ROOT={RUN_ROOT or ''!r} is not a directory that exists, "
+            f"and a node does not start without one: its runs' directories are "
+            f"made there, and only there is what a restart leaves behind found "
+            f"and removed. The agent does not create it. See UPGRADING.md")
+
+
+class SchemaNotCurrent(RuntimeError):
+    """A node was started against a database that is not at the latest migration."""
+
+
+def require_current_schema():
+    """On a node, refuse to start against a database that is not at the latest migration.
+
+    The page and the TES listener already refuse it. Against an older database
+    the API process would fail later, with an error from the database that does
+    not say what to do. Checked right after BIOCHEF_RUN_ROOT, before anything is
+    written to the audit log. An agent that is not a node checks nothing.
+    """
+    if node_runtime.mode() is None:
+        return
+    bind = db.engine()
+    if not migrate.is_current(bind):
+        raise SchemaNotCurrent(
+            f"the database schema is not current; run: python -m store migrate. "
+            f"It is at {migrate.current(bind) or 'no migration'}, and this agent "
+            f"needs {migrate.head()}. See UPGRADING.md")
+
+
+class NetworkCheckFailed(RuntimeError):
+    """The runner says it isolates the network, and a step showed it does not."""
+
+
+def check_runner_network():
+    """Run the runner's network check, record it, and refuse to start on a failure.
+
+    Recorded in the audit trail, and on a node in node_status for the Node
+    screen, before the refusal, so that the reason outlives the process.
+    """
+    made = removed = None
+    if WORKSPACES is not None:
+        made = lambda path: WORKSPACES.made(path, kind="check")       # noqa: E731
+        removed = WORKSPACES.forget
+    result = check_network(RUNNER, root=RUN_ROOT, timeout_s=RUN_TIMEOUT_S,
+                           made=made, removed=removed)
+    if result is None:
+        return None
+    audit.record(EVENT_NETWORK_CHECK, runner=RUNNER.name, ok=result.ok,
+                 detail=result.detail)
+    if node_runtime.mode() is not None:
+        from store import repo
+        with db.writing(db.engine()) as session:
+            repo.record_network_check(session, ok=result.ok, detail=result.detail)
+    if not result.ok:
+        raise NetworkCheckFailed(
+            f"BIOCHEF_RUNNER={RUNNER.name} says its steps have no network, and the "
+            f"check at start found otherwise: {result.detail}. The agent does not "
+            f"start.")
+    logger.info("network check: %s", result.detail)
+    return result
+
+
+API_LOOP = None
+"""The API process's event loop, where a node's runs execute like any other."""
+
+
+def start_request_run(request_id, workflow, inputs, sources):
+    """Start the run of an accepted request, from the worker's thread. Returns its id."""
+    run = RUNS.create(caller=None, authenticated_by="node")
+    run.request_id = request_id
+    # The sources hold no token: an archive fetch asks the vault for one when it
+    # stages its file (node/request_path.RequestInputs).
+    asyncio.run_coroutine_threadsafe(
+        _execute(run.run_id, json.dumps(workflow), inputs, sources=sources), API_LOOP)
+    return run.run_id
+
+
+def _binding_types(bind):
+    """The types of the dataset bindings in force and in the config file, for the
+    member token mode's start rules (an `sda` binding cannot work in `none`)."""
+    from node import datasets as node_datasets
+    from store import repo
+    with db.reading(bind) as session:
+        found = {row.type for row in repo.dataset_bindings(session)}
+    path = (os.getenv("BIOCHEF_DATASET_BINDINGS_FILE") or "").strip()
+    if path:
+        try:
+            entries = node_datasets.load_file(path, os.getenv("BIOCHEF_LOCAL_ROOT"))
+        except node_datasets.BindingError:
+            entries = {}    # refused where the file is synced, with its reason
+        found |= {entry.type for entry in entries.values()}
+    return tuple(sorted(found))
+
+
+def prepare_node_workspaces():
+    """On a node, record every directory this process makes, from the first one."""
+    global WORKSPACES, NODE_STARTED_AT
+    if node_runtime.mode() is None:
+        return None
+    NODE_STARTED_AT = node_workspaces.now()
+    WORKSPACES = node_workspaces.Registry(db.engine())
+    return WORKSPACES
+
+
+def new_workspace(run_id=None):
+    """A run's directory. On a node, recorded before anything runs in it, or not made."""
+    ws = make_workspace(RUN_ROOT)
+    if WORKSPACES is not None:
+        try:
+            WORKSPACES.created(ws, kind="run", run_id=run_id)
+        except node_workspaces.NotRecorded:
+            ws.cleanup()
+            raise
+    return ws
+
+
+def start_node_worker():
+    """Everything a node adds. An agent that is not a node starts none of it."""
+    global MIRROR
+    if node_runtime.mode() is None:
+        return None
+    bind = db.engine()
+    MIRROR = node_runtime.RunMirror(bind)
+    RUNS.observer = MIRROR
+    registry = WORKSPACES or prepare_node_workspaces()
+    with db.writing(bind) as session:
+        node_runtime.settle_lost_runs(session)
+        node_runtime.rebuild_retention(session, RETAINED, registry.reopen,
+                                       retention_keep_seconds())
+        left_behind = node_workspaces.find_left_behind(
+            session, RUN_ROOT, started_at=NODE_STARTED_AT,
+            keep_seconds=retention_keep_seconds(), now=node_workspaces.now())
+        if RUN_ROOT:
+            # What the Node screen says this start found, until the next one.
+            node_workspaces.checked(left_behind)
+    # Outside the transaction: under rootful podman this waits on root's helper.
+    node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
+    keys = node_keys.load()
+    node = os.getenv("BIOCHEF_NODE_NAME") or ""
+    mode = node_member_token.from_settings(binding_types=_binding_types(bind))
+    vault = node_tokens.Vault.from_settings(bind, keys, mode)
+    intake = node_intake.Intake.from_settings(bind)
+    # LS Login, to read a member's Passport with their token: not in `none`.
+    client = None
+    if mode == node_member_token.OWN:
+        client = vault.client
+    elif mode == node_member_token.REQUEST:
+        client = node_lslogin.Client.from_settings()
+    sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None
+    paths = RequestPath(bind, keys, node=node, mode=mode, vault=vault, client=client,
+                        rems=intake.rems,
+                        visa_check=None if mode == node_member_token.NONE
+                        else VisaCheck.from_settings(),
+                        start=start_request_run, sda=sda,
+                        local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
+                        can_start=lambda: RUNS.accepting() and not RETAINED.full)
+    coordinator = node_coordinator.Client.from_settings()
+    poller = None
+    if coordinator is not None:
+        poller = node_coordinator.Poller(
+            bind, keys, coordinator, node=node,
+            agent={"version": AGENT_VERSION or "dev", "profile": "tre", "runner": RUNNER.name,
+                   "signing_mode": os.getenv("BIOCHEF_SIGNING_MODE") or "off",
+                   "state": "alive"},
+            capacity=lambda: {"slots_total": MAX_CONCURRENT_RUNS,
+                              "slots_free": MAX_CONCURRENT_RUNS - slots_busy(),
+                              "accepting": RUNS.accepting() and not RETAINED.full},
+            federation_key=(node_federation.load_key()
+                            if os.getenv("BIOCHEF_FEDERATION_KEY") else None))
+    worker = node_runtime.NodeWorker(
+        bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
+        node=node, run_root=RUN_ROOT, vault=vault, intake=intake, requests=paths,
+        poller=poller,
+        # Results go to the coordinator, or to a folder without one (tre-simulation).
+        coordinator=(node_coordinator.Results(coordinator) if coordinator is not None
+                     else node_deliver.FolderCoordinator.from_settings()))
+    return _NodeLoop(worker)
+
+
 @app.post("/runs/{run_id}/cancel")
 async def cancel_run(run_id: str):
     """Ask a run to stop, and end the processes doing it.
@@ -801,6 +1213,113 @@ async def cancel_run(run_id: str):
                 pass
 
     return RUNS.get(run_id).as_dict()
+
+
+AGENT_VERSION = os.getenv("BIOCHEF_AGENT_VERSION", "").strip()
+"""What this deployment calls itself, for a hub that talks to several.
+
+Empty by default and reported as null rather than invented. A version this
+service made up would be worse than none, because a hub routing work would
+believe it and act on it. A deployment that wants one sets it, usually to the
+commit it was built from.
+
+Stripped, because a value that is only whitespace is a deployment that did not
+set one. A CI template substituting an empty variable produces exactly that,
+and "   " reported as a version is believed as readily as a real one.
+"""
+
+@app.get("/health")
+async def health():
+    """Up. Nothing else.
+
+    Answers without credentials -- see AuthenticationMiddleware.OPEN -- because
+    the thing that probes it is an orchestrator and not a person, and has none
+    to offer. An endpoint that demanded a token would turn a mistyped token into
+    a healthy service that looks dead and is restarted forever.
+
+    Which is exactly why it says nothing else. Capacity, runner and provider all
+    describe this deployment, they live behind authentication in /capacity, and
+    putting any of them here would publish them to whatever can reach the port.
+    """
+    return {"status": "ok"}
+
+
+@app.head("/health")
+async def health_probe():
+    """The same answer to a HEAD probe, which several checkers send by default.
+
+    Declared separately rather than as api_route(methods=["GET", "HEAD"]):
+    fastapi derives one operation id per route, so a two-method route puts the
+    same id on both operations -- and labelled the GET one `..._head` -- which
+    collides in any generated client. The contract is exported and checked, so
+    that lands in openapi.json.
+
+    fastapi's APIRoute, unlike starlette's Route, does not add HEAD to a GET
+    route on its own; without this a HEAD probe gets 405 from a service that is
+    up, and 405 reads as unhealthy. A HEAD carries no body back, so this
+    withholds nothing the GET does not already say.
+    """
+    return {"status": "ok"}
+
+
+@app.get("/capacity")
+async def capacity():
+    """What this agent is, and how much of it is free.
+
+    For a hub deciding where to send work. Authenticated, because every field
+    here describes the deployment rather than merely whether it is up.
+
+    Today the only way to discover saturation is to submit and be refused with
+    503, which is finding out after the work went to the wrong site.
+
+    Occupancy is read from the slot semaphore and not from run states, because
+    /convert holds a slot for a whole synchronous conversion without creating a
+    run record. Counting run states would report an agent with every slot busy
+    converting as entirely free. `runs.in_flight` is the asynchronous subset,
+    so the gap between it and `slots.busy` is exactly the /convert calls in
+    progress.
+    """
+    counts = RUNS.state_counts()
+    busy = slots_busy()
+    return {
+        "version": AGENT_VERSION or None,
+        # The provider the middleware actually enforces with, not a second
+        # reading of the environment. A field that says `bearer` while the stack
+        # admits anyone is worse than no field.
+        "authentication": AUTH.name,
+        "runner": RUNNER.name,
+        # What a hub routes on. Both routes draw on these.
+        "slots": {
+            "total": MAX_CONCURRENT_RUNS,
+            "busy": busy,
+            "free": MAX_CONCURRENT_RUNS - busy,
+        },
+        "runs": {
+            # Runs whose worker holds a slot, as the worker records it. Not
+            # read from the states: a run cancelled while queued is CANCELING
+            # and holds none. Not the same as slots.busy, which also counts
+            # synchronous /convert.
+            "in_flight": RUNS.in_flight(),
+            # Admitted and waiting for a slot, so not counted as busy: an agent
+            # with a queue still has free slots the moment one is released, and
+            # a hub told otherwise would route away from a site that is free.
+            "queued": counts.get(RunState.QUEUED.value, 0),
+            # Whether a submission would be admitted at all, which free slots
+            # do not answer: a full set of non-terminal runs refuses with 503
+            # even with every slot idle. A hub told only about slots routes
+            # work to an agent that will refuse it.
+            "accepting": RUNS.accepting(),
+            "by_state": counts,
+        },
+        "retained": {"runs": RUNS.retained(), "cap": MAX_RUNS},
+        # Null, not []. The DataSource interface is now in this tree, but
+        # neither provider it ships with can enumerate what a site holds: an
+        # upload source has nothing until a caller sends it, and a localpath
+        # source has a root directory rather than a catalogue. So this build
+        # still cannot answer, and [] would read as "this site holds none".
+        # A provider that can enumerate -- DRS (#80) -- is what fills this in.
+        "datasets": None,
+    }
 
 
 @app.get("/runs/{run_id}/logs")
