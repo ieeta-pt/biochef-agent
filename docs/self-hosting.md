@@ -63,7 +63,6 @@ In `make up`, each silo runs this image. What it needs there:
 | Catalogue | Left at `required`. The local registries are seeded from production, signed catalogue included |
 | Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` must not be empty, even for a registry without authentication, or the agent stops at start |
 | Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the silo's synthetic data store |
-| Start order | The registry must answer before the agent starts: the agent logs in to it at start and exits if it cannot |
 | Who calls it | Only the silo's shell (`make shell`), until the agent polls the coordinator |
 | Agent page | It runs next to the agent as a second process, on its own port or unix socket, reachable from inside the silo only, never published |
 | Steps | In the agent's own container for now; the container is the boundary on a laptop |

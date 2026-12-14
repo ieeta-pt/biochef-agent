@@ -8,10 +8,10 @@
 # had already done. Set BIND_HOST=0.0.0.0 to reach it from another device, and
 # mean it.
 #
-# The ordering is not cosmetic. The agent builds its ORAS client and logs in at
-# import, so it exits rather than retries if the registry is not answering yet;
-# depends_on with a healthcheck is what makes `up` deterministic instead of a
-# race the developer notices as an agent that "randomly" fails to start.
+# The agent logs in to the registry the first time it needs a tool, not at
+# start (#113). depends_on with a healthcheck still brings the registry up
+# first, so the first tool the agent fetches does not meet a registry that is
+# still starting.
 
 services:
   registry:
