@@ -13,8 +13,10 @@ undo the DAC's close (SPEC 6.8.3). A fix the DAC wants before deciding is a
 "return" in REMS, which the member answers there. The way back from a "no" is a
 new study version, which gets a new application.
 
-The REMS form needs a text field `biochef-study` (the study digest, then a
-summary) and an attachment field `biochef-study-json` (the signed study, as .txt).
+The REMS form needs a text field `biochef-study` (the study digest, then a note
+for the DAC: the study, when it ends, and the member's older applications still
+open, which the DAC closes) and an attachment field `biochef-study-json` (the
+signed study, as .txt).
 
 Licenses: a member is bound only by terms they saw. An acceptance will name the
 licenses it accepts once the editor shows them; until then the node accepts none

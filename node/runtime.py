@@ -190,10 +190,16 @@ class NodeWorker:
 
     def __init__(self, bind, *, cancel, retained, keys, node, airlock=None, policy=None,
                  coordinator=None, workspace_of=None, keep_seconds=None,
-                 run_root=None, vault=None):
+                 run_root=None, vault=None, intake=None, requests=None, poller=None):
         self.bind = bind
         # The node's own LS Login tokens (node/tokens.py): None unless in `own` mode.
         self.vault = vault
+        # Identity checks and REMS applications (node/intake.py).
+        self.intake = intake
+        # Check 10 with fetched visas, and starting accepted runs (node/request_path.py).
+        self.requests = requests
+        # The coordinator's agent API (node/coordinator.py): None without BIOCHEF_COORDINATOR_URL.
+        self.poller = poller
         self.cancel = cancel
         self.retained = retained
         self.keys = keys
@@ -211,6 +217,12 @@ class NodeWorker:
 
     def tick(self, now=None):
         now = now or _utc()
+        if self.poller is not None:
+            try:
+                self.poller.tick(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever the coordinator sends, the rest of the node goes on.
+                logger.exception("the coordinator poll failed; the tick goes on")
         self._cancellations()
         self._failed_runs(now)
         self._left_behind(now)
@@ -228,11 +240,25 @@ class NodeWorker:
                                     keep_seconds=self.keep_seconds)
         if self.coordinator is not None:
             with db.writing(self.bind) as session:
-                egress.send_released(session, self.keys, self.coordinator,
-                                     self.workspace_of, node=self.node, now=now,
-                                     keep_seconds=self.keep_seconds)
+                egress.seal_released(session, self.keys, self.workspace_of,
+                                     node=self.node, keep_seconds=self.keep_seconds,
+                                     now=now)
+            egress.send_messages(self.bind, self.keys, self.coordinator,
+                                 keep_seconds=self.keep_seconds, now=now)
         if self.vault is not None:
             self.vault.sweep(now)
+        if self.intake is not None:
+            try:
+                self.intake.advance(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever a study or REMS sends, the rest of the tick goes on.
+                logger.exception("the intake failed; the tick goes on")
+        if self.requests is not None:
+            try:
+                self.requests.tick(now)
+            except Exception:                                # noqa: BLE001
+                # One request's error is caught in the path; this is anything else.
+                logger.exception("the request checks failed; the tick goes on")
         self._clocks(now)
 
     def _cancellations(self):

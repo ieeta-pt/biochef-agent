@@ -99,6 +99,9 @@ class EgressState(str, Enum):
     RELEASED = "released"
     WITHHELD = "withheld"
     SENT = "sent"
+    # Released, and given up on: the coordinator let go of the task (its lease,
+    # a cancel, a 404) or refused the result for good. Nothing more is tried.
+    UNDELIVERED = "undelivered"
 
 
 EGRESS_ALLOWED = {
@@ -108,17 +111,21 @@ EGRESS_ALLOWED = {
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
     # Withheld after a release when the files are no longer what was released.
-    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD},
+    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD,
+                           EgressState.UNDELIVERED},
     EgressState.WITHHELD: set(),
     EgressState.SENT: set(),
+    EgressState.UNDELIVERED: set(),
 }
 
 class MessageKind(str, Enum):
     """What waits in the outbox for the coordinator."""
     WITHHELD_RESULT = "withheld_result"
+    RELEASED_RESULT = "released_result"
 
 
-EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD})
+EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD,
+                             EgressState.UNDELIVERED})
 """Where the retention clock starts. Before this, outputs are still needed."""
 
 TES_LEASE_SECONDS = 30
@@ -170,3 +177,9 @@ class TokenState(str, Enum):
     ACTIVE = "active"      # its sub checked, held encrypted to the node
     REJECTED = "rejected"  # LS Login refused it (revoked, or renewed elsewhere), or not hers
     REVOKED = "revoked"    # revoked by the node: past ends_at, ended, or replaced
+
+
+IDENTITY_EXPIRED = ("The token has expired. Only unexpired tokens are accepted until the "
+                    "federation publishes its list of past LS Login keys")
+"""A binding token past its hour. The member is not verified, and the version cannot be
+approved (SPEC.md 6.2.3, 7.3.5)."""

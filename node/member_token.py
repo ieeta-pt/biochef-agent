@@ -42,11 +42,13 @@ def scope(chosen):
     return _SCOPES.get(chosen)
 
 
-def check(chosen, *, rems_url, client_id, secret_file, binding_types=()):
+def check(chosen, *, rems_url, client_id, secret_file, binding_types=(), issuer=None):
     """Refuse a node whose settings cannot work in this mode. Called at start.
 
     `none` relies on REMS alone, so it needs BIOCHEF_REMS_URL, and an `sda` binding
-    there could never be read. `own` needs the node's own LS Login client.
+    there could never be read. `request` and `own` read the member's Passport from
+    LS Login, so they need its issuer, and `own` the node's own LS Login client.
+    `issuer` None skips that rule, for callers that only print the mode.
     """
     if chosen not in MODES:
         raise ValueError(f"unknown member token mode {chosen!r}")
@@ -57,6 +59,9 @@ def check(chosen, *, rems_url, client_id, secret_file, binding_types=()):
         if "sda" in binding_types:
             raise ValueError("an sda binding reads the archive with the member's token, "
                              "which a node in none never has: use request or own")
+    if chosen != NONE and issuer is not None and not issuer:
+        raise ValueError(f"BIOCHEF_MEMBER_TOKEN={chosen} reads Passports from LS Login: "
+                         "set BIOCHEF_LS_LOGIN_ISSUER")
     if chosen == OWN and not (client_id and secret_file):
         raise ValueError("BIOCHEF_MEMBER_TOKEN=own needs the node's own LS Login client: "
                          "BIOCHEF_LS_LOGIN_CLIENT_ID and "
@@ -69,5 +74,6 @@ def from_settings(binding_types=()):
     check(chosen, rems_url=(os.getenv("BIOCHEF_REMS_URL") or "").strip(),
           client_id=(os.getenv("BIOCHEF_LS_LOGIN_CLIENT_ID") or "").strip(),
           secret_file=(os.getenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE") or "").strip(),
-          binding_types=binding_types)
+          binding_types=binding_types,
+          issuer=(os.getenv("BIOCHEF_LS_LOGIN_ISSUER") or "").strip())
     return chosen

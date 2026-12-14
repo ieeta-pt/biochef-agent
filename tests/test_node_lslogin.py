@@ -450,3 +450,26 @@ def test_a_secret_file_without_a_client_id_is_refused(tmp_path, monkeypatch):
     monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", _secret_file(tmp_path))
     with pytest.raises(ValueError, match="needs BIOCHEF_LS_LOGIN_CLIENT_ID"):
         lslogin.Client.from_settings()
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, "invalid_client"),
+                                              (400, "unauthorized_client")])
+def test_a_refused_node_client_is_told_apart_from_a_refused_token(key, status, code):
+    c = client(key, lambda url, form: (status, {"error": code}))
+    assert c.client_answer is None
+    with pytest.raises(lslogin.ClientRejected, match=code) as raised:
+        c.refresh(OLD)
+    assert isinstance(raised.value, lslogin.Unavailable)    # what waits on it still waits
+    assert c.client_answer == code
+
+
+def test_a_token_refused_or_renewed_means_the_client_was_taken(key):
+    answers = iter([(400, {"error": "invalid_grant"}),
+                    (200, {"access_token": "at", "id_token": id_token(key)})])
+    c = client(key, lambda url, form: next(answers))
+    with pytest.raises(lslogin.TokenRejected):
+        c.refresh(OLD)
+    assert c.client_answer == lslogin.CLIENT_ACCEPTED
+    c.client_answer = None
+    c.refresh(OLD)
+    assert c.client_answer == lslogin.CLIENT_ACCEPTED

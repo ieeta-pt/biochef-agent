@@ -388,6 +388,23 @@ def test_every_event_is_in_words(engine, trail, name, words):
     assert f"<td>{name}</td>" not in text
 
 
+@pytest.mark.parametrize("name,fields,words", [
+    ("node.egress.not_delivered", {"kind": "released_result", "reason": "task_canceled"},
+     "Result not delivered, given up: the coordinator canceled the task"),
+    ("node.egress.not_delivered", {"kind": "withheld_result", "reason": "something_else"},
+     "Notice not delivered, given up: something_else"),
+    ("node.coordinator.task_lost", {"task_id": "tk_1", "attempt": 2, "reason": "canceled"},
+     "Task tk_1 attempt 2 let go (canceled)"),
+    ("node.coordinator.decision_refused", {"decision_id": 7, "status": 409},
+     "Decision 7 refused by the coordinator (409), not sent again"),
+])
+def test_the_coordinators_events_are_in_words(engine, trail, name, fields, words):
+    audit.record(name, **fields)
+    text = audit_text(engine)
+    assert words in text
+    assert f"<td>{name}</td>" not in text
+
+
 def test_a_demo_trail_has_no_raw_event_names(engine, trail):
     written = seed.write_audit(engine)
     assert written > 10
@@ -582,4 +599,36 @@ def test_the_start_event_is_in_words(engine, trail, tes, words):
 ])
 def test_the_listeners_events_say_task(engine, trail, name, words):
     audit.record(name, source="tes", task_id="task-1")
+    assert words in audit_text(engine)
+
+
+@pytest.mark.parametrize(("mode", "shown"), [
+    ("none", "the data is inside the TRE, and REMS decides"),
+    ("request", "used for that run, then dropped"),
+    ("own", "exchanged from a request, renewed, revoked when the study ends"),
+    (None, "the node does not start without BIOCHEF_MEMBER_TOKEN")])
+def test_the_member_token_mode_is_on_the_node_page(engine, mode, shown):
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert '<span class="text-label">Member token</span>' in text and shown in text
+
+
+@pytest.mark.parametrize(("mode", "refused", "shown"), [
+    ("own", "invalid_client", True),
+    ("own", None, False),
+    ("request", "invalid_client", False),
+])
+def test_a_refused_node_client_is_on_the_node_page_in_own(engine, mode, refused, shown):
+    with db.writing(engine) as session:
+        repo.record_lslogin_client(session, refused=refused)
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert ("LS Login refuses this node&#39;s client (invalid_client)" in text) is shown
+    assert ("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE" in text) is shown
+
+
+@pytest.mark.parametrize("name,words", [
+    ("node.lslogin.client_refused", "LS Login refused the node&#39;s own client (invalid_client)"),
+    ("node.lslogin.client_accepted", "LS Login took the node&#39;s own client again"),
+])
+def test_the_client_events_are_in_words(engine, trail, name, words):
+    audit.record(name, code="invalid_client")
     assert words in audit_text(engine)

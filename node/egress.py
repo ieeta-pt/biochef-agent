@@ -13,12 +13,20 @@ nothing skips a stage to keep things moving.
 
 A withheld result still gets an answer. The signed notice is made when the result
 is withheld, by a person or by the airlock, and kept as a message waiting to be
-sent: what goes out is what was decided then. Sending it is part 8.
+sent: what goes out is what was decided then.
+
+Messages are sent outside any transaction, and retried on the next tick while the
+coordinator cannot be reached. A released result's ciphertext is kept only until
+it is sent. When the coordinator no longer holds the message's task (a lease it
+let go, a cancel, a 404) or refuses the message for good (409, 422), the node
+stops trying and says so: the message is given up, its ciphertext dropped, the
+result ends `undelivered`, and the audit trail and the Run screen say why.
 """
 
 import base64
 import hashlib
 import io
+import json
 import logging
 import tarfile
 from typing import Protocol
@@ -26,7 +34,7 @@ from typing import Protocol
 import audit
 from node import decisions
 from node.policy import UNVERIFIED_HERE
-from store import repo
+from store import db, repo
 from store.errors import AlreadyPosted, Conflict
 from store.states import Action, EgressState, MessageKind, SubjectType
 from workspace import UnsafeName
@@ -45,6 +53,11 @@ WITHHELD = "withheld"
 EVENT_NOTICE = "node.egress.notice"
 EVENT_SENT = "node.egress.sent"
 EVENT_NOT_SENT = "node.egress.not_sent"
+EVENT_NOT_DELIVERED = "node.egress.not_delivered"
+
+FINAL_STATUSES = (404, 409, 422)
+"""What the coordinator answers that no retry changes: the task is not the node's
+(or no longer), different bytes were uploaded, or the message is not valid."""
 
 
 class Airlock(Protocol):
@@ -152,7 +165,7 @@ def keep_withheld_notice(session, keys, run_id, *, node, now=None):
     run = repo.get_run(session, run_id)
     request = repo.get_request(session, run.request_id)
     document = partial(keys, request, _recipient_key(session, request), WITHHELD,
-                       node=node)
+                       node=node, task=_task(session, request))
     row = repo.add_message(session, run_id, MessageKind.WITHHELD_RESULT,
                            decisions.canonical(document), now)
     audit.record(EVENT_NOTICE, run_id=run_id, request_id=request.request_id,
@@ -266,29 +279,42 @@ def _bundle(names, read):
 
 
 def partial(keys, request, recipient_key, decision, *, node, names=(), read=None,
-            encrypt=None):
-    """The result document of ieeta-pt/biochef-coordinator#6, signed with the node key."""
+            encrypt=None, task=None):
+    """A `Partial` of biochef-coordinator#7, its `Statement` signed with the node key.
+
+    The decision is inside the predicate, so the signature covers it. A released
+    statement names the SHA-256 and size of the age ciphertext in its binary form,
+    which is what is uploaded. `task` is (task_id, attempt) when the coordinator
+    delivered the request; a request delivered by file uses its own id.
+    """
     subjects, ciphertext = [], None
     if decision == RELEASED:
         data, subjects = _bundle(names, read)
-        ciphertext = base64.b64encode(encrypt(data, recipient_key)).decode()
-    fingerprint = "sha256:" + hashlib.sha256(recipient_key.encode()).hexdigest()
+        ciphertext = encrypt(data, recipient_key)
+    task_id, attempt = task or (request.request_id, 1)
     statement = {
         "_type": "https://in-toto.io/Statement/v1",
         "subject": subjects,
         "predicateType": "https://biochef.app/partial/v1",
         "predicate": {
-            "request_id": request.request_id, "task_id": request.request_id,
-            "attempt": 1, "study_id": request.study_id,
-            "study_version": request.study_version,
+            "request_id": request.request_id, "task_id": task_id, "attempt": attempt,
+            "study_id": request.study_id, "study_version": request.study_version,
             "study_digest": request.study_digest,
             "workflow_digest": request.workflow_digest, "node": node,
-            "ciphertext_size": len(ciphertext) if ciphertext else None,
-            "recipient_key": fingerprint},
+            "decision": decision,
+            "ciphertext_digest": (None if ciphertext is None
+                                  else "sha256:" + hashlib.sha256(ciphertext).hexdigest()),
+            "ciphertext_size": None if ciphertext is None else len(ciphertext),
+            "recipient_keys": ["sha256:" + hashlib.sha256(recipient_key.encode()).hexdigest()]},
     }
     _, signature = decisions.sign(statement, keys)
-    return {"node": node, "attempt": 1, "decision": decision, "statement": statement,
-            "signature": signature, "ciphertext": ciphertext}
+    return {"node": node, "attempt": attempt, "statement": statement, "signature": signature,
+            "ciphertext": None if ciphertext is None else base64.b64encode(ciphertext).decode()}
+
+
+def _task(session, request):
+    found = repo.task_for_request(session, request.request_id)
+    return None if found is None else (found.task_id, found.attempt)
 
 
 def _encrypt(data, recipient_key):
@@ -296,27 +322,28 @@ def _encrypt(data, recipient_key):
     return pyrage.encrypt(data, [pyrage.x25519.Recipient.from_str(recipient_key)])
 
 
-def send_released(session, keys, coordinator, workspace_of, *, node, keep_seconds,
-                  now=None):
-    """Stages 3 and 4: encrypt for the submitter, sign, post.
+def seal_released(session, keys, workspace_of, *, node, keep_seconds, now=None):
+    """Stage 3, in the caller's transaction: check, encrypt for the submitter, sign, keep.
 
     Each run on its own: one that fails is logged and tried again next time,
     and neither stops the others nor undoes what was recorded for them.
     """
     now = now or repo.utcnow()
     for run in repo.runs_in_egress_state(session, EgressState.RELEASED):
+        if repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT) is not None:
+            continue
         ws = workspace_of(run.run_id)
         if ws is None:
             continue
         try:
             with session.begin_nested():
-                _send(session, keys, coordinator, ws, run, node=node, now=now,
+                _seal(session, keys, ws, run, node=node, now=now,
                       keep_seconds=keep_seconds)
         except Exception:                            # noqa: BLE001
-            logger.exception("could not send the result of run %s", run.run_id)
+            logger.exception("could not seal the result of run %s", run.run_id)
 
 
-def _send(session, keys, coordinator, ws, run, *, node, now, keep_seconds):
+def _seal(session, keys, ws, run, *, node, now, keep_seconds):
     request = repo.get_request(session, run.request_id)
     contents, problem = {}, None
     for entry in passing(run):
@@ -343,12 +370,75 @@ def _send(session, keys, coordinator, ws, run, *, node, now, keep_seconds):
         audit.record(EVENT_NOT_SENT, run_id=run.run_id, request_id=request.request_id,
                      reason=problem)
         return
-    coordinator.post_result(partial(keys, request, _recipient_key(session, request),
-                                    RELEASED, node=node, names=list(contents),
-                                    read=contents.__getitem__, encrypt=_encrypt))
-    repo.set_egress_state(session, run.run_id, EgressState.SENT, now,
-                          retain_seconds=keep_seconds)
-    audit.record(EVENT_SENT, run_id=run.run_id, request_id=request.request_id,
-                 files=[{"file": name, "sha256": hashlib.sha256(data).hexdigest()}
-                        for name, data in contents.items()],
-                 signed_by=keys.signing_fingerprint)
+    document = partial(keys, request, _recipient_key(session, request), RELEASED,
+                       node=node, names=list(contents), read=contents.__getitem__,
+                       encrypt=_encrypt, task=_task(session, request))
+    # The ciphertext is kept beside the signed document, and only until it is sent.
+    ciphertext = base64.b64decode(document.pop("ciphertext"))
+    repo.add_message(session, run.run_id, MessageKind.RELEASED_RESULT,
+                     decisions.canonical(document), now, ciphertext=ciphertext)
+
+
+def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
+    """Stage 4, outside any transaction: post what waits, then mark it sent.
+
+    A released result is `sent` only once the coordinator has it, and its
+    retention clock starts then; the audit trail says what left, and signed by
+    which key. A post that fails is tried again on the next tick, unless the
+    task is gone or the coordinator refused it for good: then it is given up.
+    """
+    now = now or repo.utcnow()
+    with db.reading(bind) as session:
+        waiting = [(row.id, row.run_id, row.kind, row.document, row.ciphertext)
+                   for row in repo.unsent_messages(session)]
+    for message_id, run_id, kind, document, ciphertext in waiting:
+        posted = json.loads(document)
+        if ciphertext is not None:
+            posted["ciphertext"] = base64.b64encode(ciphertext).decode()
+        predicate = posted["statement"]["predicate"]
+        with db.reading(bind) as session:
+            task = repo.find_task(session, predicate["task_id"], predicate["attempt"])
+            lost = None if task is None else task.lost_reason
+        if lost is not None:
+            _give_up(bind, message_id, run_id, kind, f"task_{lost}",
+                     keep_seconds=keep_seconds, now=now)
+            continue
+        try:
+            coordinator.post_result(posted)
+        except Exception as failure:                 # noqa: BLE001
+            status = getattr(failure, "status", None)
+            if status not in FINAL_STATUSES:
+                logger.warning("result of run %s not sent yet: %s", run_id,
+                               type(failure).__name__)
+                continue
+            if status == 404 and task is not None:
+                with db.writing(bind) as session:
+                    repo.mark_task_lost(session, task.task_id, task.attempt,
+                                        "result_404", now)
+            _give_up(bind, message_id, run_id, kind, f"result_{status}",
+                     keep_seconds=keep_seconds, now=now)
+            continue
+        with db.writing(bind) as session:
+            repo.mark_message_sent(session, message_id, now)
+            if kind == MessageKind.RELEASED_RESULT.value:
+                repo.set_egress_state(session, run_id, EgressState.SENT, now,
+                                      retain_seconds=keep_seconds)
+                run = repo.get_run(session, run_id)
+                audit.record(EVENT_SENT, run_id=run_id, request_id=run.request_id,
+                             files=[{"file": entry["file"], "sha256": entry["sha256"]}
+                                    for entry in passing(run)],
+                             signed_by=keys.signing_fingerprint)
+
+
+def _give_up(bind, message_id, run_id, kind, reason, *, keep_seconds, now):
+    """Stop trying, and say so: a released result ends undelivered, and its
+    workspace follows the retention setting from now."""
+    with db.writing(bind) as session:
+        repo.abandon_message(session, message_id, reason, now)
+        if kind == MessageKind.RELEASED_RESULT.value:
+            repo.set_egress_state(session, run_id, EgressState.UNDELIVERED, now,
+                                  retain_seconds=keep_seconds)
+        request_id = repo.get_run(session, run_id).request_id
+    logger.error("the %s of run %s is given up: %s", kind, run_id, reason)
+    audit.record(EVENT_NOT_DELIVERED, run_id=run_id, request_id=request_id, kind=kind,
+                 reason=reason)

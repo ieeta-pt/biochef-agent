@@ -182,7 +182,7 @@ def test_a_newer_list_brings_a_new_expiry(engine):
 # While the list held has expired
 
 
-def deliver(engine, tmp_path, monkeypatch, at, request_id="req_1"):
+def deliver(engine, tmp_path, monkeypatch, at, request_id="req_1", sealed_token=None):
     from node import requests
     from node.keys import generate
     from tests.fixtures.federation import Member, signed_request
@@ -194,7 +194,7 @@ def deliver(engine, tmp_path, monkeypatch, at, request_id="req_1"):
                          now=at)
     with db.writing(engine) as session:
         return requests.deliver(session, keys, raw, node="node-a",
-                                visas=None, now=at)
+                                visas=None, sealed_token=sealed_token, now=at)
 
 
 def test_a_request_waits_unchecked_while_the_list_has_expired(engine, tmp_path,
@@ -214,6 +214,14 @@ def test_a_request_waits_unchecked_while_the_list_has_expired(engine, tmp_path,
             if event["event"] == "node.request.held"]
     assert [(event["request_id"], event["reason"]) for event in held] == [
         ("req_1", "site list expired")]
+
+
+def test_a_request_held_keeps_its_sealed_token_for_when_it_is_checked(engine, tmp_path,
+                                                                     monkeypatch):
+    accept(engine, *signed(expires_at=(NOW + timedelta(hours=1)).isoformat()))
+    deliver(engine, tmp_path, monkeypatch, NOW + timedelta(hours=2), sealed_token=b"sealed")
+    with db.reading(engine) as session:
+        assert repo.get_request(session, "req_1").sealed_token == b"sealed"
 
 
 def test_a_current_list_lets_requests_be_checked_again(engine, tmp_path, monkeypatch):

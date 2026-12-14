@@ -98,6 +98,9 @@ class StudyVersion(SQLModel, table=True):
     datasets: List[str] = _json()
     output_rules: Dict[str, Any] = _json()
     result_recipients: str = ResultRecipients.SUBMITTER.value
+    # When the study ends: members' tokens are revoked then. Null on versions
+    # received before coordinator#9.
+    ends_at: Optional[datetime] = _moment(nullable=True)
     received_at: datetime = _moment(nullable=False)
     state: str = VersionState.PENDING.value
     state_changed_at: datetime = _moment(nullable=False)
@@ -254,7 +257,11 @@ class OutgoingMessage(SQLModel, table=True):
     """A signed document for the coordinator, kept until something sends it.
 
     Signed when the decision is made, so what goes out is what was decided then,
-    whenever the sending happens.
+    whenever the sending happens. A released result's age ciphertext is kept
+    beside it, in `ciphertext`, and cleared once it is sent or given up: the
+    signed statement names its digest and size, and stays as the record. A
+    message is given up (`abandoned_at`, with the reason) when the coordinator
+    no longer holds its task or refuses it for good; nothing more is tried.
     """
 
     __tablename__ = "outgoing_message"
@@ -267,6 +274,10 @@ class OutgoingMessage(SQLModel, table=True):
     document: bytes = _raw()
     created_at: datetime = _moment(nullable=False)
     sent_at: Optional[datetime] = _moment(nullable=True)
+    ciphertext: Optional[bytes] = Field(default=None,
+                                        sa_column=Column(LargeBinary, nullable=True))
+    abandoned_at: Optional[datetime] = _moment(nullable=True)
+    abandoned_reason: Optional[str] = None
 
 
 class TesTask(SQLModel, table=True):
@@ -372,6 +383,10 @@ class NodeStatus(SQLModel, table=True):
     network_checked_at: Optional[datetime] = _moment(nullable=True)
     network_check_ok: Optional[bool] = None
     network_check_detail: Optional[str] = None
+    # In `own`, the code of LS Login's refusal of the node's own client, or None
+    # once it took it again (node/request_path.py).
+    lslogin_client_refused: Optional[str] = None
+    lslogin_client_at: Optional[datetime] = _moment(nullable=True)
 
 
 IMMUTABLE = {
@@ -404,6 +419,12 @@ Setting `posted_to_coordinator_at` back to null would make a decision the
 coordinator already holds look undoable.
 """
 
+CLEAR_ONLY = {
+    OutgoingMessage: ("ciphertext",),
+}
+"""Fields that may be cleared and never changed to anything else: a result's
+ciphertext is what its signed statement names."""
+
 EGRESS_FIELDS = ("egress_files", "airlock_ticket", "airlock_at")
 """What a run's review is about. Written while the rules run, then fixed:
 release reads the passing files back from `egress_files`, so a later write
@@ -430,6 +451,10 @@ def _refuse_changes_to_immutable_fields(session, _context, _instances):
             history = state.attrs[name].history
             if history.has_changes() and _before(history) is not None:
                 raise ImmutableField(f"{kind.__name__}.{name} is already set")
+        for name in CLEAR_ONLY.get(kind, ()):
+            if (state.attrs[name].history.has_changes()
+                    and getattr(instance, name) is not None):
+                raise ImmutableField(f"{kind.__name__}.{name} may only be cleared")
         if kind is RunSummary:
             egress = state.attrs["egress_state"].history
             stages = {_before(egress), instance.egress_state}
@@ -474,3 +499,48 @@ class MemberToken(SQLModel, table=True):
     renewed_at: Optional[datetime] = _moment(nullable=True)
     claimed_at: Optional[datetime] = _moment(nullable=True)
     error: Optional[str] = None
+
+
+class Acceptance(SQLModel, table=True):
+    """A member's signed acceptance of a study version, and their REMS application here.
+
+    One row per member and version: a later acceptance (by `at`) replaces it.
+    """
+
+    __tablename__ = "acceptance"
+
+    study_version_id: int = Field(foreign_key="study_version.id", primary_key=True)
+    member: str = Field(primary_key=True)
+    at: datetime = _moment(nullable=False)
+    raw: bytes = _raw()
+    rems_application_id: Optional[int] = None
+    rems_state: Optional[str] = None
+    rems_checked_at: Optional[datetime] = _moment(nullable=True)
+    received_at: datetime = _moment(nullable=False)
+
+
+class Task(SQLModel, table=True):
+    """A task the coordinator delivered: which request it carries, under which lease.
+
+    `answered_at` is when its verdict reached the coordinator. `refusal_id` is the
+    task's own refusal, when it carried other bytes under a request_id held here
+    (a replay): its verdict is that, not the stored request's. `ended` is the end
+    of its run (`failed` or `canceled`) once the coordinator has had it, with
+    `event_seq` the last event's number. `lost_at` is when the coordinator stopped
+    holding this attempt for the node: a lease no longer valid, a cancel, or a
+    call it answered 404 or 409. A lost task is not reported or answered again.
+    """
+
+    __tablename__ = "task"
+
+    task_id: str = Field(primary_key=True)
+    attempt: int = Field(primary_key=True, sa_column_kwargs={"autoincrement": False})
+    lease_id: str
+    request_id: str
+    received_at: datetime = _moment(nullable=False)
+    answered_at: Optional[datetime] = _moment(nullable=True)
+    refusal_id: Optional[int] = None
+    ended: Optional[str] = None
+    event_seq: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    lost_at: Optional[datetime] = _moment(nullable=True)
+    lost_reason: Optional[str] = None

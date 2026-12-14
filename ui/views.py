@@ -98,8 +98,10 @@ def _study_item(session, version, selected):
     replaced = repo.approved_version(session, version.study_id)
     keys = repo.member_keys(session, version.id)
     listed = {entry["member"] for entry in version.members}
+    # As rule 6.2.3: every member who runs jobs is verified; result-only members need no keys.
+    runners = {entry["member"] for entry in version.members if entry.get("runs_jobs", True)}
     verified = {row.member for row in keys if row.identity_verified}
-    failed = not listed or bool(listed - verified)
+    failed = not listed or bool(runners - verified)
     if replaced is None:
         summary = (f'New study. {compare.plural(len(listed), "member")}, '
                    f'{compare.plural(len(version.nodes), "node")}.')
@@ -164,12 +166,17 @@ def _members(session, version, approved):
     for entry in version.members:
         member = entry["member"]
         key = keys.get(member)
+        runs = entry.get("runs_jobs", True)
+        accepted = repo.acceptance_of(session, version.id, member)
+        error = key.identity_error if key else "No keys were received."
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
-            "verified": bool(key and key.identity_verified),
-            "error": (key.identity_error if key else "No keys were received."),
-            "key_text": _key_text(key) if key else None})
+            "runs_jobs": runs,
+            "verified": not runs or bool(key and key.identity_verified),
+            "error": error,
+            "key_text": _key_text(key) if key else None,
+            "rems": _rems_label(accepted) if runs else None})
     removed = []
     if approved is not None:
         old_labels, _ = _labels(session, approved)
@@ -211,8 +218,31 @@ def rules_verdict(version, policy):
             "text": verdict.text}
 
 
-def _approval_blockers(session, version, approved_row, failed):
+REMS_LABELS = {
+    # Left as a draft when it has licenses this node may not accept for the member.
+    "application.state/draft": "REMS draft: the member accepts its licenses there and submits it",
+    "application.state/submitted": "waiting for the DAC in REMS",
+    "application.state/approved": "approved by the DAC in REMS",
+    "application.state/rejected": "rejected by the DAC in REMS",
+    "application.state/closed": "REMS application closed",
+    "application.state/revoked": "access revoked in REMS",
+}
+
+
+def _rems_label(accepted):
+    if accepted is None:
+        return "has not accepted this version"
+    if accepted.rems_state is None:
+        return "REMS application not filed yet"
+    return REMS_LABELS.get(accepted.rems_state, accepted.rems_state)
+
+
+def _approval_blockers(session, version, approved_row, failed, settings=None):
     blockers = [f"{row['label']}: identity not verified" for row in failed]
+    if settings is not None and settings.rems and not repo.rems_approved(session, version):
+        accepted = repo.acceptance_of(session, version.id, version.proposer)
+        blockers.append(f"The DAC has not approved the proposer's application: "
+                        f"{_rems_label(accepted)}.")
     if not version.members:
         blockers.append("This version lists no members.")
     if approved_row is not None and approved_row.version > version.version:
@@ -262,7 +292,8 @@ def study_detail(session, version, settings, policy):
         "recipients_note": f"Unchanged from v{approved.version}" if approved else None,
         "rule_lines": lines, "rules_changed": rules_changed,
         "verdict": rules_verdict(version, policy) if pending else None,
-        "blockers": _approval_blockers(session, version, current, failed),
+        "blockers": _approval_blockers(session, version, current, failed, settings),
+        "rems": settings.rems,
         "approve_note": f"{supersedes}Only one version of a study is valid at a time.",
         "status": status_of(session, SubjectType.STUDY_VERSION, version),
     }
@@ -477,6 +508,8 @@ def _run_text(session, request):
         return run.state.capitalize()
     if run.egress_state == "sent":
         return "Done · sent"
+    if run.egress_state == "undelivered":
+        return "Done · not delivered"
     if run.egress_state in ("released", "withheld"):
         return f"Done · {run.egress_state}"
     return "Done · in review"
@@ -550,6 +583,8 @@ def _request_pill(session, request):
         run = repo.get_run(session, request.run_id)
         if run.egress_state == "sent":
             return "ok", "Accepted · result sent"
+        if run.egress_state == "undelivered":
+            return "bad", "Accepted · result not delivered"
         return "ok", f"Accepted · run {run.state}"
     return _check_pill(request)
 
@@ -646,7 +681,27 @@ EGRESS_LABELS = {
     "awaiting_airlock": ("warn", "Waiting for the airlock"),
     "awaiting_review": ("warn", "Waiting for your review"),
     "released": ("ok", "Released"), "withheld": ("bad", "Withheld"),
-    "sent": ("ok", "Result sent")}
+    "sent": ("ok", "Result sent"), "undelivered": ("bad", "Not delivered")}
+
+GIVEN_UP = {
+    "task_lease_not_valid": "the coordinator let go of the task's lease",
+    "task_canceled": "the coordinator canceled the task",
+    "task_decision_404": "the coordinator no longer knows the task",
+    "task_decision_409": "the coordinator holds another verdict for the task",
+    "task_event_404": "the coordinator no longer knows the task",
+    "task_result_404": "the coordinator no longer knows the task",
+    "result_404": "the coordinator no longer knows the task",
+    "result_409": "the coordinator holds other bytes for this result",
+    "result_422": "the coordinator refused the result as not valid",
+}
+"""Why a message was given up (node/egress.py), in words. Anything else is shown as it is."""
+
+
+def _given_up(message):
+    if message is None or message.abandoned_at is None:
+        return None
+    reason = message.abandoned_reason or ""
+    return {"at": fmt.minute(message.abandoned_at), "why": GIVEN_UP.get(reason, reason)}
 LIVE_STATES = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")
 
 
@@ -691,6 +746,7 @@ def run_page(session, run, tab, settings, log="run"):
     good = sum(row.get("verdict") == "pass" for row in files)
     decision = _egress_decision(session, run.run_id)
     notice = repo.message_of(session, run.run_id, MessageKind.WITHHELD_RESULT)
+    result = repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT)
     can_undo = bool(decision and not repo.has_left(decision)
                     and run.egress_state in ("released", "withheld"))
     return {
@@ -717,7 +773,8 @@ def run_page(session, run, tab, settings, log="run"):
         "unverified": egress.unverified(run),
         "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
-                              else None},
+                              else None, "given_up": _given_up(notice)},
+        "given_up": _given_up(result), "sealed": result is not None,
         "review_open": (run.egress_state == "awaiting_review"
                         and settings.egress_mode == "manual"),
         "decision": decision and {
@@ -760,6 +817,15 @@ EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
     "node.egress.sent": "Result encrypted, signed and sent",
     "node.egress.not_sent": "Result withheld, the files no longer match the release",
+    "node.egress.not_delivered": lambda event: (
+        f'{"Result" if event.get("kind") == "released_result" else "Notice"} not delivered, '
+        f'given up: {GIVEN_UP.get(event.get("reason") or "", event.get("reason") or "?")}'),
+    "node.coordinator.task_lost": lambda event: (
+        f'Task {event.get("task_id") or "?"} attempt {event.get("attempt") or "?"} let go '
+        f'({event.get("reason") or "?"})'),
+    "node.coordinator.decision_refused": lambda event: (
+        f'Decision {event.get("decision_id") or "?"} refused by the coordinator '
+        f'({event.get("status") or "?"}), not sent again'),
     "node.workspace.orphan_found": lambda event: (
         f"{_whose_directory(event)} left by a restart found, kept for now"),
     "node.workspace.orphan_removed": lambda event: (
@@ -778,6 +844,10 @@ EVENT_LABELS = {
     "node.runner.network_check": lambda event: (
         f'{event.get("runner") or "Runner"} network check '
         f'{"passed" if event.get("ok") else "failed"}'),
+    "node.rems.applied": "REMS application filed in the member's name",
+    "node.lslogin.client_refused": lambda event: (
+        f'LS Login refused the node\'s own client ({event.get("code") or "?"})'),
+    "node.lslogin.client_accepted": "LS Login took the node's own client again",
     "node.token.active": lambda event: (
         f'Node\'s own token for a member held, from request {event.get("request_id") or "?"}'),
     "node.token.rejected": lambda event: (
@@ -837,6 +907,19 @@ def _network_check(session, settings):
                                       f"{status.network_check_detail}"}
     return {"kind": "bad", "text": f"Check at start failed {when}: "
                                    f"{status.network_check_detail}"}
+
+
+def _lslogin_client(session, settings):
+    """In `own`, LS Login refusing the node's own client: a setting to fix."""
+    if settings.member_token != "own":
+        return None
+    status = repo.node_status(session)
+    if status is None or status.lslogin_client_refused is None:
+        return None
+    return (f"LS Login refuses this node's client ({status.lslogin_client_refused}) "
+            f"since {fmt.minute(status.lslogin_client_at)}: check "
+            f"BIOCHEF_LS_LOGIN_CLIENT_ID and BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE. "
+            f"Requests that need the node's own token wait until it is taken again.")
 
 
 def _federation_card(session, now):
@@ -1096,6 +1179,14 @@ def _not_removed(session, settings):
             if row.removal_failed_at is not None]
 
 
+MEMBER_TOKEN_TEXT = {
+    "none": "None: the data is inside the TRE, and REMS decides",
+    "request": "With each request: used for that run, then dropped",
+    "own": "The node's own: exchanged from a request, renewed, revoked when the study ends",
+}
+MEMBER_TOKEN_UNSET = "Not set: the node does not start without BIOCHEF_MEMBER_TOKEN"
+
+
 def node_page(session, settings, keys, events, now):
     orphans = events_without_decision(session, events)
     rows = _audit_rows(session, events)
@@ -1111,6 +1202,8 @@ def node_page(session, settings, keys, events, now):
                        for aspect, value in settings.guarantees],
         "network_check": _network_check(session, settings),
         "require_isolation": settings.require_network_isolation,
+        "member_token": MEMBER_TOKEN_TEXT.get(settings.member_token, MEMBER_TOKEN_UNSET),
+        "lslogin_client": _lslogin_client(session, settings),
         "egress": ("Through the TRE airlock", "review in the agent")
         if settings.egress_mode == "airlock"
         else ("Review in the agent", "through the TRE airlock"),
@@ -1242,3 +1335,33 @@ def workflow_page(session, workflow, step_index=None):
             f"each runs only the version it asked for." if base else None),
         "status": status_of(session, SubjectType.WORKFLOW_VERSION, workflow),
     }
+
+
+TOKEN_ERRORS = {
+    "invalid_token": "LS Login refused it: it was revoked, or a copy was renewed elsewhere",
+    "invalid_grant": "LS Login refused it: it was revoked, or a copy was renewed elsewhere",
+    "renewal_interrupted": "a renewal was cut short, and LS Login now refuses it",
+    "wrong_member": "it belongs to someone other than this member",
+    "cannot_open": "it does not open with this node's key",
+    "id_token_invalid": "LS Login's answer did not pass its checks",
+}
+
+
+def token_alerts(session):
+    """The node's own tokens (`own` mode) LS Login refused, until a newer one is held.
+
+    Nothing waits on the member: their next request is exchanged again. The alert
+    is for the data manager, since a copy renewed elsewhere means the token left.
+    """
+    alerts = []
+    for row in repo.rejected_tokens(session):
+        newer = repo.current_token(session, row.study_version_id, row.member)
+        if newer is not None and newer.id > row.id:
+            continue    # a later request was exchanged for a new one
+        version = repo.get_study_version(session, row.study_version_id)
+        labels, _ = _labels(session, version)
+        alerts.append(f"This node's token for {labels.get(row.member, UNKNOWN_MEMBER)} in "
+                      f"{version_title(session, version)} v{version.version} stopped working: "
+                      f"{TOKEN_ERRORS.get(row.error, row.error)}. Their next request is "
+                      f"exchanged for a new one.")
+    return alerts

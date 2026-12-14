@@ -327,7 +327,9 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_NODE_ENCRYPTION_KEY` | | path of the node's X25519 private key |
 | `BIOCHEF_NODE_NAME` | | this node's name, required by the UI |
 | `BIOCHEF_FEDERATION_KEY` | | path of the PEM public key that signs the site list |
-| `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; three intervals with no success shows it as offline |
+| `BIOCHEF_COORDINATOR_URL` | *(unset)* | the coordinator's agent API (https), polled over mTLS; with it the node fetches studies, acceptances, workflows and tasks and posts its decisions |
+| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | | the node's client certificate and key, and the federation CA that checks the coordinator; required with `BIOCHEF_COORDINATOR_URL` |
+| `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; the coordinator may ask for a longer wait, up to 300; three intervals with no success shows it as offline |
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
 | `BIOCHEF_DATASET_BINDINGS_FROM_UI` | `false` | allow bindings to be made on the page |
@@ -337,7 +339,8 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_LS_LOGIN_CLIENT_ID` | | the node's own LS Login client, for exchanging a member's token for one the node keeps (`own` mode) |
 | `BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE` | | file holding that client's secret, readable by its owner only; never the secret itself in the environment |
 | `BIOCHEF_TOKEN_RENEW_EVERY` | `2160000` (25 days) | `own` only: renew the node's own LS Login token for a member when it is older than this, in seconds; below LS Login's 31 days |
-| `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name, once per study version, and reads the DAC's decision there. A rejected or closed application is final for that version: the way back is a new version |
+| `BIOCHEF_COORDINATOR_OUTBOX_DIR` | *(unset)* | until the coordinator client exists: a folder where released results are written, one JSON file per request (tre-simulation); documents come in with `python -m node.deliver` |
+| `BIOCHEF_REMS_URL` | *(unset)* | REMS base URL (https). With it, the node applies in each member's name, once per study version, and reads the DAC's decision there, and the page takes `dac_confirmed` from the proposer's application instead of a tick. A rejected or closed application is final for that version: the way back is a new version |
 | `BIOCHEF_REMS_API_KEY_FILE` | | file (owner-only) holding the node's REMS API key. Its bot user has the user-owner role, to create each member's REMS user, so it can also change users; its allow list covers applying, reading and creating users, never approving or closing. Required with `BIOCHEF_REMS_URL`, never in the environment |
 | `BIOCHEF_REMS_BOT_USER` | | the REMS user that key belongs to; required with `BIOCHEF_REMS_URL` |
 | `BIOCHEF_REMS_ACCEPT_LICENSES` | `false` | `true` accepts every REMS license of an application in the member's name, **for test setups only**: nobody showed the member those terms. Off, an application with licenses stays a draft that the member finishes in REMS |
@@ -370,7 +373,7 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_PASSPORT_VISA_JWKS` | *(unset)* | `issuer=url,…`: where an issuer without OIDC discovery keeps its keys, such as REMS at `/api/jwk`; tried before discovery. A visa's own `jku` is never used |
 | `BIOCHEF_PASSPORT_REQUIRE_VISA` | *(unset)* | a visa type a caller must hold to be let in |
 | `BIOCHEF_PASSPORT_REQUIRE_VISA_VALUE` | *(unset)* | the exact value that visa must carry |
-| `BIOCHEF_PASSPORT_VISA_MAX_AGE` | *(unset)* | on a node, the oldest visa accepted for a request, in seconds from its `asserted` time; required there, no default |
+| `BIOCHEF_PASSPORT_VISA_MAX_AGE` | *(unset)* | on a node in `request` or `own`, the oldest visa accepted for a request, in seconds from its `asserted` time; required there, no default |
 | `BIOCHEF_RUNNER` | `subprocess` | how a workflow executes: `subprocess`, `apptainer`, `singularity`, `podman` or `tes` |
 | `BIOCHEF_REQUIRE_NETWORK_ISOLATION` | `true` | refuses to start with a runner the agent does not itself keep off the network; `false` turns that off and is audited at start, see [What each runner guarantees](#what-each-runner-guarantees) |
 | `BIOCHEF_NETWORK_PROBE` | *(unset)* | `host:port` the agent can reach and a step must not, tried by the network check at start |
@@ -551,12 +554,14 @@ from the settings that took effect and names only what this build contacts:
 - with `BIOCHEF_AUTH=passport`, the passport issuer (and `BIOCHEF_PASSPORT_JWKS_URL`
   or `BIOCHEF_PASSPORT_USERINFO_URL` if set) and each issuer in
   `BIOCHEF_PASSPORT_VISA_ISSUERS`;
+- on a node, each that is set: the coordinator (`BIOCHEF_COORDINATOR_URL`), LS Login
+  (`BIOCHEF_LS_LOGIN_ISSUER`), REMS (`BIOCHEF_REMS_URL`) and the archive
+  (`BIOCHEF_SDA_URL`);
 - while signatures are checked (`strict` or `warn`), Sigstore: as cosign is called
   today, checking a keyless signature may reach its trust root and transparency
   log, so a TRE that blocks Sigstore has every tool refused under `strict`.
 
-The coordinator joins the list when the agent has a client for it. Enforcement
-at this stage is an external proxy, a systemd unit or a network policy. The
+Enforcement at this stage is an external proxy, a systemd unit or a network policy. The
 profile exists so whatever does enforce it has a written list to be checked
 against; a Python dictionary does not constrain outbound traffic, and
 documentation implying otherwise would be the dangerous kind.
@@ -937,7 +942,7 @@ Everything the page loads is served by the agent: htmx, the fonts and the styles
 
 ## The site list
 
-`node/federation.py` keeps the site list, the list of nodes in the federation, only with a valid signature from `BIOCHEF_FEDERATION_KEY`, and refuses a version older than the newest one held, because going backwards is how a removed node comes back. A list carries an expiry, and one already past it is refused. While the list held has expired, a request delivered to the node is kept unchecked, audited as `node.request.held`, and checked on the first delivery after a current list arrives, and the Node screen shows "Expired since" in place of "Up to date". Otherwise a node that stopped receiving lists would keep trusting the last one, including a node removed or a key replaced since. Nothing receives a list yet: the coordinator client does that. The format is an assumption until the coordinator defines it, and the module says which one.
+`node/federation.py` keeps the site list, the list of nodes in the federation, only with a valid signature from `BIOCHEF_FEDERATION_KEY`, and refuses a version older than the newest one held, because going backwards is how a removed node comes back. A list carries an expiry, and one already past it is refused. While the list held has expired, a request delivered to the node is kept unchecked, audited as `node.request.held`, and checked on the first delivery after a current list arrives, and the Node screen shows "Expired since" in place of "Up to date". Otherwise a node that stopped receiving lists would keep trusting the last one, including a node removed or a key replaced since. The coordinator client fetches a newer list when a poll names one, with its signature in the `BioChef-Signature` header. The format is an assumption until the coordinator defines it, and the module says which one.
 
 ## The Node screen
 
@@ -951,17 +956,27 @@ A node sets `BIOCHEF_EGRESS_MODE` to `airlock` or `manual`. That also turns on t
 
 Output rules judge every file first, and a file held back never leaves in either mode. Then the TRE's airlock decides, or a data manager releases or withholds on the Run screen with a signed decision. A released run is encrypted for the member who submitted the request (`result_recipients: submitter`, the only value for now), signed with the node key and posted. A withheld one gets a signed notice with no files, made when it is withheld and kept until the coordinator can be told.
 
-The retention clock of `BIOCHEF_KEEP_OUTPUTS` starts at `sent` or `withheld`, not when the run ends. A run waiting for egress is never evicted, and when such runs fill `BIOCHEF_MAX_RETAINED_RUNS` a new run gets 503.
+A released result is sealed in the worker's transaction and posted outside it: the ciphertext is uploaded, then the signed statement committed, and the run is `sent` only once the coordinator has both. Until then the ciphertext waits beside the signed statement, and it is dropped once sent. A post the coordinator cannot take now is tried again on the next tick. One that cannot arrive, because the coordinator let go of the task (its lease, a cancel, a 404) or refused it for good (409, 422), is given up: nothing more is tried, the ciphertext is dropped, the result ends `undelivered`, and the Run screen and the audit trail (`node.egress.not_delivered`) say why. A withheld notice is given up the same way and the run stays `withheld`.
+
+The retention clock of `BIOCHEF_KEEP_OUTPUTS` starts at `sent`, `withheld` or `undelivered`, not when the run ends. A run waiting for egress is never evicted, and when such runs fill `BIOCHEF_MAX_RETAINED_RUNS` a new run gets 503.
 
 The Policy Engine, the airlock and the coordinator's result endpoint are protocols in `node/` with fakes. Until the Policy Engine is connected, the agent checks `types` and `max_bytes` itself, from each file's name and size, and marks `min_count` and `aggregates_only` as not verified on every file that passes. A data manager releasing such a run ticks an explicit confirmation, and the signed decision names the rules that were not verified; in airlock mode the airlock receives the same marking. Without an airlock, an airlock node's runs wait: nothing skips that stage.
 
 ## Requests
 
-A request is checked in the eleven steps of the specification (section 6.3), and the first failure stops the rest. Every verdict writes an audit event, and a refusal is also a signed decision. A repeat is the same `request_id`, which the member signs: delivered again, it joins the run of an accepted request and gets the same refusal as a refused one, and only a count is kept. A new `request_id` is a new request even with the same payload, and the same `request_id` on a different signed request is refused as `replay`. Check 6 comes first, so a request_id is held to this until its `not_after`. Every dataset a request names has to be in its study version (check 5): a member of two studies holds visas for the datasets of both, and a request under one study must not read the other's. Visas are checked on every request (check 10), so the node needs all three of these: `BIOCHEF_PASSPORT_REQUIRE_VISA` names the visa type required for each dataset, `BIOCHEF_PASSPORT_VISA_ISSUERS` the issuers trusted to sign one, and `BIOCHEF_PASSPORT_VISA_MAX_AGE` the oldest visa accepted, in seconds from its `asserted` time, with no default because the age is the data access committee's to set. The visa's value must be exactly the `visa_value` of the dataset's binding, and the visa must belong to the member: its subject is the member's LS AAI id, or a LinkedIdentities visa of the member, from a trusted issuer and within the age, names its subject and issuer. A binding with no `visa_value` matches no visa. The UI refuses to start without `BIOCHEF_PASSPORT_REQUIRE_VISA`.
+A request is checked in the eleven steps of the specification (section 6.3), and the first failure stops the rest. Every verdict writes an audit event, and a refusal is also a signed decision. A repeat is the same `request_id`, which the member signs: delivered again, it joins the run of an accepted request and gets the same refusal as a refused one, and only a count is kept. A new `request_id` is a new request even with the same payload, and the same `request_id` on a different signed request is refused as `replay`. Check 6 comes first, so a request_id is held to this until its `not_after`. Every dataset a request names has to be in its study version (check 5): a member of two studies holds visas for the datasets of both, and a request under one study must not read the other's. On a node in `request` or `own` (see [Member tokens](#member-tokens)), visas are checked on every request (check 10), so the node needs all three of these: `BIOCHEF_PASSPORT_REQUIRE_VISA` names the visa type required for each dataset, `BIOCHEF_PASSPORT_VISA_ISSUERS` the issuers trusted to sign one, and `BIOCHEF_PASSPORT_VISA_MAX_AGE` the oldest visa accepted, in seconds from its `asserted` time, with no default because the age is the data access committee's to set. The visa's value must be exactly the `visa_value` of the dataset's binding, and the visa must belong to the member: its subject is the member's LS AAI id, or a LinkedIdentities visa of the member, from a trusted issuer and within the age, names its subject and issuer. A binding with no `visa_value` matches no visa. The UI refuses to start without `BIOCHEF_PASSPORT_REQUIRE_VISA`.
+
+Check 10 follows the node's member token mode, and the visas in the payload count for nothing. In `none` REMS alone decides: the member's own application for this study version is approved, and REMS, asked as the member, entitles them to each dataset. In `request` the request has the member's access token sealed beside it: it must open with this node's key and be the one whose `token_digest` the member signed, LS Login's UserInfo must name the member as its `sub`, and the Passport it returns must pass the visa rules above; then REMS, as in `none`, when `BIOCHEF_REMS_URL` is set. REMS entitles per dataset, so another version's approval would count otherwise. In `own` the same token is exchanged, the first time, for one the node keeps, and the node's token is used from then on. A token that fails any of this refuses the request as `visa_missing`; LS Login, REMS or the archive out of reach leaves it for the next tick. Once checked, the sealed token is cleared from the request, whatever the verdict. An accepted request then runs in the API process. Until the payload maps its inputs, a provisional convention applies: each input node takes the one dataset file named after it (`reads` takes `reads` or `reads.fastq`). The files are listed before the checks, and a workflow whose inputs they do not give is refused at check 11 (`dataset_not_bound`), never guessed. Folder bindings are read under `BIOCHEF_LOCAL_ROOT`, and `type: sda` bindings from the archive with the member's access token (in `request` the request's, held in memory for the run; in `own` the node's), which never reaches the environment, the workspace or a log. A node in `none` refuses `sda` bindings at start, since it never has the token. An archive that refuses the token or cannot be reached while a run stages its files fails that run, with the reason: the member sends a new request, with a new token.
 
 The payload is decrypted with `pyrage`, and an accepted payload is kept in memory only.
 
 The coordinator's agent API does not exist yet, so `node/verify.py` lists three details of the format that are assumptions until it does.
+
+## The coordinator
+
+With `BIOCHEF_COORDINATOR_URL`, `node/coordinator.py` polls the coordinator's agent API from the worker's tick, over https with the node's client certificate, never following a redirect. Each poll lists every task the node holds, which renews its lease: from delivery, through its checks and its run, until its result or withheld notice has left (`barrier_1` while it waits for review or the airlock). A run that ends with an error or is canceled is reported at once, as `failed` with its reason or `canceled`.
+
+What a poll names is fetched and stored through the same checks as a delivered file: a study version or workflow only if its digest is the one the poll named, an acceptance only within the coordinator's limits, and a task's request through `requests.receive`, with its sealed token beside it. Other bytes under a request id held here are a replay, refused for that task alone, or, if the member did not sign them, let go unanswered. Decisions are claimed before they are posted, in order, and one the coordinator refuses for good (404 or 409) is not sent again. A lease said not valid, a `cancel`, or a task the coordinator no longer knows makes the node let go of that attempt and cancel its run, unless another attempt still holds it. Whatever the coordinator sends, the rest of the tick goes on: each step is caught and logged on its own.
 
 ## Dataset bindings
 
