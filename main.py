@@ -32,14 +32,26 @@ from contextlib import asynccontextmanager
 from datasource import DataSourceError, get_sources
 import retention
 from node import keys as node_keys
+from node import lslogin as node_lslogin
 from node import runtime as node_runtime
+from node import coordinator as node_coordinator
+from node import deliver as node_deliver
+from node import federation as node_federation
+from node import intake as node_intake
+from node import member_token as node_member_token
+from node import tokens as node_tokens
+from node import workspaces as node_workspaces
+from node.request_path import RequestPath
+from node.requests import VisaCheck
+from node.sda import SdaSource
 from retention import Retained
-from store import db
+from store import db, migrate
 from steplogs import (LiveLog, Progress, clamp, failing_steps,
                       make_step_log_names, read_node_logs)
 from bodylimit import BodySizeLimitMiddleware, MAX_UPLOAD_BYTES
 from evidence_verification import EvidenceVerificationError
-from runner import SubprocessRunner, get_runner
+from runner import (SubprocessRunner, check_network, get_runner,
+                    require_network_isolation)
 from signing import SignatureError
 from starlette.middleware.cors import CORSMiddleware
 from cors import get_cors_origins, middleware_options
@@ -48,7 +60,18 @@ from cors import get_cors_origins, middleware_options
 
 @asynccontextmanager
 async def _node_lifespan(_app):
-    """On a node, the API process also serves the database channel (section 3.1)."""
+    """On a node, the API process also serves the database channel (section 3.1).
+
+    Before anything, a runner that says it keeps steps off the network shows it
+    does, with one step, and the agent does not start if it does not.
+    """
+    global API_LOOP
+    require_run_root()
+    require_current_schema()
+    record_isolation_choice()
+    prepare_node_workspaces()
+    await asyncio.to_thread(check_runner_network)
+    API_LOOP = asyncio.get_running_loop()
     worker = start_node_worker()
     yield
     if worker is not None:
@@ -183,7 +206,7 @@ class BiochefWorkflow(BaseModel):
 def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
                 on_finish=None, on_logs=None, cancel_requested=None,
                 on_progress=None, on_outputs=None, retain=None,
-                on_manifest=None, run_id=None):
+                on_manifest=None, run_id=None, sources=None):
     """One run, start to finish, given its inputs already resolved.
 
     Split out of the handler so the synchronous endpoint and the asynchronous one
@@ -215,7 +238,7 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
     # then removed it, for a run that never was.
     workflow_dict = read_workflow_document(biochef_workflow)
 
-    ws = make_workspace(RUN_ROOT)
+    ws = new_workspace(run_id)
     try:
         try:
             workflow = through_intermediate(
@@ -254,13 +277,16 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
             # Which names are legitimate is settled here, against the workflow,
             # before any provider is asked. A source deciding its own
             # destination is how a fetch becomes a write to somewhere else.
-            source = SOURCES.get(source_name)
+            # A node's run brings its own sources (node/request_path.py), which
+            # the open /runs API never offers.
+            permitted = sources if sources is not None else SOURCES
+            source = permitted.get(source_name)
             if source is None:
                 raise HTTPException(
                     status_code=400,
                     detail=f"input {name!r} names source {source_name!r}, which "
                            f"this deployment does not permit; it allows "
-                           f"{sorted(SOURCES)}",
+                           f"{sorted(permitted)}",
                 )
             try:
                 source.fetch(ws, name, spec)
@@ -484,7 +510,10 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
         # fail with "output 'out' of 'tool-1' is not there" when it is closed
         # here, which is how this comment came to exist.
         if KEEP_WORKSPACE:
+            # Left for an operator to look at, so not for a node to remove later.
             ws.close()
+            if WORKSPACES is not None:
+                WORKSPACES.forget(ws.path)
         elif retain is not None and retain(ws):
             pass
         else:
@@ -506,7 +535,12 @@ async def convert(
         # written anything over a megabyte to disk; reading it back with
         # await f.read() would undo that and put the whole input in memory.
         inputs = [("spooled", f.filename, f.file) for f in files]
-        return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        try:
+            return await run_in_threadpool(perform_run, biochef_workflow, inputs)
+        except node_workspaces.NotRecorded as refused:
+            # On a node: the reason, as /runs gives it, rather than a bare 500.
+            raise HTTPException(status_code=503, detail={
+                "error": "system_error", "message": str(refused)}) from None
 
 
 MAX_CONCURRENT_RUNS = int(os.getenv("BIOCHEF_MAX_CONCURRENT_RUNS", "4"))
@@ -610,6 +644,13 @@ of removing a workspace the moment its run ends.
 """
 
 MIRROR = None
+
+WORKSPACES = None
+"""On a node, what records each directory this process makes (node/workspaces.py)."""
+
+NODE_STARTED_AT = None
+"""When this process started, on a node. A recorded directory older than this, that
+no run names, was left behind by an earlier one."""
 """On a node, what copies runs into the database."""
 
 NODE_TICK_SECONDS = 5
@@ -623,7 +664,7 @@ is its own piece of work.
 """
 
 
-async def _execute(run_id: str, biochef_workflow: str, inputs):
+async def _execute(run_id: str, biochef_workflow: str, inputs, sources=None):
     """Do the run, and record how it ended.
 
     Every path out of here reaches a terminal state. A run stuck in RUNNING
@@ -693,7 +734,8 @@ async def _execute(run_id: str, biochef_workflow: str, inputs):
                     finished, logs,
                     cancel_requested=lambda: _was_cancelled(run_id),
                     on_progress=step_progress, on_outputs=outputs,
-                    retain=retain, on_manifest=manifest, run_id=run_id)
+                    retain=retain, on_manifest=manifest, run_id=run_id,
+                    sources=sources)
             finally:
                 RUNS.hold_slot(run_id, False)
     except HTTPException as refusal:
@@ -906,6 +948,155 @@ def retention_keep_seconds():
     return retention.KEEP_OUTPUTS_SECONDS
 
 
+EVENT_NETWORK_CHECK = "node.runner.network_check"
+EVENT_ISOLATION_NOT_REQUIRED = "node.runner.isolation_not_required"
+
+
+def record_isolation_choice():
+    """At start, put a deployment that turned the isolation rule off on the record.
+
+    BIOCHEF_REQUIRE_NETWORK_ISOLATION is on unless set to false, so this is
+    always someone's explicit choice, and the trail says which runner it let in.
+    """
+    if require_network_isolation():
+        return None
+    return audit.record(EVENT_ISOLATION_NOT_REQUIRED, runner=RUNNER.name,
+                        network=RUNNER.guarantees["network"],
+                        setting="BIOCHEF_REQUIRE_NETWORK_ISOLATION=false")
+
+
+class RunRootMissing(RuntimeError):
+    """A node was started without a directory of its own for its runs."""
+
+
+def require_run_root():
+    """On a node, refuse to start unless BIOCHEF_RUN_ROOT is a directory that exists.
+
+    Without it a run's directory is made in the system's shared temporary
+    directory, where nothing looks for what a restart leaves behind. Checked
+    before anything else at start, so a node that is refused writes nothing and
+    makes no directory. The agent does not create it. An agent that is not a
+    node starts without it.
+    """
+    if node_runtime.mode() is None:
+        return
+    if not RUN_ROOT or not os.path.isdir(RUN_ROOT):
+        raise RunRootMissing(
+            f"BIOCHEF_RUN_ROOT={RUN_ROOT or ''!r} is not a directory that exists, "
+            f"and a node does not start without one: its runs' directories are "
+            f"made there, and only there is what a restart leaves behind found "
+            f"and removed. The agent does not create it. See UPGRADING.md")
+
+
+class SchemaNotCurrent(RuntimeError):
+    """A node was started against a database that is not at the latest migration."""
+
+
+def require_current_schema():
+    """On a node, refuse to start against a database that is not at the latest migration.
+
+    The page and the TES listener already refuse it. Against an older database
+    the API process would fail later, with an error from the database that does
+    not say what to do. Checked right after BIOCHEF_RUN_ROOT, before anything is
+    written to the audit log. An agent that is not a node checks nothing.
+    """
+    if node_runtime.mode() is None:
+        return
+    bind = db.engine()
+    if not migrate.is_current(bind):
+        raise SchemaNotCurrent(
+            f"the database schema is not current; run: python -m store migrate. "
+            f"It is at {migrate.current(bind) or 'no migration'}, and this agent "
+            f"needs {migrate.head()}. See UPGRADING.md")
+
+
+class NetworkCheckFailed(RuntimeError):
+    """The runner says it isolates the network, and a step showed it does not."""
+
+
+def check_runner_network():
+    """Run the runner's network check, record it, and refuse to start on a failure.
+
+    Recorded in the audit trail, and on a node in node_status for the Node
+    screen, before the refusal, so that the reason outlives the process.
+    """
+    made = removed = None
+    if WORKSPACES is not None:
+        made = lambda path: WORKSPACES.made(path, kind="check")       # noqa: E731
+        removed = WORKSPACES.forget
+    result = check_network(RUNNER, root=RUN_ROOT, timeout_s=RUN_TIMEOUT_S,
+                           made=made, removed=removed)
+    if result is None:
+        return None
+    audit.record(EVENT_NETWORK_CHECK, runner=RUNNER.name, ok=result.ok,
+                 detail=result.detail)
+    if node_runtime.mode() is not None:
+        from store import repo
+        with db.writing(db.engine()) as session:
+            repo.record_network_check(session, ok=result.ok, detail=result.detail)
+    if not result.ok:
+        raise NetworkCheckFailed(
+            f"BIOCHEF_RUNNER={RUNNER.name} says its steps have no network, and the "
+            f"check at start found otherwise: {result.detail}. The agent does not "
+            f"start.")
+    logger.info("network check: %s", result.detail)
+    return result
+
+
+API_LOOP = None
+"""The API process's event loop, where a node's runs execute like any other."""
+
+
+def start_request_run(request_id, workflow, inputs, sources):
+    """Start the run of an accepted request, from the worker's thread. Returns its id."""
+    run = RUNS.create(caller=None, authenticated_by="node")
+    run.request_id = request_id
+    # The sources hold no token: an archive fetch asks the vault for one when it
+    # stages its file (node/request_path.RequestInputs).
+    asyncio.run_coroutine_threadsafe(
+        _execute(run.run_id, json.dumps(workflow), inputs, sources=sources), API_LOOP)
+    return run.run_id
+
+
+def _binding_types(bind):
+    """The types of the dataset bindings in force and in the config file, for the
+    member token mode's start rules (an `sda` binding cannot work in `none`)."""
+    from node import datasets as node_datasets
+    from store import repo
+    with db.reading(bind) as session:
+        found = {row.type for row in repo.dataset_bindings(session)}
+    path = (os.getenv("BIOCHEF_DATASET_BINDINGS_FILE") or "").strip()
+    if path:
+        try:
+            entries = node_datasets.load_file(path, os.getenv("BIOCHEF_LOCAL_ROOT"))
+        except node_datasets.BindingError:
+            entries = {}    # refused where the file is synced, with its reason
+        found |= {entry.type for entry in entries.values()}
+    return tuple(sorted(found))
+
+
+def prepare_node_workspaces():
+    """On a node, record every directory this process makes, from the first one."""
+    global WORKSPACES, NODE_STARTED_AT
+    if node_runtime.mode() is None:
+        return None
+    NODE_STARTED_AT = node_workspaces.now()
+    WORKSPACES = node_workspaces.Registry(db.engine())
+    return WORKSPACES
+
+
+def new_workspace(run_id=None):
+    """A run's directory. On a node, recorded before anything runs in it, or not made."""
+    ws = make_workspace(RUN_ROOT)
+    if WORKSPACES is not None:
+        try:
+            WORKSPACES.created(ws, kind="run", run_id=run_id)
+        except node_workspaces.NotRecorded:
+            ws.cleanup()
+            raise
+    return ws
+
+
 def start_node_worker():
     """Everything a node adds. An agent that is not a node starts none of it."""
     global MIRROR
@@ -914,13 +1105,58 @@ def start_node_worker():
     bind = db.engine()
     MIRROR = node_runtime.RunMirror(bind)
     RUNS.observer = MIRROR
+    registry = WORKSPACES or prepare_node_workspaces()
     with db.writing(bind) as session:
         node_runtime.settle_lost_runs(session)
-        node_runtime.rebuild_retention(session, RETAINED, Workspace,
+        node_runtime.rebuild_retention(session, RETAINED, registry.reopen,
                                        retention_keep_seconds())
+        left_behind = node_workspaces.find_left_behind(
+            session, RUN_ROOT, started_at=NODE_STARTED_AT,
+            keep_seconds=retention_keep_seconds(), now=node_workspaces.now())
+        if RUN_ROOT:
+            # What the Node screen says this start found, until the next one.
+            node_workspaces.checked(left_behind)
+    # Outside the transaction: under rootful podman this waits on root's helper.
+    node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
+    keys = node_keys.load()
+    node = os.getenv("BIOCHEF_NODE_NAME") or ""
+    mode = node_member_token.from_settings(binding_types=_binding_types(bind))
+    vault = node_tokens.Vault.from_settings(bind, keys, mode)
+    intake = node_intake.Intake.from_settings(bind)
+    # LS Login, to read a member's Passport with their token: not in `none`.
+    client = None
+    if mode == node_member_token.OWN:
+        client = vault.client
+    elif mode == node_member_token.REQUEST:
+        client = node_lslogin.Client.from_settings()
+    sda = SdaSource.from_settings() if os.getenv("BIOCHEF_SDA_URL") else None
+    paths = RequestPath(bind, keys, node=node, mode=mode, vault=vault, client=client,
+                        rems=intake.rems,
+                        visa_check=None if mode == node_member_token.NONE
+                        else VisaCheck.from_settings(),
+                        start=start_request_run, sda=sda,
+                        local_root=os.getenv("BIOCHEF_LOCAL_ROOT"),
+                        can_start=lambda: RUNS.accepting() and not RETAINED.full)
+    coordinator = node_coordinator.Client.from_settings()
+    poller = None
+    if coordinator is not None:
+        poller = node_coordinator.Poller(
+            bind, keys, coordinator, node=node,
+            agent={"version": AGENT_VERSION or "dev", "profile": "tre", "runner": RUNNER.name,
+                   "signing_mode": os.getenv("BIOCHEF_SIGNING_MODE") or "off",
+                   "state": "alive"},
+            capacity=lambda: {"slots_total": MAX_CONCURRENT_RUNS,
+                              "slots_free": MAX_CONCURRENT_RUNS - slots_busy(),
+                              "accepting": RUNS.accepting() and not RETAINED.full},
+            federation_key=(node_federation.load_key()
+                            if os.getenv("BIOCHEF_FEDERATION_KEY") else None))
     worker = node_runtime.NodeWorker(
-        bind, cancel=cancel_from_store, retained=RETAINED, keys=node_keys.load(),
-        node=os.getenv("BIOCHEF_NODE_NAME") or "")
+        bind, cancel=cancel_from_store, retained=RETAINED, keys=keys,
+        node=node, run_root=RUN_ROOT, vault=vault, intake=intake, requests=paths,
+        poller=poller,
+        # Results go to the coordinator, or to a folder without one (tre-simulation).
+        coordinator=(node_coordinator.Results(coordinator) if coordinator is not None
+                     else node_deliver.FolderCoordinator.from_settings()))
     return _NodeLoop(worker)
 
 

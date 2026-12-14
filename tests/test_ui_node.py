@@ -7,6 +7,7 @@ import pytest
 from sqlmodel import select
 
 import audit
+import workspace_records
 from node import decisions, review
 from store import db, repo, seed
 from store.fixtures import mock
@@ -255,6 +256,68 @@ def test_the_check_only_reads(bare, trail):
     assert trail.read_text() == before
 
 
+# What the runner guarantees, and its network check at start (section 14.1)
+
+ALL_ENFORCED = (("network", "enforced"), ("filesystem", "enforced"),
+                ("environment", "enforced"))
+
+
+def test_the_card_lists_the_three_guarantees(engine):
+    text = web(engine).get("/ui/node").text
+    for aspect in ("Network:", "Filesystem:", "Environment:"):
+        assert aspect in text
+    assert text.count('<span class="font-medium text-warn">none</span>') == 3
+
+
+def test_enforced_guarantees_are_in_ok_colours(engine):
+    text = web(engine, runner="podman", network_isolated=True,
+               guarantees=ALL_ENFORCED).get("/ui/node").text
+    assert text.count('<span class="text-ok">enforced by the agent</span>') == 3
+
+
+def test_an_attested_guarantee_says_it_is_not_verified(engine):
+    text = web(engine, guarantees=(("network", "attested"), ("filesystem", "none"),
+                                   ("environment", "none"))).get("/ui/node").text
+    assert ('<span class="font-medium text-warn">left to the backend, not verified'
+            '</span>') in text
+
+
+def test_no_check_is_shown_for_a_runner_that_claims_no_isolation(engine):
+    assert "at start" not in web(engine).get("/ui/node").text
+
+
+def test_an_isolating_runner_not_checked_yet_says_so(engine):
+    text = web(engine, network_isolated=True, guarantees=ALL_ENFORCED).get(
+        "/ui/node").text
+    assert '<span class="text-[13px] text-muted">Not checked at start yet</span>' in text
+
+
+def test_a_passed_check_is_shown(engine):
+    with db.writing(engine) as session:
+        repo.record_network_check(session, ok=True, detail="no route or address but loopback",
+                                  now=NOW)
+    text = web(engine, network_isolated=True, guarantees=ALL_ENFORCED).get(
+        "/ui/node").text
+    assert "text-ok\">Checked at start" in text and "no route or address but loopback" in text
+
+
+def test_a_failed_check_is_shown_in_bad_colours(engine):
+    with db.writing(engine) as session:
+        repo.record_network_check(session, ok=False, detail="a step saw 1 routes or addresses besides loopback",
+                                  now=NOW)
+    text = web(engine, network_isolated=True, guarantees=ALL_ENFORCED).get(
+        "/ui/node").text
+    assert 'font-medium text-bad">Check at start failed' in text
+    assert "a step saw 1 routes or addresses besides loopback" in text
+
+
+@pytest.mark.parametrize("required,words", [
+    (True, "Required: a runner the agent does not isolate is refused"),
+    (False, "Not required")])
+def test_the_rule_is_among_the_settings(engine, required, words):
+    text = web(engine, require_network_isolation=required).get("/ui/node").text
+    assert f"<span>{words}</span>" in text
+
 # --------------------------------------------------------------------------
 # the words of the trail: names a person knows, for every kind of event
 
@@ -310,11 +373,33 @@ def test_an_undo_with_no_decision_event_before_it_still_has_a_subject(bare, trai
     ("node.egress.notice", "Notice of a withheld result signed"),
     ("node.egress.sent", "Result encrypted, signed and sent"),
     ("node.egress.not_sent", "Result withheld, the files no longer match the release"),
+    ("node.workspace.orphan_found", "Run directory left by a restart found, kept for now"),
+    ("node.workspace.orphan_removed", "Run directory left by a restart removed"),
+    ("node.workspace.orphan_kept", "Run directory left by a restart not removed"),
+    ("node.workspace.orphan_not_removed", "Run directory left by a restart still on disk"),
+    ("node.workspace.orphan_not_finished", "What a lost run left could not be ended"),
     ("node.something.new_kind", "Node something new kind"),
     ("a_plain_name", "A plain name"),
 ])
 def test_every_event_is_in_words(engine, trail, name, words):
     audit.record(name, run_id="run_x")
+    text = audit_text(engine)
+    assert words in text
+    assert f"<td>{name}</td>" not in text
+
+
+@pytest.mark.parametrize("name,fields,words", [
+    ("node.egress.not_delivered", {"kind": "released_result", "reason": "task_canceled"},
+     "Result not delivered, given up: the coordinator canceled the task"),
+    ("node.egress.not_delivered", {"kind": "withheld_result", "reason": "something_else"},
+     "Notice not delivered, given up: something_else"),
+    ("node.coordinator.task_lost", {"task_id": "tk_1", "attempt": 2, "reason": "canceled"},
+     "Task tk_1 attempt 2 let go (canceled)"),
+    ("node.coordinator.decision_refused", {"decision_id": 7, "status": 409},
+     "Decision 7 refused by the coordinator (409), not sent again"),
+])
+def test_the_coordinators_events_are_in_words(engine, trail, name, fields, words):
+    audit.record(name, **fields)
     text = audit_text(engine)
     assert words in text
     assert f"<td>{name}</td>" not in text
@@ -363,3 +448,187 @@ def test_a_demo_event_carries_the_time_of_what_it_records(engine, trail):
         for event in approvals:
             row = session.get(Decision, event["decision_id"])
             assert event["at"] == row.at.isoformat()
+
+
+def test_the_runners_events_are_in_words_and_name_the_runner(engine, trail):
+    audit.record("node.runner.isolation_not_required", runner="subprocess", network="none",
+                 setting="BIOCHEF_REQUIRE_NETWORK_ISOLATION=false")
+    audit.record("node.runner.network_check", runner="podman", ok=True,
+                 detail="no route or address but loopback")
+    audit.record("node.runner.network_check", runner="podman", ok=False, detail="a route")
+    text = audit_text(engine)
+    assert "Network isolation turned off for the subprocess runner" in text
+    assert "podman network check passed" in text and "podman network check failed" in text
+    assert '<td class="mono">subprocess</td>' in text
+    assert text.count('<td class="mono">podman</td>') == 2
+    assert "node.runner" not in text
+
+
+def test_a_runner_event_without_its_fields_still_reads(engine, trail):
+    audit.record("node.runner.network_check")
+    audit.record("node.runner.isolation_not_required")
+    text = audit_text(engine)
+    assert "Runner network check failed" in text
+    assert "Network isolation turned off for the runner runner" in text
+
+
+# Directories a restart left behind, as the last start of each process found them
+# (6.5, 14.4). Read from the audit trail, so the line stays until the next start.
+
+
+def written(trail, event, at, **fields):
+    """An event as audit.record writes it, at a chosen moment."""
+    with open(trail, "a") as stream:
+        stream.write(json.dumps({"schema": 1, "event": event, "at": at, **fields}) + "\n")
+
+
+START = "2026-12-07T10:07:00+00:00"
+DUE = "2026-12-07T11:07:00+00:00"
+TES = {"source": "tes"}
+
+
+def a_start(trail, found=1, tes=False, name="biochef-run-k7pq", at=START, due=DUE):
+    whose = ({"source": "tes", "task_id": "task-1"} if tes else {"run_id": "run_1"})
+    for number in range(found):
+        written(trail, "node.workspace.orphan_found", at,
+                directory=name if number == 0 else f"{name}{number}", remove_at=due,
+                **whose)
+    written(trail, "node.workspace.orphans_checked", at, found=found,
+            **({"source": "tes"} if tes else {}))
+
+
+def lines(text):
+    """The two lines, the API process's and the listener's."""
+    run = text.split("Run directories left by a restart</span>")[1].split("</div>")[0]
+    task = text.split("Task directories left by a restart</span>")[1].split("</div>")[0]
+    return run, task
+
+
+def test_without_a_run_root_the_node_says_nothing_is_looked_for(engine):
+    run, task = lines(web(engine).get("/ui/node").text)
+    assert "Not looked for: BIOCHEF_RUN_ROOT is not set, so run directories" in run
+    assert "Not looked for: BIOCHEF_RUN_ROOT is not set, so task directories" in task
+
+
+def test_with_a_run_root_and_no_start_in_the_trail_it_says_so(engine):
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    assert "Not looked for yet: no start is in the audit trail" in run
+    assert "Not looked for yet: no start is in the audit trail" in task
+
+
+@pytest.mark.parametrize("tes", [False, True])
+def test_none_found_at_the_last_start(engine, trail, tes):
+    a_start(trail, found=0, tes=tes)
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    mine, other = (task, run) if tes else (run, task)
+    assert "None found at the last start (7 Dec 10:07)" in mine
+    assert "Not looked for yet" in other, "one process's start says nothing of the other's"
+
+
+@pytest.mark.parametrize("tes", [False, True])
+def test_found_and_waiting_says_when_they_go(engine, trail, tes):
+    a_start(trail, found=1, tes=tes)
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    mine = task if tes else run
+    assert "1 found at the last start (7 Dec 10:07), removed by 11:07" in mine
+    assert "text-warn" in mine
+
+
+@pytest.mark.parametrize("tes", [False, True])
+def test_found_and_removed_says_when_they_went_until_the_next_start(engine, trail, tes):
+    a_start(trail, found=1, tes=tes)
+    # Removed a little after it was due, when the next pass came round.
+    written(trail, "node.workspace.orphan_removed", "2026-12-07T11:09:05+00:00",
+            directory="biochef-run-k7pq", **(TES if tes else {}))
+    # The next day, with other events in between, it still says what that start found.
+    written(trail, "run.state", "2026-12-08T09:00:00+00:00", run_id="run_2")
+    run, task = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    mine = task if tes else run
+    assert "1 found at the last start (7 Dec 10:07), removed at 11:09" in mine
+
+
+def test_the_next_start_replaces_what_the_last_one_found(engine, trail):
+    a_start(trail, found=2)
+    a_start(trail, found=0, at="2026-12-08T08:00:00+00:00")
+    run, _ = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    assert "None found at the last start (8 Dec 08:00)" in run
+
+
+def test_a_removal_on_another_day_names_the_day(engine, trail):
+    a_start(trail, found=1, due="2026-12-08T10:07:00+00:00")
+    run, _ = lines(web(engine, run_root="/srv/runs").get("/ui/node").text)
+    assert "removed by 8 Dec 10:07" in run
+
+
+def test_one_still_on_disk_is_said_and_named_with_whose_it_is(engine, trail):
+    from datetime import datetime, timezone
+    a_start(trail, found=1, tes=True)
+    written(trail, "node.workspace.orphan_not_removed", "2026-12-07T11:07:05+00:00",
+            directory="biochef-run-k7pq", **TES)
+    when = datetime(2026, 12, 7, 11, 7, tzinfo=timezone.utc)
+    with db.writing(engine) as session:
+        workspace_records.record_workspace_dir(session, "/srv/runs/biochef-run-k7pq", kind="tes_task",
+                                  run_id="task-1")
+        row = session.get(workspace_records.WorkspaceDir, "/srv/runs/biochef-run-k7pq")
+        row.remove_at = row.removal_failed_at = when
+        workspace_records.record_workspace_dir(session, "/srv/runs/biochef-run-r2", kind="run")
+        row = session.get(workspace_records.WorkspaceDir, "/srv/runs/biochef-run-r2")
+        row.remove_at = row.removal_failed_at = when
+    text = web(engine, run_root="/srv/runs").get("/ui/node").text
+    _, task = lines(text)
+    assert "1 found at the last start (7 Dec 10:07): 1 still on disk" in task
+    assert "Could not be removed" in text
+    assert "biochef-run-k7pq · TES listener" in text
+    assert "biochef-run-r2 · API process" in text
+    assert "restart the agent or the TES listener, whichever is named" in text
+
+
+@pytest.mark.parametrize("tes,words", [
+    (False, "Run directories left by a restart looked for at start, 2 found"),
+    (True, "Task directories left by a restart looked for at start, 2 found"),
+])
+def test_the_start_event_is_in_words(engine, trail, tes, words):
+    audit.record("node.workspace.orphans_checked", found=2, **(TES if tes else {}))
+    assert words in audit_text(engine)
+
+
+@pytest.mark.parametrize("name,words", [
+    ("node.workspace.orphan_found", "Task directory left by a restart found, kept for now"),
+    ("node.workspace.orphan_removed", "Task directory left by a restart removed"),
+    ("node.workspace.orphan_not_finished", "What a lost task left could not be ended"),
+])
+def test_the_listeners_events_say_task(engine, trail, name, words):
+    audit.record(name, source="tes", task_id="task-1")
+    assert words in audit_text(engine)
+
+
+@pytest.mark.parametrize(("mode", "shown"), [
+    ("none", "the data is inside the TRE, and REMS decides"),
+    ("request", "used for that run, then dropped"),
+    ("own", "exchanged from a request, renewed, revoked when the study ends"),
+    (None, "the node does not start without BIOCHEF_MEMBER_TOKEN")])
+def test_the_member_token_mode_is_on_the_node_page(engine, mode, shown):
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert '<span class="text-label">Member token</span>' in text and shown in text
+
+
+@pytest.mark.parametrize(("mode", "refused", "shown"), [
+    ("own", "invalid_client", True),
+    ("own", None, False),
+    ("request", "invalid_client", False),
+])
+def test_a_refused_node_client_is_on_the_node_page_in_own(engine, mode, refused, shown):
+    with db.writing(engine) as session:
+        repo.record_lslogin_client(session, refused=refused)
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert ("LS Login refuses this node&#39;s client (invalid_client)" in text) is shown
+    assert ("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE" in text) is shown
+
+
+@pytest.mark.parametrize("name,words", [
+    ("node.lslogin.client_refused", "LS Login refused the node&#39;s own client (invalid_client)"),
+    ("node.lslogin.client_accepted", "LS Login took the node&#39;s own client again"),
+])
+def test_the_client_events_are_in_words(engine, trail, name, words):
+    audit.record(name, code="invalid_client")
+    assert words in audit_text(engine)

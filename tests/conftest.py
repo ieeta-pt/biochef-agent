@@ -54,8 +54,32 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# The isolation rule is on by default and refuses the subprocess runner, which
+# is what nearly every test uses. Off here, explicitly, as a deployment would
+# have to; the tests of the rule itself set or remove it.
+import os  # noqa: E402
+os.environ.setdefault("BIOCHEF_REQUIRE_NETWORK_ISOLATION", "false")
 
-import pytest
+import pytest  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def _fake_apptainer(tmp_path_factory):
+    folder = tmp_path_factory.mktemp("fake-apptainer")
+    binary = folder / "apptainer"
+    binary.write_text('#!/bin/sh\necho "apptainer version 1.3.6"\n')
+    binary.chmod(0o755)
+    return str(binary)
+
+
+@pytest.fixture(autouse=True)
+def _apptainer_binary(monkeypatch, _fake_apptainer):
+    """BIOCHEF_APPTAINER_BINARY has no default; a stand-in that only says its version.
+
+    Tests that build an apptainer runner then need no apptainer on the host, and
+    none of them can run the host's by accident.
+    """
+    monkeypatch.setenv("BIOCHEF_APPTAINER_BINARY", _fake_apptainer)
 
 
 def pytest_configure(config):
@@ -64,6 +88,40 @@ def pytest_configure(config):
         "catalog: runs with tool references resolved through the signed "
         "catalog, which is the service's default",
     )
+    config.addinivalue_line(
+        "markers",
+        "tre: needs the local TRE of tre-simulation; deselected unless BIOCHEF_TRE=1",
+    )
+
+
+TRE_TESTS = Path(__file__).resolve().parent / "tre"
+
+
+def misplaced_tre_tests(items):
+    """The tests whose `tre` marker and folder disagree, by node id.
+
+    The `tre` tests are deselected in CI, so a stray marker on a unit test would
+    drop it from CI without a word, and an unmarked test under tests/tre/ would
+    reach for a TRE that CI does not have.
+    """
+    return [item.nodeid for item in items
+            if (TRE_TESTS in Path(item.path).resolve().parents)
+            != (item.get_closest_marker("tre") is not None)]
+
+
+def pytest_collection_modifyitems(config, items):
+    """Deselect, not skip, the `tre` tests: CI fails on any skip."""
+    wrong = misplaced_tre_tests(items)
+    if wrong:
+        raise pytest.UsageError(
+            "every `tre` test lives under tests/tre/, and every test there is "
+            "marked `tre`: " + ", ".join(wrong))
+    if os.getenv("BIOCHEF_TRE") == "1":
+        return
+    tre = [item for item in items if item.get_closest_marker("tre")]
+    if tre:
+        config.hook.pytest_deselected(items=tre)
+        items[:] = [item for item in items if not item.get_closest_marker("tre")]
 
 
 @pytest.fixture(autouse=True)

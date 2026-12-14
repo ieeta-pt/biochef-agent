@@ -17,15 +17,22 @@ that wants a container does not get to reinvent the timeout, and cannot quietly
 lose the group-kill.
 """
 
+import copy
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
+import socket
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from typing import List, NamedTuple
 
+import tes
 from steplogs import TailBuffer
 
 
@@ -40,6 +47,23 @@ def _kill_group(pgid):
         os.killpg(pgid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+
+
+ENFORCED = "enforced"
+"""The agent applies it to every step, and a step it cannot apply it to fails."""
+ATTESTED = "attested"
+"""The operator says the backend applies it; the agent cannot check."""
+NONE = "none"
+"""Nobody applies it."""
+
+GUARANTEES = ("network", "filesystem", "environment")
+"""What a runner says about each step: whether it can reach the network, whether
+it sees more than its own workspace and image, and whether it inherits the
+agent's environment."""
+
+
+class RunnerError(RuntimeError):
+    """A runner could not finish what a run left behind (Runner.finish)."""
 
 
 class RunResult(NamedTuple):
@@ -60,12 +84,32 @@ class Runner:
     name = "runner"
 
     @property
+    def guarantees(self) -> dict:
+        """network, filesystem and environment, each enforced, attested or none."""
+        return {aspect: NONE for aspect in GUARANTEES}
+
+    @property
     def isolates_network(self) -> bool:
-        """Whether a step can reach nothing beyond loopback."""
-        return False
+        """Whether the agent itself keeps a step from anything beyond loopback.
+
+        Only an enforced guarantee counts. An attested one is someone's word that
+        nobody here checks, and the rule that reads this exists for the case where
+        nobody does.
+        """
+        return self.guarantees["network"] == ENFORCED
 
     def command(self, ws) -> List[str]:
         raise NotImplementedError
+
+    def with_image(self, image: str) -> "Runner":
+        """A runner like this one for a step that names its own image.
+
+        `image` is `repository@sha256:<digest>`, with no scheme. A runner that
+        runs steps in the one image it was configured with, or in no image at
+        all, refuses a different one, and says so.
+        """
+        raise ValueError(f"the {self.name} runner cannot run an image chosen by "
+                         f"the task")
 
     def snakefile_preamble(self) -> str:
         """Lines this provider needs at the top of the Snakefile, if any.
@@ -86,17 +130,23 @@ class Runner:
     umask = -1
     """The umask the command starts with; -1 keeps the agent's."""
 
+    def environment(self) -> dict:
+        """The command's environment: the agent's own, with the locale fixed to
+        TOOL_LOCALE, so a native tool's output does not depend on the host (#131)."""
+        env = dict(os.environ)
+        env["LC_ALL"] = TOOL_LOCALE
+        return env
+
     def before_run(self, ws) -> None:
         """Anything the workspace needs before the command starts."""
 
     def after_run(self, ws) -> None:
         """Anything the group kill cannot reach. Called on every way out of `run`."""
 
-    def environment(self) -> dict:
-        """The Agent's environment, with the locale fixed to TOOL_LOCALE."""
-        env = dict(os.environ)
-        env["LC_ALL"] = TOOL_LOCALE
-        return env
+    def finish(self, ws) -> None:
+        """What `after_run` does, for a run whose process is gone, raising when it
+        could not. On a node, for a directory a restart left behind (6.5)."""
+        self.after_run(ws)
 
     def run(self, ws, timeout_s: int, on_start=None, on_finish=None,
             on_line=None) -> RunResult:
@@ -373,6 +423,87 @@ def _image_literal(image: str) -> str:
     return json.dumps(image)
 
 
+def _container_binary(value, runner_name, expected):
+    """BIOCHEF_APPTAINER_BINARY, checked to be what the runner says it is.
+
+    Snakemake has no setting for the binary: it takes `apptainer` if one is on
+    PATH and `singularity` otherwise, and apptainer's packages install a
+    `singularity` that is apptainer. So the binary is named, absolutely, and its
+    own --version decides whether it is the one the runner was asked for.
+    """
+    path = (os.getenv("BIOCHEF_APPTAINER_BINARY", "") if value is None
+            else value).strip()
+    if not os.path.isabs(path):
+        raise ValueError(
+            f"BIOCHEF_APPTAINER_BINARY={path!r}: BIOCHEF_RUNNER={runner_name} needs "
+            f"the absolute path of the {runner_name} binary, and it has no default"
+        )
+    if not (os.path.isfile(path) and os.access(path, os.X_OK)):
+        raise ValueError(f"BIOCHEF_APPTAINER_BINARY={path!r} is not an executable file")
+    try:
+        said = subprocess.run([path, "--version"], capture_output=True, text=True,
+                              timeout=30, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"BIOCHEF_APPTAINER_BINARY={path!r} did not run: "
+                         f"{error}") from None
+    if not said.startswith(expected):
+        raise ValueError(
+            f"BIOCHEF_APPTAINER_BINARY={path!r} says {said[:80]!r}, which is not "
+            f"{runner_name}: BIOCHEF_RUNNER={runner_name} expects "
+            f"{expected.strip()!r}"
+        )
+    return path, said
+
+
+_SHORT_FLAGS = {"c": "contain", "e": "cleanenv", "C": "containall", "n": "net"}
+_LONG_FLAGS = frozenset(_SHORT_FLAGS.values())
+_TRUE = frozenset({"1", "t", "T", "TRUE", "true", "True"})
+
+
+def _container_flags(args: str) -> dict:
+    """The flags apptainer or SingularityCE will act on, read the way they read them.
+
+    Both parse with pflag (cmd/internal/cli/action_flags.go in each): --contain,
+    --cleanenv, --containall and --net are booleans, also written -c, -e, -C and
+    -n, alone or together (-ce), and with a value after `=`; --network is a
+    string. A flag given twice keeps its last value. The words are split as the
+    shell splits Snakemake's --apptainer-args.
+
+    Only what is certain counts. A word this cannot read is ignored, and a value
+    that is not one of pflag's ways of saying true counts as off, so it can only
+    ever claim less than the command does, never more.
+    """
+    try:
+        words = shlex.split(args)
+    except ValueError:
+        return {}
+    found = {}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if word.startswith("--"):
+            name, given, value = word[2:].partition("=")
+            if name in _LONG_FLAGS:
+                found[name] = value in _TRUE if given else True
+            elif name == "network":
+                if given:
+                    found["network"] = value
+                elif index + 1 < len(words):
+                    index += 1
+                    found["network"] = words[index]
+                else:
+                    found["network"] = ""
+        elif word.startswith("-") and len(word) > 1:
+            letters, given, value = word[1:].partition("=")
+            if given and letters in _SHORT_FLAGS:
+                found[_SHORT_FLAGS[letters]] = value in _TRUE
+            elif not given and all(letter in _SHORT_FLAGS for letter in letters):
+                for letter in letters:
+                    found[_SHORT_FLAGS[letter]] = True
+        index += 1
+    return found
+
+
 class ApptainerRunner(Runner):
     """Every step in a container, via snakemake's own deployment mechanism.
 
@@ -389,9 +520,10 @@ class ApptainerRunner(Runner):
     """
 
     name = "apptainer"
+    version_prefix = "apptainer version "
 
     def __init__(self, image: str = None, cache_dir: str = None,
-                 apptainer_args: str = None):
+                 apptainer_args: str = None, binary: str = None):
         self.image = CONTAINER_IMAGE if image is None else image
         self.cache_dir = APPTAINER_CACHE if cache_dir is None else cache_dir
         self.apptainer_args = (APPTAINER_ARGS if apptainer_args is None
@@ -399,25 +531,61 @@ class ApptainerRunner(Runner):
         # Fail here rather than when the Snakefile is written, so a bad image
         # stops the process from starting instead of failing every submission.
         self._literal = _image_literal(self.image)
+        self.binary, self.version = _container_binary(binary, self.name,
+                                                      self.version_prefix)
+        self._bin_dir = None
 
     def describe(self) -> str:
-        return f"{self.name} ({self.image})"
+        return f"{self.name} ({self.image}, {self.version})"
 
-    @property
-    def isolates_network(self) -> bool:
-        words = self.apptainer_args.split()
-        return ("--net" in words and "--network" in words
-                and words[words.index("--network") + 1:][:1] == ["none"])
+    def environment(self):
+        """PATH with the configured binary first, as the only `apptainer` found.
 
-    def snakefile_preamble(self) -> str:
-        return f"container: {self._literal}\n"
+        Snakemake looks for `apptainer` before `singularity`, so a link of that
+        name, first on PATH, is what it runs, whichever binary it points to.
+        SingularityCE says "singularity-ce version", which snakemake accepts.
+        The directory is the agent's own, made once, 0700.
 
-    def environment(self) -> dict:
-        """--cleanenv drops LC_ALL; APPTAINERENV_ variables still reach the container."""
+        --cleanenv drops LC_ALL, so the tool locale goes in as APPTAINERENV_LC_ALL,
+        and as SINGULARITYENV_LC_ALL for SingularityCE. Apptainer is silent when
+        both are set to the same value.
+        """
+        if self._bin_dir is None:
+            made = tempfile.mkdtemp(prefix="biochef-bin-")
+            os.symlink(self.binary, os.path.join(made, "apptainer"))
+            self._bin_dir = made
         env = super().environment()
+        env["PATH"] = self._bin_dir + os.pathsep + os.environ.get("PATH", "")
         env["APPTAINERENV_LC_ALL"] = TOOL_LOCALE
         env["SINGULARITYENV_LC_ALL"] = TOOL_LOCALE
         return env
+
+    def with_image(self, image: str) -> "ApptainerRunner":
+        other = copy.copy(self)
+        self.environment()          # the directory with the link, made once and shared
+        other._bin_dir = self._bin_dir
+        other.image = f"docker://{image}"
+        other._literal = _image_literal(other.image)
+        return other
+
+    @property
+    def guarantees(self) -> dict:
+        """Read from the flags actually passed, so emptying them shows here.
+
+        --containall is --contain and --cleanenv, among others. The flags are
+        read as apptainer and SingularityCE read them (_container_flags): the
+        last --network wins, `=` values count, and so do -c, -e, -C and -n.
+        """
+        flags = _container_flags(self.apptainer_args)
+        network = flags.get("net", False) and flags.get("network") == "none"
+        contained = flags.get("contain", False) or flags.get("containall", False)
+        clean = flags.get("cleanenv", False) or flags.get("containall", False)
+        return {"network": ENFORCED if network else NONE,
+                "filesystem": ENFORCED if contained else NONE,
+                "environment": ENFORCED if clean else NONE}
+
+    def snakefile_preamble(self) -> str:
+        return f"container: {self._literal}\n"
 
     def command(self, ws) -> List[str]:
         argv = ["snakemake", "--cores", "4",
@@ -433,6 +601,20 @@ class ApptainerRunner(Runner):
             # problem rather than a quoting one.
             argv.append(f"--apptainer-args={self.apptainer_args}")
         return argv
+
+
+class SingularityRunner(ApptainerRunner):
+    """The same runner with SingularityCE, for a host that has it and not apptainer.
+
+    The flags are the same. Read in SingularityCE 4.6.0: with --net --network
+    none the network namespace is made and nothing is set up in it, and a user
+    who is not root may always ask for that network and no other one unless
+    singularity.conf allows it. CI runs it as a user that is not root, with the
+    setuid starter and without it.
+    """
+
+    name = "singularity"
+    version_prefix = "singularity-ce version "
 
 
 PODMAN_SELINUX = ("disable", "keep")
@@ -657,9 +839,21 @@ class PodmanRunner(Runner):
         # creates while the run goes on.
         self.umask = 0o007
 
+    def with_image(self, image: str) -> "PodmanRunner":
+        wanted = f"docker://{image}"
+        if self.mode == "rootful" and wanted != self.image:
+            raise ValueError(
+                f"rootful podman runs the one IMAGE of its configuration "
+                f"({self.image}), which only root can change, and not {wanted}")
+        other = copy.copy(self)
+        other.image = wanted
+        other._literal = _image_literal(wanted)
+        return other
+
     @property
-    def isolates_network(self) -> bool:
-        return True
+    def guarantees(self) -> dict:
+        """All three, fixed in podman-step and podman-step-root with no setting."""
+        return {aspect: ENFORCED for aspect in GUARANTEES}
 
     def describe(self) -> str:
         if self.mode == "rootful":
@@ -713,14 +907,24 @@ class PodmanRunner(Runner):
                 os.chmod(path, mode | (mode >> 3))
 
     def after_run(self, ws) -> None:
+        try:
+            self.finish(ws)
+        except RunnerError:
+            # A leftover container costs little, and the run has its result.
+            pass
+
+    def finish(self, ws) -> None:
         if self.mode == "rootful":
             # Removes the run's containers and gives the workspace back to the
             # agent, whatever modes the steps left on what they wrote.
             try:
-                subprocess.run(["sudo", "-n", self.helper, "finish", ws.path],
-                               capture_output=True, timeout=120, check=False)
-            except (OSError, subprocess.SubprocessError):
-                pass
+                done = subprocess.run(["sudo", "-n", self.helper, "finish", ws.path],
+                                      capture_output=True, timeout=120, check=False)
+            except (OSError, subprocess.SubprocessError) as failure:
+                raise RunnerError(f"{self.helper} finish could not run: "
+                                  f"{type(failure).__name__}") from None
+            if done.returncode != 0:
+                raise RunnerError(f"{self.helper} finish exited {done.returncode}")
             return
         label = f"label=biochef.run={os.path.basename(ws.path)}"
         try:
@@ -728,18 +932,229 @@ class PodmanRunner(Runner):
                 ["podman", "ps", "--all", "--quiet", "--filter", label],
                 capture_output=True, text=True, timeout=30, check=False)
             names = found.stdout.split()
+            removed = None
             if names:
-                subprocess.run(["podman", "rm", "--force", *names],
-                               capture_output=True, timeout=30, check=False)
-        except (OSError, subprocess.SubprocessError):
-            # A leftover container costs little, and the run has its result.
+                removed = subprocess.run(["podman", "rm", "--force", *names],
+                                         capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError) as failure:
+            raise RunnerError(f"podman could not be asked for the run's containers: "
+                              f"{type(failure).__name__}") from None
+        if found.returncode != 0:
+            raise RunnerError(f"podman ps exited {found.returncode}")
+        if removed is not None and removed.returncode != 0:
+            raise RunnerError(f"podman rm exited {removed.returncode}")
+
+
+TES_ISOLATION = ("attested", "none")
+TES_STEP_CONF = "/etc/biochef-agent/tes-step.conf"
+"""tes-step-root's configuration, at a path fixed in that script, for the reason
+PODMAN_STEP_CONF is: the agent is not trusted to point root's helper elsewhere."""
+
+
+def _read_tes_conf(path, owner):
+    """STAGING_ROOT, read with the rules tes-step-root applies."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise ValueError(f"{path} is missing; the tes runner needs it, see the README")
+    if not _owned_by(path, owner):
+        raise ValueError(f"{path} and its directory must be owned by root and "
+                         f"writable by no one else")
+    root = None
+    with open(path, encoding="utf-8") as stream:
+        for line in stream.read().splitlines():
+            if not line or line.startswith("#"):
+                continue
+            key, equals, value = line.partition("=")
+            if not equals or key != "STAGING_ROOT":
+                raise ValueError(f"{path}: not a known KEY=value line: {line!r}")
+            if root is not None:
+                raise ValueError(f"{path}: STAGING_ROOT appears twice")
+            root = value
+    if root is None or not _ROOT_SHAPE.match(root):
+        raise ValueError(f"{path}: STAGING_ROOT is missing or not valid")
+    return root
+
+
+class TesRunner(Runner):
+    """Every step as a GA4GH TES task, sent to a server that already exists.
+
+    Snakemake has no TES mode, so the seam is the shell its rules run under, as
+    it is for podman: the preamble makes tes-step that shell, and the step's
+    command goes to the server from there. Snakemake stays on the host.
+
+    What the agent keeps, it keeps itself (tes.py): the image is only ever given
+    by digest, the task holds no environment and no credential, and what comes
+    back is checked by SHA-256 against a manifest the task wrote before it is
+    placed in the workspace. A server that runs as root returns files owned by
+    root, and tes-step-root, called through one sudo rule, gives them back.
+
+    What it cannot keep is the sandbox: whether a task has a network or sees more
+    than its input is the server's configuration. BIOCHEF_TES_ISOLATION has no
+    default, because it is the operator's statement and nobody else can make it.
+    `attested` says the server gives every task no network and only its input,
+    and the network and filesystem guarantees are then `attested`, which
+    BIOCHEF_REQUIRE_NETWORK_ISOLATION does not accept. `none` says it does not.
+    The environment guarantee is `enforced` either way, because the task is built
+    here from the command and the image alone.
+    """
+
+    name = "tes"
+
+    def __init__(self, url: str = None, image: str = None, auth: str = None,
+                 token_file: str = None, ca: str = None, staging: str = None,
+                 helper: str = None, isolation: str = None,
+                 step_conf: str = TES_STEP_CONF, trusted_owner: int = 0,
+                 user: str = None, password_file: str = None):
+        def given(value, name):
+            return os.getenv(name, "") if value is None else value
+
+        self.settings = tes.check_settings({
+            "BIOCHEF_TES_URL": given(url, "BIOCHEF_TES_URL"),
+            "BIOCHEF_TES_IMAGE": given(image, "BIOCHEF_TES_IMAGE"),
+            "BIOCHEF_TES_AUTH": given(auth, "BIOCHEF_TES_AUTH"),
+            "BIOCHEF_TES_TOKEN_FILE": given(token_file, "BIOCHEF_TES_TOKEN_FILE"),
+            "BIOCHEF_TES_CA": given(ca, "BIOCHEF_TES_CA"),
+            "BIOCHEF_TES_STAGING": given(staging, "BIOCHEF_TES_STAGING"),
+            "BIOCHEF_TES_HELPER": given(helper, "BIOCHEF_TES_HELPER"),
+            "BIOCHEF_TES_USER": given(user, "BIOCHEF_TES_USER"),
+            "BIOCHEF_TES_PASSWORD_FILE": given(password_file, "BIOCHEF_TES_PASSWORD_FILE"),
+        })
+        self.image = self.settings.image
+        self.isolation = given(isolation, "BIOCHEF_TES_ISOLATION").strip()
+        if self.isolation not in TES_ISOLATION:
+            raise ValueError(
+                f"BIOCHEF_TES_ISOLATION={self.isolation!r}: it must be attested or "
+                f"none, and has no default. attested is the operator's statement "
+                f"that the TES server gives every task no network and only its "
+                f"input; the agent cannot check it. none says it does not"
+            )
+        if os.geteuid() == 0:
+            raise ValueError(
+                "the agent must not run as root under the tes runner: it reaches "
+                "root only through tes-step-root, and sudo gives it nothing to "
+                "hand back to when it already is root"
+            )
+        staging = self.settings.staging
+        info = os.stat(staging, follow_symlinks=False) if os.path.lexists(staging) else None
+        if (info is None or not stat.S_ISDIR(info.st_mode)
+                or os.path.realpath(staging) != staging):
+            raise ValueError(
+                f"BIOCHEF_TES_STAGING={staging!r} must be an existing directory, "
+                f"named by no symlink")
+        if info.st_uid != os.getuid() or info.st_mode & 0o007:
+            raise ValueError(
+                f"BIOCHEF_TES_STAGING={staging!r} must belong to the agent's user "
+                f"and not be accessible to others: it holds the workspaces the "
+                f"server reads, and what it returns")
+        helper = self.settings.helper
+        if (os.path.islink(helper) or not os.path.isfile(helper)
+                or not _owned_by(helper, trusted_owner)):
+            raise ValueError(
+                f"BIOCHEF_TES_HELPER={helper!r} must be a file owned by root, in a "
+                f"directory owned by root, neither writable by anyone else, or the "
+                f"agent could change what runs as root"
+            )
+        root = _read_tes_conf(step_conf, trusted_owner)
+        if root != staging:
+            raise ValueError(
+                f"BIOCHEF_TES_STAGING={staging!r} is not STAGING_ROOT={root!r} of "
+                f"{step_conf}: tes-step-root hands back only what is under that"
+            )
+        try:
+            allowed = subprocess.run(["sudo", "-n", "-l", helper],
+                                     capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ValueError(f"the tes runner needs sudo: {error}") from None
+        if allowed.returncode != 0:
+            raise ValueError(
+                f"sudo does not let this user run {helper} without a password; "
+                f"the tes runner needs exactly that rule, see the README"
+            )
+        try:
+            info = tes.Client(self.settings).service_info()
+        except tes.TesError as error:
+            raise ValueError(f"BIOCHEF_TES_URL={self.settings.url!r}: the TES server "
+                             f"did not answer as one: {error}") from None
+        self.server = " ".join(str(info[key]) for key in ("name", "version")
+                               if isinstance(info.get(key), (str, int, float))) or "?"
+
+    def with_image(self, image: str) -> "TesRunner":
+        other = copy.copy(self)
+        other.settings = tes.Settings(**{**self.settings._asdict(),
+                                         "image": tes.check_image(image)})
+        other.image = other.settings.image
+        return other
+
+    @property
+    def guarantees(self) -> dict:
+        said = ATTESTED if self.isolation == "attested" else NONE
+        return {"network": said, "filesystem": said, "environment": ENFORCED}
+
+    def describe(self) -> str:
+        return (f"{self.name} ({self.settings.url}, {self.server}, "
+                f"{self.image.split('@sha256:')[0]}@sha256:{self.image[-64:][:12]})")
+
+    def environment(self):
+        """Snakemake's environment, with what tes-step is to be given.
+
+        The task never gets any of it. tes-step builds the task from the command
+        and the image alone, and the token stays in its file.
+        """
+        values = self.settings._asdict()
+        names = dict(zip(tes.ATTRIBUTES, ("url", "image", "auth", "token_file", "ca",
+                                          "staging", "helper", "user",
+                                          "password_file")))
+        return {**super().environment(),
+                **{name: values[field] or "" for name, field in names.items()}}
+
+    def snakefile_preamble(self) -> str:
+        step = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tes-step")
+        return (f"shell.executable({json.dumps(step)})\n"
+                f"shell.prefix(\"set -euo pipefail; \")\n")
+
+    def command(self, ws) -> List[str]:
+        return ["snakemake", "--cores", "4",
+                "-s", os.path.join(ws.path, "Snakefile"),
+                "-d", ws.path]
+
+    def after_run(self, ws) -> None:
+        """Cancel what a killed run left on the server, then clear its staging.
+
+        The group kill reaches tes-step and not the server, so a task that was
+        running goes on running until it is cancelled here.
+        """
+        try:
+            name = tes.run_name(ws.path)
+        except tes.TesError:
+            return
+        try:
+            tes.cancel_run(self.settings, name)
+        except tes.TesError:
+            # A server that cannot be reached cannot be told, and the run has its
+            # result. What it holds is its own to expire.
             pass
+        tes.clean_run(self.settings, name)
+
+    def finish(self, ws) -> None:
+        try:
+            name = tes.run_name(ws.path)
+        except tes.TesError as failure:
+            raise RunnerError(f"not a run directory TES knows: {failure}") from None
+        failure = None
+        try:
+            tes.cancel_run(self.settings, name)
+        except tes.TesError as refused:
+            failure = refused
+        tes.clean_run(self.settings, name)
+        if failure is not None:
+            raise RunnerError(f"the TES server could not be told: {failure}")
 
 
 PROVIDERS = {
     SubprocessRunner.name: SubprocessRunner,
     ApptainerRunner.name: ApptainerRunner,
+    SingularityRunner.name: SingularityRunner,
     PodmanRunner.name: PodmanRunner,
+    TesRunner.name: TesRunner,
 }
 
 
@@ -758,4 +1173,144 @@ def get_runner(name: str) -> Runner:
             f"BIOCHEF_RUNNER={name!r} is not a runner. "
             f"Available: {', '.join(sorted(PROVIDERS))}."
         ) from None
-    return provider()
+    chosen = provider()
+    network = chosen.guarantees["network"]
+    if require_network_isolation() and network != ENFORCED:
+        raise ValueError(
+            f"BIOCHEF_REQUIRE_NETWORK_ISOLATION, on unless set to false, refuses "
+            f"BIOCHEF_RUNNER={name}: the agent does not itself keep its steps off "
+            f"the network (network isolation is {network}), and an attested "
+            f"isolation does not count. Use a runner that isolates the network, or "
+            f"set BIOCHEF_REQUIRE_NETWORK_ISOLATION=false, which is audited at every "
+            f"start. See UPGRADING.md"
+        )
+    return chosen
+
+
+def require_network_isolation(value: str = None) -> bool:
+    """BIOCHEF_REQUIRE_NETWORK_ISOLATION: true, false, or unset for true.
+
+    On by default: a step that can reach the network is the thing a TRE exists to
+    prevent, so running one has to be asked for, with `false`, and the agent
+    records that it was (main.record_isolation_choice).
+    """
+    raw = (os.getenv("BIOCHEF_REQUIRE_NETWORK_ISOLATION", "") if value is None
+           else value).strip()
+    if raw in ("", "true"):
+        return True
+    if raw == "false":
+        return False
+    raise ValueError(f"BIOCHEF_REQUIRE_NETWORK_ISOLATION={raw!r} must be true or false")
+
+
+_PROBE_SHAPE = re.compile(r"\A([A-Za-z0-9][A-Za-z0-9.-]{0,252}):([1-9][0-9]{0,4})\Z")
+
+
+def network_probe(value: str = None):
+    """BIOCHEF_NETWORK_PROBE: host:port the agent can reach and a step must not."""
+    raw = (os.getenv("BIOCHEF_NETWORK_PROBE", "") if value is None else value).strip()
+    if not raw:
+        return None
+    found = _PROBE_SHAPE.match(raw)
+    if not found or int(found.group(2)) > 65535:
+        raise ValueError(f"BIOCHEF_NETWORK_PROBE={raw!r} must be host:port")
+    return found.group(1), int(found.group(2))
+
+
+class NetworkCheck(NamedTuple):
+    ok: bool
+    detail: str
+
+
+NET = "/proc/net"
+"""Where a step reads its routes. A constant so that the tests can run the real
+rule against files of their own."""
+
+_CHECK_RULE = r'''
+rule network_check:
+    output: "network-check.txt"
+    shell:
+        "up=0; read=0; if [ -r __NET__/route ]; then read=1; "
+        "while read -r dev rest; do [ \"$dev\" = Iface ] || [ \"$dev\" = lo ] "
+        "|| up=$((up+1)); done < __NET__/route; fi; "
+        "if [ -r __NET__/if_inet6 ]; then while read -r a b c d e dev; do "
+        "[ \"$dev\" = lo ] || up=$((up+1)); done < __NET__/if_inet6; fi; "
+        "echo $up $read > {output}; "
+        __REACH__
+'''
+
+_REACH = ('"if timeout 5 bash -c \'exec 3<>/dev/tcp/{host}/{port}\' 2>/dev/null; "\n'
+          '        "then echo reachable; else echo unreachable; fi >> {{output}}"')
+
+
+def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
+                  probe=None, force: bool = False, made=None, removed=None):
+    """One step that tries the network, run the way every step is run.
+
+    For a runner whose network guarantee is enforced, at start, so that a host
+    where the flag is accepted and has no effect is found before any data is.
+    The step counts the IPv4 routes and IPv6 addresses on anything but loopback,
+    which must be none. It reads them from /proc/net, which is the step's own
+    network namespace, and not from /sys/class/net, which apptainer binds from
+    the host, so it lists the host's interfaces whatever the namespace. With a probe, it also tries to connect to it, which must fail, and the
+    agent first connects to it itself, so that "unreachable" means isolation and
+    not a network that is down. Returns None for a runner that claims nothing,
+    unless `force`. `made` and `removed` are told the step's directory when it is
+    made and when it is gone; on a node they record it (node/workspaces.py), and
+    a directory `made` refuses is removed and nothing runs in it.
+    """
+    if provider.guarantees["network"] != ENFORCED and not force:
+        return None
+    probe = network_probe() if probe is None else probe
+    if probe:
+        try:
+            socket.create_connection(probe, timeout=5).close()
+        except OSError as error:
+            return NetworkCheck(False, f"the agent itself cannot reach "
+                                       f"{probe[0]}:{probe[1]} ({error}), so a step "
+                                       f"that cannot either proves nothing")
+        reach = _REACH.format(host=probe[0], port=probe[1])
+    else:
+        reach = '"true"'
+    path = tempfile.mkdtemp(prefix="biochef-run-", dir=root or None)
+    if made is not None:
+        try:
+            made(path)
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+
+    class _Workspace:
+        pass
+
+    ws = _Workspace()
+    ws.path = path
+    try:
+        with open(os.path.join(path, "Snakefile"), "w") as stream:
+            stream.write(provider.snakefile_preamble()
+                         + _CHECK_RULE.replace("__REACH__", reach)
+                         .replace("__NET__", NET))
+        result = provider.run(ws, timeout_s=timeout_s)
+        if result.returncode != 0:
+            return NetworkCheck(False, f"the check step did not run (exit "
+                                       f"{result.returncode}): {result.stderr[-500:]}")
+        with open(os.path.join(path, "network-check.txt")) as stream:
+            seen = stream.read().split()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+        if removed is not None:
+            removed(path)
+    found, readable = (seen + ["?", "?"])[:2]
+    if readable != "1":
+        # The step could not read its routes at all, so "none" would mean nothing.
+        return NetworkCheck(False, "a step could not read its network routes")
+    if found != "0":
+        return NetworkCheck(False, f"a step saw {found} routes or addresses besides "
+                                   f"loopback")
+    if probe and seen[2:] != ["unreachable"]:
+        return NetworkCheck(False, f"a step reached {probe[0]}:{probe[1]}")
+    if probe:
+        return NetworkCheck(True, f"no route or address but loopback, and "
+                                  f"{probe[0]}:{probe[1]} unreachable from a step")
+    return NetworkCheck(True, "no route or address but loopback (no "
+                              "BIOCHEF_NETWORK_PROBE to try a connection)")

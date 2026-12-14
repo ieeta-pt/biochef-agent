@@ -6,6 +6,7 @@ know. Nothing is carried over from the mocks.
 
 import hashlib
 import json
+import os
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
@@ -14,9 +15,11 @@ from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
 from store.models import Decision
-from store.states import (FAILED_RUN_STATES, Action, MessageKind, ResultRecipients,
-                          SubjectType, Verdict, VersionState)
+from store.states import (FAILED_RUN_STATES, TES_LEASE_SECONDS, TES_STATES, Action,
+                          MessageKind, ResultRecipients, SubjectType, Verdict,
+                          VersionState)
 from ui import compare, format as fmt
+import workspace_records
 
 UNKNOWN_MEMBER = "unknown member"
 
@@ -95,8 +98,10 @@ def _study_item(session, version, selected):
     replaced = repo.approved_version(session, version.study_id)
     keys = repo.member_keys(session, version.id)
     listed = {entry["member"] for entry in version.members}
+    # As rule 6.2.3: every member who runs jobs is verified; result-only members need no keys.
+    runners = {entry["member"] for entry in version.members if entry.get("runs_jobs", True)}
     verified = {row.member for row in keys if row.identity_verified}
-    failed = not listed or bool(listed - verified)
+    failed = not listed or bool(runners - verified)
     if replaced is None:
         summary = (f'New study. {compare.plural(len(listed), "member")}, '
                    f'{compare.plural(len(version.nodes), "node")}.')
@@ -161,12 +166,17 @@ def _members(session, version, approved):
     for entry in version.members:
         member = entry["member"]
         key = keys.get(member)
+        runs = entry.get("runs_jobs", True)
+        accepted = repo.acceptance_of(session, version.id, member)
+        error = key.identity_error if key else "No keys were received."
         rows.append({
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
-            "verified": bool(key and key.identity_verified),
-            "error": (key.identity_error if key else "No keys were received."),
-            "key_text": _key_text(key) if key else None})
+            "runs_jobs": runs,
+            "verified": not runs or bool(key and key.identity_verified),
+            "error": error,
+            "key_text": _key_text(key) if key else None,
+            "rems": _rems_label(accepted) if runs else None})
     removed = []
     if approved is not None:
         old_labels, _ = _labels(session, approved)
@@ -208,8 +218,31 @@ def rules_verdict(version, policy):
             "text": verdict.text}
 
 
-def _approval_blockers(session, version, approved_row, failed):
+REMS_LABELS = {
+    # Left as a draft when it has licenses this node may not accept for the member.
+    "application.state/draft": "REMS draft: the member accepts its licenses there and submits it",
+    "application.state/submitted": "waiting for the DAC in REMS",
+    "application.state/approved": "approved by the DAC in REMS",
+    "application.state/rejected": "rejected by the DAC in REMS",
+    "application.state/closed": "REMS application closed",
+    "application.state/revoked": "access revoked in REMS",
+}
+
+
+def _rems_label(accepted):
+    if accepted is None:
+        return "has not accepted this version"
+    if accepted.rems_state is None:
+        return "REMS application not filed yet"
+    return REMS_LABELS.get(accepted.rems_state, accepted.rems_state)
+
+
+def _approval_blockers(session, version, approved_row, failed, settings=None):
     blockers = [f"{row['label']}: identity not verified" for row in failed]
+    if settings is not None and settings.rems and not repo.rems_approved(session, version):
+        accepted = repo.acceptance_of(session, version.id, version.proposer)
+        blockers.append(f"The DAC has not approved the proposer's application: "
+                        f"{_rems_label(accepted)}.")
     if not version.members:
         blockers.append("This version lists no members.")
     if approved_row is not None and approved_row.version > version.version:
@@ -259,7 +292,8 @@ def study_detail(session, version, settings, policy):
         "recipients_note": f"Unchanged from v{approved.version}" if approved else None,
         "rule_lines": lines, "rules_changed": rules_changed,
         "verdict": rules_verdict(version, policy) if pending else None,
-        "blockers": _approval_blockers(session, version, current, failed),
+        "blockers": _approval_blockers(session, version, current, failed, settings),
+        "rems": settings.rems,
         "approve_note": f"{supersedes}Only one version of a study is valid at a time.",
         "status": status_of(session, SubjectType.STUDY_VERSION, version),
     }
@@ -474,6 +508,8 @@ def _run_text(session, request):
         return run.state.capitalize()
     if run.egress_state == "sent":
         return "Done · sent"
+    if run.egress_state == "undelivered":
+        return "Done · not delivered"
     if run.egress_state in ("released", "withheld"):
         return f"Done · {run.egress_state}"
     return "Done · in review"
@@ -547,6 +583,8 @@ def _request_pill(session, request):
         run = repo.get_run(session, request.run_id)
         if run.egress_state == "sent":
             return "ok", "Accepted · result sent"
+        if run.egress_state == "undelivered":
+            return "bad", "Accepted · result not delivered"
         return "ok", f"Accepted · run {run.state}"
     return _check_pill(request)
 
@@ -643,7 +681,27 @@ EGRESS_LABELS = {
     "awaiting_airlock": ("warn", "Waiting for the airlock"),
     "awaiting_review": ("warn", "Waiting for your review"),
     "released": ("ok", "Released"), "withheld": ("bad", "Withheld"),
-    "sent": ("ok", "Result sent")}
+    "sent": ("ok", "Result sent"), "undelivered": ("bad", "Not delivered")}
+
+GIVEN_UP = {
+    "task_lease_not_valid": "the coordinator let go of the task's lease",
+    "task_canceled": "the coordinator canceled the task",
+    "task_decision_404": "the coordinator no longer knows the task",
+    "task_decision_409": "the coordinator holds another verdict for the task",
+    "task_event_404": "the coordinator no longer knows the task",
+    "task_result_404": "the coordinator no longer knows the task",
+    "result_404": "the coordinator no longer knows the task",
+    "result_409": "the coordinator holds other bytes for this result",
+    "result_422": "the coordinator refused the result as not valid",
+}
+"""Why a message was given up (node/egress.py), in words. Anything else is shown as it is."""
+
+
+def _given_up(message):
+    if message is None or message.abandoned_at is None:
+        return None
+    reason = message.abandoned_reason or ""
+    return {"at": fmt.minute(message.abandoned_at), "why": GIVEN_UP.get(reason, reason)}
 LIVE_STATES = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")
 
 
@@ -688,6 +746,7 @@ def run_page(session, run, tab, settings, log="run"):
     good = sum(row.get("verdict") == "pass" for row in files)
     decision = _egress_decision(session, run.run_id)
     notice = repo.message_of(session, run.run_id, MessageKind.WITHHELD_RESULT)
+    result = repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT)
     can_undo = bool(decision and not repo.has_left(decision)
                     and run.egress_state in ("released", "withheld"))
     return {
@@ -714,7 +773,8 @@ def run_page(session, run, tab, settings, log="run"):
         "unverified": egress.unverified(run),
         "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
-                              else None},
+                              else None, "given_up": _given_up(notice)},
+        "given_up": _given_up(result), "sealed": result is not None,
         "review_open": (run.egress_state == "awaiting_review"
                         and settings.egress_mode == "manual"),
         "decision": decision and {
@@ -757,6 +817,53 @@ EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
     "node.egress.sent": "Result encrypted, signed and sent",
     "node.egress.not_sent": "Result withheld, the files no longer match the release",
+    "node.egress.not_delivered": lambda event: (
+        f'{"Result" if event.get("kind") == "released_result" else "Notice"} not delivered, '
+        f'given up: {GIVEN_UP.get(event.get("reason") or "", event.get("reason") or "?")}'),
+    "node.coordinator.task_lost": lambda event: (
+        f'Task {event.get("task_id") or "?"} attempt {event.get("attempt") or "?"} let go '
+        f'({event.get("reason") or "?"})'),
+    "node.coordinator.decision_refused": lambda event: (
+        f'Decision {event.get("decision_id") or "?"} refused by the coordinator '
+        f'({event.get("status") or "?"}), not sent again'),
+    "node.workspace.orphan_found": lambda event: (
+        f"{_whose_directory(event)} left by a restart found, kept for now"),
+    "node.workspace.orphan_removed": lambda event: (
+        f"{_whose_directory(event)} left by a restart removed"),
+    "node.workspace.orphan_kept": lambda event: (
+        f"{_whose_directory(event)} left by a restart not removed"),
+    "node.workspace.orphan_not_removed": lambda event: (
+        f"{_whose_directory(event)} left by a restart still on disk"),
+    "node.workspace.orphan_not_finished": lambda event: (
+        f"What a lost {'task' if _from_tes(event) else 'run'} left could not be ended"),
+    "node.workspace.orphans_checked": lambda event: (
+        f"{'Task' if _from_tes(event) else 'Run'} directories left by a restart "
+        f"looked for at start, {event.get('found', 0)} found"),
+    "node.runner.isolation_not_required": lambda event: (
+        f'Network isolation turned off for the {event.get("runner") or "runner"} runner'),
+    "node.runner.network_check": lambda event: (
+        f'{event.get("runner") or "Runner"} network check '
+        f'{"passed" if event.get("ok") else "failed"}'),
+    "node.rems.applied": "REMS application filed in the member's name",
+    "node.lslogin.client_refused": lambda event: (
+        f'LS Login refused the node\'s own client ({event.get("code") or "?"})'),
+    "node.lslogin.client_accepted": "LS Login took the node's own client again",
+    "node.token.active": lambda event: (
+        f'Node\'s own token for a member held, from request {event.get("request_id") or "?"}'),
+    "node.token.rejected": lambda event: (
+        f'Node\'s own token for a member refused ({event.get("error") or "?"}); '
+        "the member's next request is exchanged again"),
+    "node.token.revoked": lambda event: (
+        f'Node\'s own token for a member revoked ({event.get("reason") or "?"})'),
+    "tes.start": "TES API started",
+    "tes.task.created": "TES task created",
+    "tes.task.state": lambda event: f'TES task {str(event.get("state") or "?").lower()}',
+    "tes.task.refused": "TES task refused",
+    "tes.auth.refused": "TES API call refused, no valid token",
+    "tes.lock.acquired": lambda event: (
+        "TES API took the database over from a stopped listener"
+        if event.get("took_over_from") else "TES API took the database"),
+    "tes.lock.lost": "TES API lost the database",
 }
 """Words for the events that are not a decision, a request check or a run state. A text
 or a function of the event. An event with no entry here is shown by `_humanise`, so
@@ -780,6 +887,39 @@ def _coordinator_card(session, settings, now):
         return {"kind": "bad", "headline": f"Offline since {since}",
                 "detail": f"Last poll {last}"}
     return {"kind": "ok", "headline": "Online", "detail": f"Last poll {last}"}
+
+
+GUARANTEE_WORDS = {"enforced": "enforced by the agent",
+                   "attested": "left to the backend, not verified",
+                   "none": "none"}
+
+
+def _network_check(session, settings):
+    """The API process's check at start, or why there is none."""
+    if not settings.network_isolated:
+        return None
+    status = repo.node_status(session)
+    if status is None or status.network_checked_at is None:
+        return {"kind": "mute", "text": "Not checked at start yet"}
+    when = fmt.minute(status.network_checked_at)
+    if status.network_check_ok:
+        return {"kind": "ok", "text": f"Checked at start {when}: "
+                                      f"{status.network_check_detail}"}
+    return {"kind": "bad", "text": f"Check at start failed {when}: "
+                                   f"{status.network_check_detail}"}
+
+
+def _lslogin_client(session, settings):
+    """In `own`, LS Login refusing the node's own client: a setting to fix."""
+    if settings.member_token != "own":
+        return None
+    status = repo.node_status(session)
+    if status is None or status.lslogin_client_refused is None:
+        return None
+    return (f"LS Login refuses this node's client ({status.lslogin_client_refused}) "
+            f"since {fmt.minute(status.lslogin_client_at)}: check "
+            f"BIOCHEF_LS_LOGIN_CLIENT_ID and BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE. "
+            f"Requests that need the node's own token wait until it is taken again.")
 
 
 def _federation_card(session, now):
@@ -848,7 +988,8 @@ def _audit_row(session, event, undone=None):
     if undone is not None:
         kind, subject_id = undone.get("subject_type"), undone.get("subject_id")
     subject = (_subject_name(session, kind, subject_id) or subject_id
-               or event.get("request_id") or event.get("run_id")
+               or event.get("request_id") or event.get("run_id") or event.get("runner")
+               or event.get("task_id")
                or (f'decision {event["decision_id"]}' if event.get("decision_id")
                    else None) or "n/a")
     when = event.get("at")
@@ -903,6 +1044,149 @@ def events_without_decision(session, events):
     return missing
 
 
+TES_PILLS = {"COMPLETE": "ok", "EXECUTOR_ERROR": "bad", "SYSTEM_ERROR": "bad",
+             "CANCELED": "mute", "CANCELING": "warn", "RUNNING": "info",
+             "INITIALIZING": "info", "QUEUED": "mute"}
+TES_TASKS_SHOWN = 10
+
+
+def _tes_card(session, now, events=(), settings=None):
+    """The TES API as the database tells it: is it there, and what has it been sent.
+
+    Read only, and only what a list needs. A task's command and logs are not read at
+    all: they belong to whoever sent it, and the node's page is not where they go.
+    """
+    lease = repo.tes_listener(session)
+    alive = (lease is not None and
+             now < lease.heartbeat_at + timedelta(seconds=TES_LEASE_SECONDS))
+    if lease is None:
+        headline, kind = "Not running", "mute"
+        lines = ["No TES API has held this database."]
+    elif alive:
+        headline, kind = "Running", "ok"
+        lines = [f"Since {fmt.minute(lease.started_at)} · pid {lease.pid} on {lease.host}",
+                 f"Last heard from {fmt.ago(lease.heartbeat_at, now)}"]
+    else:
+        headline, kind = "Not running", "bad"
+        lines = [f"Last held by pid {lease.pid} on {lease.host}, since "
+                 f"{fmt.minute(lease.started_at)}",
+                 f"Last heard from {fmt.minute(lease.heartbeat_at)}"]
+    counts = repo.tes_task_counts(session)
+    tasks = []
+    for row in repo.latest_tes_tasks(session, TES_TASKS_SHOWN):
+        name, _, digest = row.image.partition("@")
+        tasks.append({"when": fmt.minute(row.created_at), "id": row.id[:8],
+                      "name": row.name, "owner": row.owner,
+                      "image": f"{name}@{fmt.short_digest(digest)}" if digest else name,
+                      "state": row.state, "pill": TES_PILLS.get(row.state, "mute")})
+    return {"headline": headline, "kind": kind, "lines": lines,
+            "left_behind": (_left_behind(events, settings, tes=True)
+                            if settings is not None else None),
+            "counts": [(state, counts[state], TES_PILLS[state])
+                       for state in TES_STATES if counts.get(state)],
+            "total": sum(counts.values()), "tasks": tasks}
+
+
+def _from_tes(event):
+    return event.get("source") == "tes"
+
+
+def _whose_directory(event):
+    return "Task directory" if _from_tes(event) else "Run directory"
+
+
+def _moment(text):
+    try:
+        moment = datetime.fromisoformat(text)
+    except (TypeError, ValueError):
+        return None
+    return moment if moment.tzinfo is not None else None
+
+
+def _clock(moment, start):
+    """11:07 on the day of the start, 8 Dec 11:07 on another."""
+    return f"{moment:%H:%M}" if moment.date() == start.date() else fmt.minute(moment)
+
+
+def _left_behind(events, settings, tes=False):
+    """What the last start of one process found, and what became of it (6.5, 14.4).
+
+    Read from the audit trail, so it stays until the next start: that start's
+    `node.workspace.orphans_checked`, the directories it found just before it, and
+    what was written about them afterwards. `tes` picks the listener's events
+    (source "tes"), otherwise the API process's.
+    """
+    what = "task" if tes else "run"
+    if not settings.run_root:
+        return ("text-muted", f"Not looked for: BIOCHEF_RUN_ROOT is not set, so {what} "
+                "directories are in the system's shared temporary directory")
+    mine = [event for event in events if _from_tes(event) == tes]
+    starts = [number for number, event in enumerate(mine)
+              if event.get("event") == "node.workspace.orphans_checked"]
+    start_event = mine[starts[-1]] if starts else None
+    start = _moment(start_event.get("at")) if start_event else None
+    if start is None:
+        return ("text-muted", "Not looked for yet: no start is in the audit trail")
+    when = fmt.minute(start)
+    count = start_event.get("found") or 0
+    if not isinstance(count, int) or count < 1:
+        return ("", f"None found at the last start ({when})")
+    before = mine[starts[-2] + 1 if len(starts) > 1 else 0:starts[-1]]
+    found = [event for event in before
+             if event.get("event") == "node.workspace.orphan_found"][-count:]
+    names = {event.get("directory") for event in found}
+    removed, still, kept = [], 0, 0
+    for event in mine[starts[-1] + 1:]:
+        if event.get("directory") not in names:
+            continue
+        kind = event.get("event")
+        if kind == "node.workspace.orphan_removed":
+            removed.append(_moment(event.get("at")))
+        elif kind == "node.workspace.orphan_not_removed":
+            still += 1
+        elif kind == "node.workspace.orphan_kept":
+            kept += 1
+        else:
+            continue
+        names.discard(event.get("directory"))
+    head = f"{count} found at the last start ({when})"
+    removed = [moment for moment in removed if moment is not None]
+    if names:
+        due = [_moment(event.get("remove_at")) for event in found
+               if event.get("directory") in names]
+        due = [moment for moment in due if moment is not None]
+        tail = f", removed by {_clock(max(due), start)}" if due else ", waiting"
+        return ("text-warn", head + tail)
+    if removed and not still and not kept:
+        return ("", f"{head}, removed at {_clock(max(removed), start)}")
+    parts = []
+    if removed:
+        parts.append(f"{len(removed)} removed at {_clock(max(removed), start)}")
+    if still:
+        parts.append(f"{still} still on disk")
+    if kept:
+        parts.append(f"{kept} left in place")
+    return ("text-bad" if still else "", f"{head}: {', '.join(parts)}")
+
+
+def _not_removed(session, settings):
+    """Left-behind directories that stayed on disk when removed (6.5), with whose."""
+    if not settings.run_root:
+        return []
+    return [f"{os.path.basename(row.path)} · "
+            f"{'TES listener' if row.kind.startswith('tes_') else 'API process'}"
+            for row in workspace_records.leftover_workspace_dirs(session)
+            if row.removal_failed_at is not None]
+
+
+MEMBER_TOKEN_TEXT = {
+    "none": "None: the data is inside the TRE, and REMS decides",
+    "request": "With each request: used for that run, then dropped",
+    "own": "The node's own: exchanged from a request, renewed, revoked when the study ends",
+}
+MEMBER_TOKEN_UNSET = "Not set: the node does not start without BIOCHEF_MEMBER_TOKEN"
+
+
 def node_page(session, settings, keys, events, now):
     orphans = events_without_decision(session, events)
     rows = _audit_rows(session, events)
@@ -914,6 +1198,12 @@ def node_page(session, settings, keys, events, now):
         "coordinator": _coordinator_card(session, settings, now),
         "runner": settings.runner, "busy": repo.count_busy_runs(session),
         "slots": settings.max_concurrent_runs, "isolated": settings.network_isolated,
+        "guarantees": [(aspect.capitalize(), GUARANTEE_WORDS[value], value)
+                       for aspect, value in settings.guarantees],
+        "network_check": _network_check(session, settings),
+        "require_isolation": settings.require_network_isolation,
+        "member_token": MEMBER_TOKEN_TEXT.get(settings.member_token, MEMBER_TOKEN_UNSET),
+        "lslogin_client": _lslogin_client(session, settings),
         "egress": ("Through the TRE airlock", "review in the agent")
         if settings.egress_mode == "airlock"
         else ("Review in the agent", "through the TRE airlock"),
@@ -921,9 +1211,12 @@ def node_page(session, settings, keys, events, now):
         if settings.bindings_from_ui
         else ("Config file only", "config file and this page"),
         "root": settings.local_root or "Not set",
+        "left_behind": _left_behind(events, settings),
+        "not_removed": _not_removed(session, settings),
         "retention": (f"Kept {_span(settings.keep_outputs_seconds)}, at most "
                       f"{settings.max_retained_runs} runs, then deleted"),
         "signatures": SIGNING_TEXT.get(settings.signing_mode, settings.signing_mode),
+        "tes": _tes_card(session, now, events, settings),
         "events": list(reversed(rows))[:AUDIT_ROWS],
         "orphans": [_audit_row(session, event) for event in orphans],
         "orphan_ids": [event.get("decision_id") for event in orphans],
@@ -1042,3 +1335,33 @@ def workflow_page(session, workflow, step_index=None):
             f"each runs only the version it asked for." if base else None),
         "status": status_of(session, SubjectType.WORKFLOW_VERSION, workflow),
     }
+
+
+TOKEN_ERRORS = {
+    "invalid_token": "LS Login refused it: it was revoked, or a copy was renewed elsewhere",
+    "invalid_grant": "LS Login refused it: it was revoked, or a copy was renewed elsewhere",
+    "renewal_interrupted": "a renewal was cut short, and LS Login now refuses it",
+    "wrong_member": "it belongs to someone other than this member",
+    "cannot_open": "it does not open with this node's key",
+    "id_token_invalid": "LS Login's answer did not pass its checks",
+}
+
+
+def token_alerts(session):
+    """The node's own tokens (`own` mode) LS Login refused, until a newer one is held.
+
+    Nothing waits on the member: their next request is exchanged again. The alert
+    is for the data manager, since a copy renewed elsewhere means the token left.
+    """
+    alerts = []
+    for row in repo.rejected_tokens(session):
+        newer = repo.current_token(session, row.study_version_id, row.member)
+        if newer is not None and newer.id > row.id:
+            continue    # a later request was exchanged for a new one
+        version = repo.get_study_version(session, row.study_version_id)
+        labels, _ = _labels(session, version)
+        alerts.append(f"This node's token for {labels.get(row.member, UNKNOWN_MEMBER)} in "
+                      f"{version_title(session, version)} v{version.version} stopped working: "
+                      f"{TOKEN_ERRORS.get(row.error, row.error)}. Their next request is "
+                      f"exchanged for a new one.")
+    return alerts

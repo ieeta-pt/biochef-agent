@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 
 import retention
 from node import egress
+from node import workspaces as node_workspaces
 from node.policy import LocalRules
 from store import db, repo
 from store.states import EGRESS_FINISHED, FAILED_RUN_STATES, EgressState
@@ -188,8 +189,17 @@ class NodeWorker:
     """The API process's side of the database channel, one pass at a time."""
 
     def __init__(self, bind, *, cancel, retained, keys, node, airlock=None, policy=None,
-                 coordinator=None, workspace_of=None, keep_seconds=None):
+                 coordinator=None, workspace_of=None, keep_seconds=None,
+                 run_root=None, vault=None, intake=None, requests=None, poller=None):
         self.bind = bind
+        # The node's own LS Login tokens (node/tokens.py): None unless in `own` mode.
+        self.vault = vault
+        # Identity checks and REMS applications (node/intake.py).
+        self.intake = intake
+        # Check 10 with fetched visas, and starting accepted runs (node/request_path.py).
+        self.requests = requests
+        # The coordinator's agent API (node/coordinator.py): None without BIOCHEF_COORDINATOR_URL.
+        self.poller = poller
         self.cancel = cancel
         self.retained = retained
         self.keys = keys
@@ -202,11 +212,20 @@ class NodeWorker:
         self.workspace_of = workspace_of or retained.workspace
         self.keep_seconds = (retention.KEEP_OUTPUTS_SECONDS if keep_seconds is None
                              else keep_seconds)
+        # Directories a restart left behind are removed only under this (6.5).
+        self.run_root = run_root
 
     def tick(self, now=None):
         now = now or _utc()
+        if self.poller is not None:
+            try:
+                self.poller.tick(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever the coordinator sends, the rest of the node goes on.
+                logger.exception("the coordinator poll failed; the tick goes on")
         self._cancellations()
         self._failed_runs(now)
+        self._left_behind(now)
         with db.writing(self.bind) as session:
             for row in repo.runs_ready_for_egress(session):
                 needs_airlock = mode() == egress.AIRLOCK
@@ -221,9 +240,25 @@ class NodeWorker:
                                     keep_seconds=self.keep_seconds)
         if self.coordinator is not None:
             with db.writing(self.bind) as session:
-                egress.send_released(session, self.keys, self.coordinator,
-                                     self.workspace_of, node=self.node, now=now,
-                                     keep_seconds=self.keep_seconds)
+                egress.seal_released(session, self.keys, self.workspace_of,
+                                     node=self.node, keep_seconds=self.keep_seconds,
+                                     now=now)
+            egress.send_messages(self.bind, self.keys, self.coordinator,
+                                 keep_seconds=self.keep_seconds, now=now)
+        if self.vault is not None:
+            self.vault.sweep(now)
+        if self.intake is not None:
+            try:
+                self.intake.advance(now)
+            except Exception:                                # noqa: BLE001
+                # Whatever a study or REMS sends, the rest of the tick goes on.
+                logger.exception("the intake failed; the tick goes on")
+        if self.requests is not None:
+            try:
+                self.requests.tick(now)
+            except Exception:                                # noqa: BLE001
+                # One request's error is caught in the path; this is anything else.
+                logger.exception("the request checks failed; the tick goes on")
         self._clocks(now)
 
     def _cancellations(self):
@@ -231,6 +266,12 @@ class NodeWorker:
             wanted = [row.run_id for row in repo.runs_to_cancel(session)]
         for run_id in wanted:
             self.cancel(run_id)
+
+    def _left_behind(self, now):
+        if not self.run_root:
+            return
+        with db.writing(self.bind) as session:
+            node_workspaces.remove_due(session, self.run_root, now=now)
 
     def _failed_runs(self, now):
         """A request's run that ended with an error waits for nothing: nothing

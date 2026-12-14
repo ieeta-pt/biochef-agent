@@ -29,14 +29,57 @@
     <span class="text-base font-medium">{{ data.runner }}</span>
     <span class="text-[13px] text-muted">{{ data.busy }} of {{ data.slots }} slots busy</span>
     {% if data.isolated %}<span class="text-[13px] text-ok">Network isolation: on</span>{% else %}<span class="text-[13px] font-medium text-warn">Network isolation: off</span>{% endif %}
+    <ul aria-label="What the runner guarantees" class="flex flex-col gap-0.5 text-[13px]">
+      {% for aspect, words, value in data.guarantees %}<li><span class="text-label">{{ aspect }}:</span> <span class="{{ 'text-ok' if value == 'enforced' else 'font-medium text-warn' }}">{{ words }}</span></li>
+      {% endfor %}
+    </ul>
+    {% if data.network_check %}<span class="text-[13px] {{ {'ok': 'text-ok', 'bad': 'font-medium text-bad', 'mute': 'text-muted'}[data.network_check.kind] }}">{{ data.network_check.text }}</span>{% endif %}
   </section>
 </div>
 <section aria-label="Settings" class="card flex flex-col gap-2 px-6 py-5 text-sm">
+  <div class="kv"><span class="text-label">Member token</span><span>{{ data.member_token }}</span></div>
+  {% if data.lslogin_client %}<div class="kv"><span class="text-label">LS Login client</span><span class="font-medium text-bad">{{ data.lslogin_client }}</span></div>{% endif %}
   <div class="kv"><span class="text-label">Egress</span><span>{{ data.egress[0] }} <span class="text-muted">(other option: {{ data.egress[1] }})</span></span></div>
   <div class="kv"><span class="text-label">Dataset bindings</span><span>{{ data.bindings[0] }} <span class="text-muted">(other option: {{ data.bindings[1] }})</span></span></div>
+  <div class="kv"><span class="text-label">Network isolation</span><span>{{ "Required: a runner the agent does not isolate is refused" if data.require_isolation else "Not required" }}</span></div>
   <div class="kv"><span class="text-label">Data root</span><span class="mono">{{ data.root }}</span></div>
   <div class="kv"><span class="text-label">Outputs after egress</span><span>{{ data.retention }}</span></div>
+  <div class="kv"><span class="text-label">Run directories left by a restart</span><span class="{{ data.left_behind[0] }}">{{ data.left_behind[1] }}</span></div>
+  {% if data.not_removed %}
+  <div class="kv"><span class="text-label">Could not be removed</span><span class="flex flex-col gap-1 text-bad"><span>Still on disk in BIOCHEF_RUN_ROOT, because something in them is not the agent's user's to remove. Remove them as a user that may, or restart the agent or the TES listener, whichever is named, which tries again at start.</span>{% for name in data.not_removed %}<span class="mono">{{ name }}</span>{% endfor %}</span></div>
+  {% endif %}
   <div class="kv"><span class="text-label">Tool signatures</span><span>{{ data.signatures }}</span></div>
+</section>
+<section aria-label="TES API" class="card flex flex-col gap-3 px-6 py-5">
+  <div class="flex flex-col gap-1">
+    <h2 class="m-0 text-base font-medium">TES API</h2>
+    <span class="text-[13px] text-muted">Read only · the listener and the tasks it was sent, from the database</span>
+  </div>
+  <div class="flex flex-col gap-1">
+    <span class="text-base font-medium {{ {'ok': 'text-ok', 'bad': 'text-bad', 'mute': 'text-muted'}[data.tes.kind] }}">{{ data.tes.headline }}</span>
+    {% for line in data.tes.lines %}<span class="text-[13px] text-muted">{{ line }}</span>
+    {% endfor %}
+  </div>
+  {% if data.tes.left_behind %}<div class="kv"><span class="text-label">Task directories left by a restart</span><span class="{{ data.tes.left_behind[0] }}">{{ data.tes.left_behind[1] }}</span></div>{% endif %}
+  {% if data.tes.counts %}
+  <ul aria-label="Tasks by state" class="m-0 flex list-none flex-wrap gap-2 p-0 text-[13px]">
+    {% for state, count, kind in data.tes.counts %}<li><span class="pill pill-{{ kind }}">{{ state }} {{ count }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  <div class="table-box">
+    <table>
+      <thead><tr><th>Time</th><th>Task</th><th>Owner</th><th>Image</th><th>State</th></tr></thead>
+      <tbody>
+        {% for task in data.tes.tasks %}
+        <tr><td class="whitespace-nowrap">{{ task.when }}</td><td class="mono">{{ task.id }}{% if task.name %} <span class="text-muted">{{ task.name }}</span>{% endif %}</td><td>{{ task.owner }}</td><td class="mono">{{ task.image }}</td><td><span class="pill pill-{{ task.pill }}">{{ task.state }}</span></td></tr>
+        {% else %}
+        <tr><td colspan="5">No task has been sent to this node.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if data.tes.total > data.tes.tasks|length %}<span class="text-[13px] text-muted">The newest {{ data.tes.tasks|length }} of {{ data.tes.total }}.</span>{% endif %}
 </section>
 <section aria-label="Audit check" class="card flex flex-col gap-2 px-6 py-5">
   <h2 class="m-0 text-base font-medium">Audit check</h2>

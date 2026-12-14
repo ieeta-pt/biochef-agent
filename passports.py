@@ -33,6 +33,7 @@ public, which means anyone can sign. Nothing here ever lets a token choose.
 """
 
 import json
+import os
 import threading
 import time
 import urllib.parse
@@ -46,6 +47,9 @@ from jwt import PyJWKSet
 # mean the verification key is also a signing key.
 ALGORITHMS = ("RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256",
               "PS384", "PS512")
+
+# Which kind of key verifies each family of algorithm above.
+_KEY_TYPE_OF = {"RS": "RSA", "PS": "RSA", "ES": "EC"}
 
 VISA_CLAIM = "ga4gh_visa_v1"
 PASSPORT_CLAIM = "ga4gh_passport_v1"
@@ -97,6 +101,7 @@ class KeySet:
         self._keys = None
         self._fetched_at = 0.0
         self._last_attempt = None
+        self._last_error = None
 
     def _load(self):
         document = self._fetch(self.url)
@@ -127,12 +132,27 @@ class KeySet:
                 if self._last_attempt is not None and (now - self._last_attempt) < self._refetch_interval:
                     if kid in (self._keys or {}):
                         return self._keys[kid]
+                    if self._last_error is not None:
+                        # The keys could not be fetched last time, and are not asked
+                        # for again yet. That is still an outage, not a bad token, so
+                        # the failure says what the fetch said, as it did then.
+                        failed = self._last_error
+                        raise PassportError(
+                            f"no key {kid!r}: the last fetch of {self.url} failed, "
+                            f"and it is not tried again yet"
+                        ) from (failed.__cause__ if isinstance(failed, PassportError)
+                                else failed)
                     raise PassportError(
                         f"no key {kid!r} at {self.url}, and it was checked "
                         f"recently enough that this is not being asked again"
                     )
                 self._last_attempt = now
-                self._keys = self._load()
+                try:
+                    self._keys = self._load()
+                except Exception as failure:
+                    self._last_error = failure
+                    raise
+                self._last_error = None
                 self._fetched_at = time.monotonic()
 
             try:
@@ -267,14 +287,36 @@ def _fetch_authorised_json(url, access_token):
         return json.loads(response.read())
 
 
+def configured_jwks():
+    """BIOCHEF_PASSPORT_VISA_JWKS: `issuer=url,...`, keys for issuers without discovery.
+
+    REMS signs visas but publishes no discovery document, only its keys at
+    /api/jwk. The issuer must match a visa's `iss` exactly. A visa's own `jku`
+    header is never used: anyone can point it at keys they hold.
+    """
+    mapping = {}
+    for entry in (os.getenv("BIOCHEF_PASSPORT_VISA_JWKS") or "").split(","):
+        if not entry.strip():
+            continue
+        issuer, sep, url = (part.strip() for part in entry.partition("="))
+        if not sep or not issuer or not url.startswith("https://"):
+            raise ValueError("BIOCHEF_PASSPORT_VISA_JWKS entries are issuer=https://url, "
+                             f"not {entry.strip()!r}")
+        mapping[issuer] = url
+    return mapping
+
+
 def jwks_url_for(issuer, fetch=None):
-    """Where an issuer says its keys are.
+    """Where an issuer's keys are: BIOCHEF_PASSPORT_VISA_JWKS, else its discovery document.
 
     Read from the issuer's own discovery document rather than assembled by
     convention, because the conventional path is right for most providers and
     silently wrong for the rest -- and "silently wrong" here means refusing every
     valid token.
     """
+    configured = configured_jwks().get(issuer)
+    if configured:
+        return configured
     url = discover(issuer, fetch).get("jwks_uri")
     if not url or not isinstance(url, str):
         raise PassportError(f"{issuer} publishes no usable jwks_uri")
@@ -314,6 +356,11 @@ def verify(token, keyset, *, issuer, audience=None):
         # routine-looking 401, which is the most effective way to hide a bug
         # that exists.
         raise PassportError(f"the issuer's keys could not be fetched: {exc}") from exc
+    # The header's algorithm has to be one this kind of key verifies. PyJWT
+    # raises a TypeError otherwise, which is not a PyJWTError and would leave
+    # here as a crash instead of a refusal.
+    if _KEY_TYPE_OF.get(str(header.get("alg"))[:2]) != key.key_type:
+        raise PassportError("token rejected: its algorithm does not fit its key")
     options = {"require": ["exp", "iss"], "verify_aud": audience is not None}
     try:
         return jwt.decode(

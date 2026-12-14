@@ -55,6 +55,7 @@ class Settings:
     policy_engine_url: str | None = None
     required_visa: str | None = None
     local_root: str | None = None
+    run_root: str | None = None
     bindings_file: str | None = None
     bindings_from_ui: bool = False
     egress_mode: str = "airlock"
@@ -65,6 +66,13 @@ class Settings:
     keep_outputs_seconds: int = 3600
     poll_seconds: int = 30
     network_isolated: bool = False
+    guarantees: tuple = (("network", "none"), ("filesystem", "none"),
+                         ("environment", "none"))
+    require_network_isolation: bool = False
+    # With REMS, the DAC's decision is read from the proposer's application.
+    rems: bool = False
+    # BIOCHEF_MEMBER_TOKEN, shown on the Node page; the node itself refuses to start without it.
+    member_token: str | None = None
 
     @property
     def secure_cookies(self):
@@ -199,6 +207,7 @@ def _node_facts():
     """What the Node screen reports. The processes that use them still decide them."""
     return {
         "runner": _setting(os.getenv("BIOCHEF_RUNNER")) or "subprocess",
+        "run_root": _setting(os.getenv("BIOCHEF_RUN_ROOT")),
         "signing_mode": (_setting(os.getenv("BIOCHEF_SIGNING_MODE")) or "off").lower(),
         "max_concurrent_runs": _whole(
             "BIOCHEF_MAX_CONCURRENT_RUNS",
@@ -215,10 +224,15 @@ def _node_facts():
 
 
 def _isolation(name):
+    """What the runner guarantees, read from the runner, under the same rule."""
     try:
-        return runner.get_runner(name).isolates_network
+        chosen = runner.get_runner(name)
+        required = runner.require_network_isolation()
     except ValueError as refused:
         raise SettingsError(str(refused)) from None
+    return {"network_isolated": chosen.isolates_network,
+            "guarantees": tuple(chosen.guarantees.items()),
+            "require_network_isolation": required}
 
 
 def _egress_mode():
@@ -267,9 +281,10 @@ def load():
             "BIOCHEF_PASSPORT_REQUIRE_VISA",
             "every request is checked for a visa of that type"),
         "egress_mode": _egress_mode(),
+        "rems": _setting(os.getenv("BIOCHEF_REMS_URL")) is not None,
+        "member_token": _setting(os.getenv("BIOCHEF_MEMBER_TOKEN")),
         **_node_facts(),
-        "network_isolated": _isolation(
-            _setting(os.getenv("BIOCHEF_RUNNER")) or "subprocess"),
+        **_isolation(_setting(os.getenv("BIOCHEF_RUNNER")) or "subprocess"),
         **_bindings(),
     }
 

@@ -99,6 +99,9 @@ class EgressState(str, Enum):
     RELEASED = "released"
     WITHHELD = "withheld"
     SENT = "sent"
+    # Released, and given up on: the coordinator let go of the task (its lease,
+    # a cancel, a 404) or refused the result for good. Nothing more is tried.
+    UNDELIVERED = "undelivered"
 
 
 EGRESS_ALLOWED = {
@@ -108,18 +111,31 @@ EGRESS_ALLOWED = {
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
     # Withheld after a release when the files are no longer what was released.
-    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD},
+    EgressState.RELEASED: {EgressState.SENT, EgressState.WITHHELD,
+                           EgressState.UNDELIVERED},
     EgressState.WITHHELD: set(),
     EgressState.SENT: set(),
+    EgressState.UNDELIVERED: set(),
 }
 
 class MessageKind(str, Enum):
     """What waits in the outbox for the coordinator."""
     WITHHELD_RESULT = "withheld_result"
+    RELEASED_RESULT = "released_result"
 
 
-EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD})
+EGRESS_FINISHED = frozenset({EgressState.SENT, EgressState.WITHHELD,
+                             EgressState.UNDELIVERED})
 """Where the retention clock starts. Before this, outputs are still needed."""
+
+TES_LEASE_SECONDS = 30
+"""How long the TES API's place in the database stays its own without a heartbeat. The
+listener (tesapi.records) and the Node screen, which says whether one is running,
+read the same number."""
+
+TES_STATES = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING", "COMPLETE",
+              "EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELED")
+"""The states of a TES task, in the order a screen lists them."""
 
 RUN_STATES = frozenset({"QUEUED", "INITIALIZING", "RUNNING", "COMPLETE",
                         "EXECUTOR_ERROR", "SYSTEM_ERROR", "CANCELING",
@@ -137,6 +153,33 @@ FAILED_RUN_STATES = frozenset({"EXECUTOR_ERROR", "SYSTEM_ERROR"})
 not wait for egress: its retention clock starts when it ends."""
 
 
+class TesState(str, Enum):
+    """The states of a TES task (GA4GH TES 1.1), as the TES API keeps them."""
+    QUEUED = "QUEUED"
+    INITIALIZING = "INITIALIZING"
+    RUNNING = "RUNNING"
+    CANCELING = "CANCELING"
+    COMPLETE = "COMPLETE"
+    EXECUTOR_ERROR = "EXECUTOR_ERROR"
+    SYSTEM_ERROR = "SYSTEM_ERROR"
+    CANCELED = "CANCELED"
+
+
 class BindingSource(str, Enum):
     CONFIG = "config"
     PAGE = "page"
+
+
+class TokenState(str, Enum):
+    """The node's own LS Login token for a member, in `own` mode (SPEC.md, section 6.8)."""
+
+    NEW = "new"            # exchanged or renewed, kept, its sub not checked yet
+    ACTIVE = "active"      # its sub checked, held encrypted to the node
+    REJECTED = "rejected"  # LS Login refused it (revoked, or renewed elsewhere), or not hers
+    REVOKED = "revoked"    # revoked by the node: past ends_at, ended, or replaced
+
+
+IDENTITY_EXPIRED = ("The token has expired. Only unexpired tokens are accepted until the "
+                    "federation publishes its list of past LS Login keys")
+"""A binding token past its hour. The member is not verified, and the version cannot be
+approved (SPEC.md 6.2.3, 7.3.5)."""
