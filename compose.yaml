@@ -48,11 +48,9 @@ services:
       # file is a development stack and not a deployment.
       REGISTRY_INSECURE: "true"
       ORAS_AUTH_BACKEND: basic
-      # Placeholders, and they must not be empty. oras's login() PROMPTS for a
-      # username it was not given -- `username = input("Username: ")` -- which
-      # in a container with no TTY is an immediate EOFError, so the agent exits
-      # before it serves anything. This registry has no authentication and
-      # ignores whatever is sent; what matters is that something is.
+      # Placeholders: this registry has no authentication. Leave them set. If
+      # they are defined but empty, the registry client asks for a user name
+      # and the first tool the agent fetches fails.
       REGISTRY_USERNAME: biochef
       REGISTRY_PASSWORD: local
       # This registry starts empty and has no signed catalogue, and the agent
@@ -60,6 +58,11 @@ services:
       # whose registry is seeded from production, with its signed catalogue,
       # keeps the default, required.
       BIOCHEF_TOOL_CATALOG: "off"
+      # This stack runs steps with the subprocess runner, which does not keep a
+      # step off the network. The agent refuses that runner unless this is
+      # false (#122), and it audits the choice at start. For development only:
+      # never point this stack at data that may not leave.
+      BIOCHEF_REQUIRE_NETWORK_ISOLATION: "false"
     depends_on:
       registry:
         condition: service_healthy

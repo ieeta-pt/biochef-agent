@@ -61,8 +61,9 @@ In `make up`, each silo runs this image. What it needs there:
 | Network | An internal network with no published port. Its only ways out are the coordinator and, under avenue A, the global registry, both through the silo's egress proxy |
 | Tools | `REGISTRY_URL` names the global registry (avenue A) or the silo's own registry (avenue B), picked in the silo's `.env`. `REGISTRY_INSECURE=true`, because the local registries are plain HTTP |
 | Catalogue | Left at `required`. The local registries are seeded from production, signed catalogue included |
-| Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` must not be empty, even for a registry without authentication, or the agent stops at start |
+| Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` are placeholders for a registry without authentication. Leave them set: defined but empty, the first tool the agent fetches fails, because the registry client then asks for a user name |
 | Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the silo's synthetic data store |
+| Isolation | Steps run with the `subprocess` runner, which does not keep a step off the network, so the compose file sets `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` and the agent audits that at start. This stack is for development: never point it at data that may not leave |
 | Who calls it | Only the silo's shell (`make shell`), until the agent polls the coordinator |
 | Agent page | It runs next to the agent as a second process, on its own port or unix socket, reachable from inside the silo only, never published |
 | Steps | In the agent's own container for now; the container is the boundary on a laptop |
