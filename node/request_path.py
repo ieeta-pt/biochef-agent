@@ -2,7 +2,10 @@
 
 For each request not checked yet, the tick:
 
-1. does check 10 the way the node's member token mode says (node/member_token.py):
+1. runs checks 1 to 9 alone (node/verify.before_check_10). A request that fails
+   one is refused there: its token is never opened, LS Login and REMS are never
+   asked, and nothing is exchanged;
+2. does check 10 the way the node's member token mode says (node/member_token.py):
    - `none`: REMS alone. The member's own application for this version is
      approved, and REMS, asked as the member, entitles them to each dataset;
    - `request`: the access token sealed beside the request opens with this node's
@@ -14,11 +17,15 @@ For each request not checked yet, the tick:
    A token that fails any of this refuses the request (`visa_missing`); LS Login
    or REMS out of reach leaves it for the next tick. All of it before any
    transaction, and the payload's own `visas` are ignored;
-2. lists the files of the request's datasets, still outside the transaction;
-3. runs the eleven checks with what it fetched, and records the verdict. Check 11
+3. lists the files of the request's datasets, still outside the transaction;
+4. runs the eleven checks with what it fetched, and records the verdict. Check 11
    also refuses a workflow whose inputs those files do not give. The sealed token
    is cleared from the request in the same transaction: it is not needed again;
-4. for an accepted request, starts the run in this process with the inputs matched.
+5. for an accepted request, starts the run in this process with the inputs matched.
+
+In `own`, LS Login refusing the node's own client (lslogin.ClientRejected) is a
+configuration problem, not the member's: the request waits, and the Node screen
+says so until LS Login takes the client again.
 
 Inputs follow a provisional convention until the payload maps them (coordinator
 follow-up): each input node of the workflow takes the one dataset file named after
@@ -36,9 +43,11 @@ import hashlib
 import logging
 import os
 
+import audit
 import datasource
 from datasource import DataSourceError
 from node import age, datasets, lslogin, member_token, rems as rems_client, requests, tokens
+from node import verify as checks
 from node.sda import ArchiveUnavailable
 from node.verify import Outcome
 from store import db, repo
@@ -47,6 +56,23 @@ logger = logging.getLogger(__name__)
 
 STAGING_MARGIN = 300
 """Seconds an access token must have left when an archive fetch asks for it."""
+
+EVENT_CLIENT_REFUSED = "node.lslogin.client_refused"
+EVENT_CLIENT_ACCEPTED = "node.lslogin.client_accepted"
+
+_UNREAD = object()
+
+
+class CheckedAgain(Exception):
+    """A request refused at checks 1 to 9 passed them when its verdict was written:
+    something changed in between. Nothing is written; it is checked on the next tick."""
+
+
+class NotReached:
+    """Check 10 for a request already refused at checks 1 to 9. Never reached."""
+
+    def allow(self, *_):
+        raise CheckedAgain()
 
 
 class Fetched:
@@ -184,9 +210,17 @@ class RequestPath:
         self.can_start = can_start or (lambda: True)
         self.sda = sda
         self.local_root = local_root
+        # What the Node screen last showed about the node's own client (own only).
+        self._client_shown = _UNREAD
 
     def tick(self, now=None):
         now = now or repo.utcnow()
+        try:
+            self._requests(now)
+        finally:
+            self._record_client(now)
+
+    def _requests(self, now):
         with db.reading(self.bind) as session:
             if repo.site_list_expired(session, now):
                 return      # held, unchecked, until the site list is current (7.4)
@@ -196,12 +230,43 @@ class RequestPath:
                 return
             try:
                 self._one(request_id, now)
+            except lslogin.ClientRejected as refused:
+                # The node's own client, not the member: the Node screen says so.
+                logger.warning("request %s waits: LS Login refuses the node's client (%s)",
+                               request_id, refused)
             except (lslogin.Unavailable, rems_client.Unavailable, rems_client.RemsError,
                     ArchiveUnavailable) as failure:
                 # LS Login, REMS or the archive is down, or REMS refused a call:
                 # checked on the next tick.
                 logger.warning("request %s waits: %s", request_id, type(failure).__name__)
-                continue
+            except CheckedAgain:
+                logger.info("request %s changed while it was checked; checked again "
+                            "on the next tick", request_id)
+            except Exception:                            # noqa: BLE001
+                # One request's error leaves it unchecked, and the others go on.
+                logger.exception("request %s could not be checked; it waits", request_id)
+
+    def _record_client(self, now):
+        """In `own`, whether LS Login took the node's own client at its last answer,
+        for the Node screen. Written, and audited, only when that changes."""
+        if self.vault is None:
+            return
+        answer = self.vault.client.client_answer
+        if answer is None:
+            return      # LS Login has not answered the node's client yet
+        refused = None if answer == lslogin.CLIENT_ACCEPTED else answer
+        with db.writing(self.bind) as session:
+            if self._client_shown is _UNREAD:
+                status = repo.node_status(session)
+                self._client_shown = None if status is None else status.lslogin_client_refused
+            if refused == self._client_shown:
+                return
+            repo.record_lslogin_client(session, refused=refused, now=now)
+        if refused is None:
+            audit.record(EVENT_CLIENT_ACCEPTED)
+        else:
+            audit.record(EVENT_CLIENT_REFUSED, code=refused)
+        self._client_shown = refused
 
     def _subject(self, request_id):
         with db.reading(self.bind) as session:
@@ -253,6 +318,13 @@ class RequestPath:
             value and self.rems.entitled(key.ls_aai_id, value) for value in values))
 
     def _one(self, request_id, now):
+        with db.reading(self.bind) as session:
+            early, _ = checks.before_check_10(repo.get_request(session, request_id),
+                                              session, self.keys, now, node=self.node)
+        if early is not None:
+            # Refused at checks 1 to 9: nothing below runs for it.
+            self._verdict(request_id, NotReached(), Inputs(None), now)
+            return
         request, version, key, applied, bindings = self._subject(request_id)
         visas, entitled, token = [], False, None
         inputs = Inputs(None)
@@ -264,12 +336,8 @@ class RequestPath:
                 entitled = token is not None and self._entitled(key, applied, bindings)
             if entitled and None not in bindings.values():
                 inputs = self._listing(bindings, token)
-        with db.writing(self.bind) as session:
-            result = requests.check(session, self.keys, request_id, node=self.node,
-                                    visas=Fetched(self.visa_check, visas, entitled),
-                                    inputs=inputs, now=now)
-            # Checked: the sealed token is not needed again, whatever the verdict.
-            repo.get_request(session, request_id).sealed_token = None
+        result = self._verdict(request_id, Fetched(self.visa_check, visas, entitled),
+                               inputs, now)
         if result is not None and inputs.problem and result.outcome is Outcome.REFUSED:
             logger.warning("request %s: its inputs: %s", request_id, inputs.problem)
         if result is None or result.outcome is not Outcome.ACCEPTED:
@@ -284,6 +352,15 @@ class RequestPath:
             return
         with db.writing(self.bind) as session:
             repo.link_run(session, request_id, run_id)
+
+    def _verdict(self, request_id, visas, inputs, now):
+        """Run the checks and record the verdict. The sealed token is cleared in the
+        same transaction: it is not needed again, whatever the verdict."""
+        with db.writing(self.bind) as session:
+            result = requests.check(session, self.keys, request_id, node=self.node,
+                                    visas=visas, inputs=inputs, now=now)
+            repo.get_request(session, request_id).sealed_token = None
+        return result
 
     def _staging_token(self, version_id, member, token):
         """What the run's source asks at each archive fetch: in `own` the vault, with

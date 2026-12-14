@@ -59,6 +59,19 @@ class Unavailable(Exception):
     """LS Login could not be reached or answered oddly. Try again later."""
 
 
+class ClientRejected(Unavailable):
+    """LS Login refused the node's own client, not the member's token.
+
+    A configuration problem: the client id or its secret is wrong, or the client
+    may not use the grant. What waits on it still waits, as for an outage, and
+    the Node screen says so (Client.client_answer).
+    """
+
+
+CLIENT_ACCEPTED = "accepted"
+"""Client.client_answer once the token endpoint took the node's client."""
+
+
 @dataclass(frozen=True)
 class Grant:
     """What an exchange or a renewal returns. The tokens stay out of repr.
@@ -161,6 +174,9 @@ class Client:
         self.issuer = issuer
         self.client_id = client_id or None
         self._secret = client_secret or None
+        # None until the token endpoint answers the node's client; then
+        # CLIENT_ACCEPTED, or the code of its refusal (ClientRejected).
+        self.client_answer = None
         self._post = post or _post
         self._discovery_fetch = discovery_fetch
         self._userinfo_fetch = userinfo_fetch
@@ -216,10 +232,15 @@ class Client:
     def _token(self, form):
         """(status, body) from the token endpoint, a refusal of the token raised."""
         status, body = self._call("token_endpoint", form)
+        if status in (400, 401) and _code(body) in ("invalid_client", "unauthorized_client"):
+            self.client_answer = _code(body)
+            raise ClientRejected(_code(body))
         if status in (400, 401) and _code(body) in ("invalid_grant", "invalid_token"):
+            self.client_answer = CLIENT_ACCEPTED
             raise TokenRejected(_code(body))
         if status != 200:
             raise Unavailable(f"LS Login token endpoint: {status} {_code(body)}")
+        self.client_answer = CLIENT_ACCEPTED
         return body
 
     def rotate(self, refresh_token):

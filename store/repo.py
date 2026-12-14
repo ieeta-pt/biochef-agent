@@ -937,6 +937,19 @@ def record_network_check(session, *, ok, detail, now=None):
     return row
 
 
+def record_lslogin_client(session, *, refused, now=None):
+    """Whether LS Login refused the node's own client at its last answer: the code
+    of the refusal, or None when it took it."""
+    row = session.get(NodeStatus, 1)
+    if row is None:
+        row = NodeStatus(id=1)
+        session.add(row)
+    row.lslogin_client_refused = refused
+    row.lslogin_client_at = now or utcnow()
+    session.flush()
+    return row
+
+
 def node_status(session):
     return session.get(NodeStatus, 1)
 
