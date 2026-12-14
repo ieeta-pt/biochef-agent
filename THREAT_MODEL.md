@@ -75,11 +75,10 @@ document, a caller is whoever hands the Agent a task: the coordinator, or one
 of these engines.
 
 **The identity provider** is LS Login, always: every researcher logs in with
-it. BioChef's Keycloak sits in front of it, brokers it as its only identity
-provider and issues the tokens the coordinator trusts; it is never an identity
-provider itself. Nodes never use the Keycloak token as authorization. They rely
-on the members' LS Login ID tokens, the visas and mTLS. Identity checks do not
-by themselves prove job approval or data access.
+it, and each central service checks the LS Login ID token itself. Nodes never
+take a central service's word for who a member is. They rely on the members'
+LS Login ID tokens, the visas, REMS and mTLS. Identity checks do not by
+themselves prove job approval or data access.
 
 **The workflow description** is task-supplied data. Its node ids, parameter
 values, and edge handles may reach a generated Snakefile or a filename, so they
@@ -130,10 +129,13 @@ Trust in a job rests on keys, not on the connection it arrived over.
 - A job is signed by a member and encrypted per node, and each node's result is
   signed by the node and encrypted for the study's result recipients. The
   coordinator stores and delivers both and can read neither.
-- The node checks the member's visas for every dataset a job reads, against
-  that dataset's visa value, exactly. Source of visas: inside the job, or
-  fetched by the node with LS Login offline access (pending the refresh token
-  test). The check itself does not change.
+- Whether a member may read a dataset is checked at the node for every job,
+  and how is the node's choice (`BIOCHEF_MEMBER_TOKEN`). A node in `none`
+  holds no member token and relies on REMS alone, which it must have. A node
+  in `request` or `own` reads the member's visas from LS Login, with the
+  member's access token sealed to the node in the job request or with a token
+  of its own, and checks them against each dataset's visa value, exactly. It
+  also asks REMS when the node has one set (`BIOCHEF_REMS_URL`).
 
 ## Outputs
 
@@ -220,29 +222,29 @@ exist yet.
 
 | Control | State | Where |
 |---|---|---|
-| Until polling lands, the agent listens on an inbound HTTP port and `BIOCHEF_AUTH` defaults to `none`. Meanwhile a site must set `BIOCHEF_AUTH` to `bearer` or `passport` and restrict who can reach the port | Gap (on master) | `main.py`, `auth.py` |
-| Agent polls the coordinator over mTLS, with no inbound port | Not started | #106, work plan part 8; waits for the agent API in biochef-coordinator |
+| The agent still listens on an inbound HTTP port, on a node too, and `BIOCHEF_AUTH` defaults to `none`. A site must set `BIOCHEF_AUTH` to `bearer` or `passport` and restrict who can reach the port | Gap (on master) | `main.py`, `auth.py` |
+| Agent polls the coordinator over mTLS, with no inbound port | On master | #148 |
 | Signed catalogue, required by default | On master | #100 |
 | Pulled bytes checked against manifest digests | On master | #9 |
 | Tool signature and evidence verification | On master, off by default (`BIOCHEF_SIGNING_MODE=off`) | #14 |
 | GA4GH visas, each verified against its own issuer | On master | #79 |
 | Node keys, and signed decisions written to the audit trail | On master | #109 |
 | Data manager's page, behind the TRE's login | On master | #110 |
-| Study and workflow approval, signed with the node key | In PR | #112 |
-| Member ID token check, nonce bound to the keys | In PR | #114 |
-| Dataset bindings with their visa value | In PR | #115 |
-| Request checks: member signature, node, approved study and workflow, expiry, replay, decryption, digest, visas per dataset | In PR | #116 |
-| Output rules (the agent's own check), held outputs, airlock or manual release, results signed and encrypted for the recipients | In PR | #117 |
-| Audit check on the node page | In PR | #118 |
-| Signed node list from the federation | In PR | #119 |
-| Each step in a container of its own with no network | In PR | #120 (apptainer), #121 (podman), #123 (singularity); on master the default runner is `subprocess` and apptainer is optional (#15) |
-| Refusing a runner without network isolation, and the check at start | In PR | #122 |
-| TES runner and TES API | In PR | #124, #125 |
+| Study and workflow approval, signed with the node key | On master | #112 |
+| Member ID token check, nonce bound to the keys | On master | #114 |
+| Dataset bindings with their visa value | On master | #115 |
+| Request checks: member signature, node, approved study and workflow, expiry, replay, decryption, digest, visas per dataset | On master | #116 |
+| Output rules (the agent's own check), held outputs, airlock or manual release, results signed and encrypted for the recipients | On master | #117 |
+| Audit check on the node page | On master | #118 |
+| Signed node list from the federation | On master | #119 |
+| Each step in a container of its own with no network | On master | #120 (apptainer), #121 (podman), #123 (singularity); on master the default runner is `subprocess` and apptainer is optional (#15) |
+| Refusing a runner without network isolation, and the check at start | On master | #122 |
+| TES runner and TES API | On master | #124, #125 |
 | Policy Engine | Not started | protocol and fake in #112 and #117 |
 | Connection to a TRE's airlock | Not started | protocol and fake in #117; the interface is TRE specific |
-| Posting decisions and results to the coordinator | Not started | #106, work plan part 8 |
+| Posting decisions and results to the coordinator | On master | #148, #149 |
 | Authorization between callers | Not started | #90 |
 | Bounds on disk use, workflow size and output size | Not started | #91 |
-| Bundle-supplied strings quoted before the shell | Not started | #42 |
+| Bundle-supplied strings quoted before the shell | On master | #42, #43 |
 
 Updated each time a control lands on master.
