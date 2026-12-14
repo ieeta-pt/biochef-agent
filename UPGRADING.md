@@ -91,4 +91,30 @@ Before this change the API process started against an older database and failed 
 
 ### What to do
 
-Run `python -m store migrate` after updating, before starting the agent. This update brings migration 0009, the record of the directories a node makes.
+Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0014: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013) and results waiting to be posted (0014).
+
+## A node needs `BIOCHEF_MEMBER_TOKEN`
+
+### What you will see
+
+After the update, a node whose `BIOCHEF_MEMBER_TOKEN` is unset stops at start with:
+
+```
+BIOCHEF_MEMBER_TOKEN must be none, request or own ...
+```
+
+`python -m node.keys export` stops the same way. An agent that is not a node, one with no `BIOCHEF_EGRESS_MODE`, is not affected.
+
+### Why
+
+Where a node's data is decides whether the node needs a member's LS Login token to read it, and only the node knows that. A default would be wrong for some nodes, so there is none, and the node says which it is.
+
+### What to do
+
+Set `BIOCHEF_MEMBER_TOKEN` to one of:
+
+1. `none`, when the data is inside the TRE. REMS decides whether a member may read, so `BIOCHEF_REMS_URL` must be set, and the node cannot have an `sda` binding.
+2. `request`, when the data is in an archive that needs the member's token and is read as soon as a request arrives. The node reads the member's Passport from LS Login, so `BIOCHEF_LS_LOGIN_ISSUER` and `BIOCHEF_EDITOR_CLIENT_ID` must be set, with `BIOCHEF_PASSPORT_REQUIRE_VISA`, `BIOCHEF_PASSPORT_VISA_ISSUERS` and `BIOCHEF_PASSPORT_VISA_MAX_AGE`.
+3. `own`, for the same archive when queues or reads last longer than the member's token. The node needs what `request` needs, and its own LS Login client, in `BIOCHEF_LS_LOGIN_CLIENT_ID` and `BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE`.
+
+A node that has one of these wrong for its mode stops at start and names the setting. See "Member tokens" in the README.
