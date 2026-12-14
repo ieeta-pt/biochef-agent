@@ -1155,7 +1155,7 @@ def start_node_worker():
         node=node, run_root=RUN_ROOT, vault=vault, intake=intake, requests=paths,
         poller=poller,
         # Results go to the coordinator, or to a folder without one (tre-simulation).
-        coordinator=(node_coordinator.Results(client) if client is not None
+        coordinator=(node_coordinator.Results(coordinator) if coordinator is not None
                      else node_deliver.FolderCoordinator.from_settings()))
     return _NodeLoop(worker)
 
