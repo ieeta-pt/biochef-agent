@@ -1,5 +1,6 @@
 """node/coordinator.py against a fake coordinator shaped like biochef-coordinator's mocks."""
 
+import base64
 import hashlib
 import json
 import time
@@ -35,7 +36,10 @@ class FakeCoordinator:
 
     def __call__(self, method, url, headers, data):
         path = url.split(coordinator.API, 1)[1]
-        body = json.loads(data) if data else None
+        try:
+            body = json.loads(data) if data else None
+        except ValueError:
+            body = data     # an upload: the ciphertext's bytes
         self.calls.append((method, path, body))
         status, answer, *sent = self.answers.get((method, path), (404, {"title": "Not Found"}))
         if callable(answer):
@@ -448,7 +452,7 @@ def test_a_task_goes_through_requests_receive_with_its_sealed_token(node, monkey
     digest = "sha256:" + hashlib.sha256(sealed).hexdigest()
     task = a_task(keys, token_digest=digest)
     task["sealed_token"] = {"enc": "age-x25519",
-                            "ciphertext": __import__("base64").b64encode(sealed).decode()}
+                            "ciphertext": base64.b64encode(sealed).decode()}
     received = []
     real = coordinator.requests.receive
     monkeypatch.setattr(coordinator.requests, "receive",
@@ -704,7 +708,8 @@ def test_a_checked_task_whose_answer_has_not_left_is_not_held(node, verdict, sta
 @pytest.mark.parametrize(("run", "egress", "state"), [
     ("QUEUED", "not_ready", "queued"), ("RUNNING", "not_ready", "running"),
     ("COMPLETE", "awaiting_review", "barrier_1"), ("COMPLETE", "awaiting_airlock", "barrier_1"),
-    ("COMPLETE", "released", "barrier_1"), ("COMPLETE", "sent", None)])
+    ("COMPLETE", "released", "barrier_1"), ("COMPLETE", "sent", None),
+    ("COMPLETE", "undelivered", None)])
 def test_the_lease_is_kept_until_the_result_has_left(node, run, egress, state):
     engine, keys = node
     step = _held_task(engine, keys)
@@ -728,6 +733,17 @@ def test_a_withheld_result_keeps_its_lease_until_its_notice_has_left(node):
     with db.writing(engine) as session:
         repo.message_of(session, "run_1", MessageKind.WITHHELD_RESULT).sent_at = NOW
     assert states(step) == []
+
+
+def test_a_withheld_result_whose_notice_was_given_up_keeps_no_lease(node):
+    from store.states import MessageKind
+    engine, keys = node
+    step = _held_task(engine, keys)
+    _run(engine, "COMPLETE", "withheld")
+    with db.writing(engine) as session:
+        message = repo.add_message(session, "run_1", MessageKind.WITHHELD_RESULT, b"{}", NOW)
+        repo.abandon_message(session, message.id, "result_409", NOW)
+    assert task_row(engine).lost_at is None and states(step) == []
 
 
 @pytest.mark.parametrize(("run", "event"), [
@@ -829,3 +845,58 @@ def test_a_run_another_attempt_still_holds_is_not_canceled(node):
     with db.reading(engine) as session:
         assert session.get(RunSummary, "run_1").cancel_requested is not True
     assert [(t["attempt"], t["state"]) for t in active(step)] == [(2, "running")]
+
+
+# Results
+
+
+def test_a_released_partial_is_uploaded_then_committed():
+    data = b"age-encryption.org/v1 ciphertext"
+    partial = {"node": NODE, "attempt": 1, "signature": "s",
+               "ciphertext": base64.b64encode(data).decode(),
+               "statement": {"predicate": {"task_id": "tk_1", "attempt": 1,
+                                           "decision": "released"}}}
+    fake = FakeCoordinator({("PUT", "/tasks/tk_1/attempts/1/partial"): (204, None),
+                            ("POST", "/tasks/tk_1/attempts/1/commit"): (200, {})})
+    seen = []
+
+    def send(method, url, headers, body):
+        seen.append(headers)
+        return fake(method, url, headers, body)
+
+    coordinator.Results(coordinator.Client("https://coordinator.test", send=send)).post_result(
+        partial)
+    assert [path for _, path, _ in fake.calls] == ["/tasks/tk_1/attempts/1/partial",
+                                                    "/tasks/tk_1/attempts/1/commit"]
+    expected = base64.b64encode(hashlib.sha256(data).digest()).decode()
+    assert seen[0]["Content-Digest"] == f"sha-256=:{expected}:"
+    assert fake.calls[1][2] == {"statement": partial["statement"], "signature": "s"}
+
+
+def test_a_withheld_partial_is_only_committed():
+    partial = {"node": NODE, "attempt": 1, "signature": "s", "ciphertext": None,
+               "statement": {"predicate": {"task_id": "tk_1", "attempt": 1}}}
+    fake = FakeCoordinator({("POST", "/tasks/tk_1/attempts/1/commit"): (200, {})})
+    coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
+        partial)
+    assert [path for _, path, _ in fake.calls] == ["/tasks/tk_1/attempts/1/commit"]
+
+
+@pytest.mark.parametrize("attempt", ["1/../../approvals", "one", None])
+def test_an_attempt_that_is_not_a_number_sends_nothing(attempt):
+    partial = {"node": NODE, "attempt": 1, "signature": "s", "ciphertext": None,
+               "statement": {"predicate": {"task_id": "tk_1", "attempt": attempt}}}
+    fake = FakeCoordinator({})
+    with pytest.raises((TypeError, ValueError)):
+        coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
+            partial)
+    assert fake.calls == []
+
+
+def test_a_task_id_cannot_leave_its_path():
+    partial = {"node": NODE, "attempt": 1, "signature": "s", "ciphertext": None,
+               "statement": {"predicate": {"task_id": "../approvals", "attempt": 1}}}
+    fake = FakeCoordinator({("POST", "/tasks/..%2Fapprovals/attempts/1/commit"): (200, {})})
+    coordinator.Results(coordinator.Client("https://coordinator.test", send=fake)).post_result(
+        partial)
+    assert fake.paths() == ["/tasks/..%2Fapprovals/attempts/1/commit"]

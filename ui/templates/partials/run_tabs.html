@@ -22,7 +22,7 @@
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">2 · TRE airlock</span>
       {% if detail.airlock_at %}<span>Handed to the airlock {{ detail.airlock_at }}</span>{% endif %}
-      <span>{{ {'awaiting_airlock': "Waiting for the TRE's decision", 'released': 'Released by the airlock', 'sent': 'Released by the airlock', 'withheld': 'Withheld by the airlock'}.get(detail.egress_state, 'Not reached yet') }}</span>
+      <span>{{ {'awaiting_airlock': "Waiting for the TRE's decision", 'released': 'Released by the airlock', 'sent': 'Released by the airlock', 'undelivered': 'Released by the airlock', 'withheld': 'Withheld by the airlock'}.get(detail.egress_state, 'Not reached yet') }}</span>
     </div>
     {% else %}
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
@@ -34,11 +34,11 @@
     {% endif %}
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">3 · Encrypt and sign</span>
-      <span>{% if detail.egress_state == 'sent' %}For {{ detail.member }}, signed with the node key{% elif detail.egress_state == 'released' %}Waiting to be encrypted for {{ detail.member }}{% elif detail.notice %}Nothing to encrypt. A notice that the result was withheld is signed with the node key{% else %}Not yet{% endif %}</span>
+      <span>{% if detail.egress_state in ('sent', 'undelivered') %}For {{ detail.member }}, signed with the node key{% elif detail.egress_state == 'released' and detail.sealed %}For {{ detail.member }}, signed with the node key, waiting to be sent{% elif detail.egress_state == 'released' %}Waiting to be encrypted for {{ detail.member }}{% elif detail.notice %}Nothing to encrypt. A notice that the result was withheld is signed with the node key{% else %}Not yet{% endif %}</span>
     </div>
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">4 · Sent to coordinator</span>
-      <span>{% if detail.egress_state == 'sent' %}Posted{% elif detail.notice and detail.notice.sent %}Notice posted {{ detail.notice.sent }}{% elif detail.notice %}Notice waiting to be sent{% else %}Not yet{% endif %}</span>
+      <span>{% if detail.egress_state == 'sent' %}Posted{% elif detail.given_up %}<span class="text-bad">Not delivered: {{ detail.given_up.why }}. Nothing more is tried; the encrypted result was dropped {{ detail.given_up.at }}.</span>{% elif detail.notice and detail.notice.sent %}Notice posted {{ detail.notice.sent }}{% elif detail.notice and detail.notice.given_up %}<span class="text-bad">Notice not delivered: {{ detail.notice.given_up.why }}. Nothing more is tried.</span>{% elif detail.notice %}Notice waiting to be sent{% elif detail.egress_state == 'released' %}Waiting to be sent{% else %}Not yet{% endif %}</span>
     </div>
   </section>
   <section aria-label="Output files" class="card table-box">

@@ -22,6 +22,8 @@ it is not answered or listed again, and its run is canceled unless another
 attempt of the same request still holds it.
 """
 
+import base64
+import hashlib
 import json
 import logging
 import os
@@ -497,3 +499,27 @@ class Poller:
                 continue
             with db.writing(self.bind) as session:
                 repo.mark_task_ended(session, task_id, attempt, state, seq)
+
+
+class Results:
+    """egress.Coordinator for the real coordinator: upload the ciphertext, then commit.
+
+    Called from egress.send_messages, outside any transaction. The upload is the
+    exact bytes the statement's ciphertext_digest names, with its Content-Digest.
+    """
+
+    def __init__(self, client):
+        self.client = client
+
+    def post_result(self, partial):
+        predicate = partial["statement"]["predicate"]
+        path = f"/tasks/{_quote(predicate['task_id'])}/attempts/{int(predicate['attempt'])}"
+        if partial.get("ciphertext") is not None:
+            data = base64.b64decode(partial["ciphertext"])
+            digest = base64.b64encode(hashlib.sha256(data).digest()).decode()
+            self.client.call("PUT", f"{path}/partial", raw=data, ok=(204,),
+                             headers={"content-type": "application/octet-stream",
+                                      "Content-Digest": f"sha-256=:{digest}:"})
+        self.client.call("POST", f"{path}/commit", {"statement": partial["statement"],
+                                                    "signature": partial["signature"]},
+                         ok=(200,))
