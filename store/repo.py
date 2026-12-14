@@ -542,6 +542,21 @@ def set_verdict(session, request_id, verdict, *, failed_check=None, run_id=None)
     return row
 
 
+def unchecked_requests(session):
+    """Requests received and not checked yet, oldest first (node/request_path.py)."""
+    return list(session.exec(select(Request).where(Request.verdict.is_(None))
+                             .order_by(Request.received_at)))
+
+
+def link_run(session, request_id, run_id):
+    """The run an accepted request started. Set once."""
+    row = get_request(session, request_id)
+    if row.verdict != Verdict.ACCEPTED.value or row.run_id not in (None, run_id):
+        raise Conflict(f"request {request_id} cannot take run {run_id}")
+    row.run_id = run_id
+    return row
+
+
 def find_request(session, request_id):
     """The request with this id, or None: how a repeat is told from a new one."""
     return session.get(Request, request_id)
@@ -922,6 +937,19 @@ def record_network_check(session, *, ok, detail, now=None):
     return row
 
 
+def record_lslogin_client(session, *, refused, now=None):
+    """Whether LS Login refused the node's own client at its last answer: the code
+    of the refusal, or None when it took it."""
+    row = session.get(NodeStatus, 1)
+    if row is None:
+        row = NodeStatus(id=1)
+        session.add(row)
+    row.lslogin_client_refused = refused
+    row.lslogin_client_at = now or utcnow()
+    session.flush()
+    return row
+
+
 def node_status(session):
     return session.get(NodeStatus, 1)
 
@@ -1095,7 +1123,12 @@ def open_applications_before(session, version, member):
     return found
 
 
-def rems_approved(session, version):
-    """Whether REMS approved the proposer's application for this version: the DAC's word."""
-    row = acceptance_of(session, version.id, version.proposer)
+def rems_approved(session, version, member=None):
+    """Whether REMS approved this member's application for this version.
+
+    The proposer's by default: the DAC's word on the study. Any other member runs
+    only once their own application for this version is approved, whatever other
+    versions' applications entitle them to.
+    """
+    row = acceptance_of(session, version.id, member or version.proposer)
     return row is not None and row.rems_state == "application.state/approved"

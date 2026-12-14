@@ -810,6 +810,9 @@ EVENT_LABELS = {
         f'{event.get("runner") or "Runner"} network check '
         f'{"passed" if event.get("ok") else "failed"}'),
     "node.rems.applied": "REMS application filed in the member's name",
+    "node.lslogin.client_refused": lambda event: (
+        f'LS Login refused the node\'s own client ({event.get("code") or "?"})'),
+    "node.lslogin.client_accepted": "LS Login took the node's own client again",
     "node.token.active": lambda event: (
         f'Node\'s own token for a member held, from request {event.get("request_id") or "?"}'),
     "node.token.rejected": lambda event: (
@@ -869,6 +872,19 @@ def _network_check(session, settings):
                                       f"{status.network_check_detail}"}
     return {"kind": "bad", "text": f"Check at start failed {when}: "
                                    f"{status.network_check_detail}"}
+
+
+def _lslogin_client(session, settings):
+    """In `own`, LS Login refusing the node's own client: a setting to fix."""
+    if settings.member_token != "own":
+        return None
+    status = repo.node_status(session)
+    if status is None or status.lslogin_client_refused is None:
+        return None
+    return (f"LS Login refuses this node's client ({status.lslogin_client_refused}) "
+            f"since {fmt.minute(status.lslogin_client_at)}: check "
+            f"BIOCHEF_LS_LOGIN_CLIENT_ID and BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE. "
+            f"Requests that need the node's own token wait until it is taken again.")
 
 
 def _federation_card(session, now):
@@ -1152,6 +1168,7 @@ def node_page(session, settings, keys, events, now):
         "network_check": _network_check(session, settings),
         "require_isolation": settings.require_network_isolation,
         "member_token": MEMBER_TOKEN_TEXT.get(settings.member_token, MEMBER_TOKEN_UNSET),
+        "lslogin_client": _lslogin_client(session, settings),
         "egress": ("Through the TRE airlock", "review in the agent")
         if settings.egress_mode == "airlock"
         else ("Review in the agent", "through the TRE airlock"),

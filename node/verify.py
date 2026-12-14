@@ -220,42 +220,63 @@ def _visa_values(request, session):
     return [row.visa_value for row in bindings if row is not None]
 
 
-def verify(request, store, keys, now, *, node, visas):
-    """The verdict on one request. `store` is a session, and is only read.
+def before_check_10(request, store, keys, now, *, node):
+    """Checks 1 to 9 alone: (the refusal or the repeat, None), or (None, payload).
 
-    `request` is the stored row of a new request, or the unstored delivery of one
-    already here (repo.request_as_delivered), which check 7 tells apart.
+    Nothing here reaches out of the node, so a request that fails one of them
+    never makes the node open the member's token, call LS Login or REMS, or
+    exchange a token (node/request_path.py runs these first). `store` is a
+    session, and is only read.
     """
     session = store
     document = _document(request)
 
     if not _signed_by_member(document, request, session):
-        return _refused(RefusalCode.BAD_SIGNATURE)
+        return _refused(RefusalCode.BAD_SIGNATURE), None
     if request.node != node:
-        return _refused(RefusalCode.WRONG_NODE)
+        return _refused(RefusalCode.WRONG_NODE), None
     if not _study_approved(request, session):
-        return _refused(RefusalCode.STUDY_NOT_APPROVED)
+        return _refused(RefusalCode.STUDY_NOT_APPROVED), None
     if not _workflow_approved(request, session):
-        return _refused(RefusalCode.WORKFLOW_NOT_APPROVED)
+        return _refused(RefusalCode.WORKFLOW_NOT_APPROVED), None
     if not _datasets_in_study(request, session):
-        return _refused(RefusalCode.DATASET_NOT_IN_STUDY)
+        return _refused(RefusalCode.DATASET_NOT_IN_STUDY), None
     if request.not_after <= now:
-        return _refused(RefusalCode.EXPIRED)
+        return _refused(RefusalCode.EXPIRED), None
 
     seen = repo.find_request(session, request.request_id)
     if seen is not None and seen is not request:
-        return _repeat(seen, document)
+        return _repeat(seen, document), None
 
     payload = _decrypted(document, request, keys)
     if payload is None:
-        return _refused(RefusalCode.CANNOT_DECRYPT)
+        return _refused(RefusalCode.CANNOT_DECRYPT), None
     if _workflow_digest(payload) != request.workflow_digest:
-        return _refused(RefusalCode.HASH_MISMATCH)
+        return _refused(RefusalCode.HASH_MISMATCH), None
+    return None, payload
+
+
+def verify(request, store, keys, now, *, node, visas, inputs=None):
+    """The verdict on one request. `store` is a session, and is only read.
+
+    `request` is the stored row of a new request, or the unstored delivery of one
+    already here (repo.request_as_delivered), which check 7 tells apart.
+
+    `inputs`, when given, is the rest of check 11: whether the bound datasets give
+    the payload's workflow its inputs (node/request_path.py). Anything it cannot
+    match is refused, never guessed.
+    """
+    session = store
+    early, payload = before_check_10(request, session, keys, now, node=node)
+    if early is not None:
+        return early
     if not visas.allow(payload.get("visas"), _member_id(request, session),
                        _visa_values(request, session), now):
         return _refused(RefusalCode.VISA_MISSING)
     if any(repo.dataset_binding(session, dataset) is None
            for dataset in request.datasets):
+        return _refused(RefusalCode.DATASET_NOT_BOUND)
+    if inputs is not None and not inputs.match(payload.get("workflow")):
         return _refused(RefusalCode.DATASET_NOT_BOUND)
     return Result(Outcome.ACCEPTED, payload=payload)
 

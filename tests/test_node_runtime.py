@@ -324,6 +324,19 @@ def test_an_intake_that_fails_does_not_end_the_tick(engine, monkeypatch, caplog)
     assert "the intake failed; the tick goes on" in caplog.text
 
 
+def test_request_checks_that_fail_do_not_end_the_tick(engine, monkeypatch, caplog):
+    class Broken:
+        def tick(self, now):
+            raise RuntimeError("not what the store holds")
+
+    made = worker(engine, requests=Broken())
+    clocks = []
+    monkeypatch.setattr(made, "_clocks", clocks.append)
+    made.tick(NOW)
+    assert clocks == [NOW], "the clean-up clock still runs"
+    assert "the request checks failed; the tick goes on" in caplog.text
+
+
 def test_cancelling_uses_the_existing_logic(monkeypatch):
     runs = RunStore()
     monkeypatch.setattr(main, "RUNS", runs)
@@ -607,3 +620,22 @@ def test_a_failed_runs_clock_counts_from_its_end_not_from_the_pass(engine, tmp_p
     ended_run(engine, "run_1", "EXECUTOR_ERROR", workspace(tmp_path, "f").path)
     worker(engine, keep_seconds=3600).tick(now=NOW + timedelta(minutes=10))
     assert row_of(engine, "run_1").retain_until == NOW + timedelta(seconds=3600)
+
+
+def test_the_start_rules_see_the_bindings_in_force_and_in_the_config_file(engine, tmp_path,
+                                                                          monkeypatch):
+    from store.states import BindingSource
+    (tmp_path / "root" / "x").mkdir(parents=True)
+    with db.writing(engine) as session:
+        repo.bind_dataset(session, dataset_id="EGAD1", source=BindingSource.PAGE,
+                          type="localpath", location="x", visa_value=None, bound_by="dm",
+                          now=NOW)
+    monkeypatch.delenv("BIOCHEF_DATASET_BINDINGS_FILE", raising=False)
+    assert main._binding_types(engine) == ("localpath",)
+    bindings = tmp_path / "datasets.yaml"
+    bindings.write_text("EGAD2:\n  type: sda\n  location: EGAD00000000002\n")
+    monkeypatch.setenv("BIOCHEF_DATASET_BINDINGS_FILE", str(bindings))
+    monkeypatch.setenv("BIOCHEF_LOCAL_ROOT", str(tmp_path / "root"))
+    assert main._binding_types(engine) == ("localpath", "sda")
+    bindings.write_text("EGAD2:\n  type: nonsense\n")
+    assert main._binding_types(engine) == ("localpath",)    # refused where it is synced
