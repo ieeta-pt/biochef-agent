@@ -37,6 +37,7 @@
   </section>
 </div>
 <section aria-label="Settings" class="card flex flex-col gap-2 px-6 py-5 text-sm">
+  <div class="kv"><span class="text-label">Member token</span><span>{{ data.member_token }}</span></div>
   <div class="kv"><span class="text-label">Egress</span><span>{{ data.egress[0] }} <span class="text-muted">(other option: {{ data.egress[1] }})</span></span></div>
   <div class="kv"><span class="text-label">Dataset bindings</span><span>{{ data.bindings[0] }} <span class="text-muted">(other option: {{ data.bindings[1] }})</span></span></div>
   <div class="kv"><span class="text-label">Network isolation</span><span>{{ "Required: a runner the agent does not isolate is refused" if data.require_isolation else "Not required" }}</span></div>

@@ -170,3 +170,9 @@ class TokenState(str, Enum):
     ACTIVE = "active"      # its sub checked, held encrypted to the node
     REJECTED = "rejected"  # LS Login refused it (revoked, or renewed elsewhere), or not hers
     REVOKED = "revoked"    # revoked by the node: past ends_at, ended, or replaced
+
+
+IDENTITY_EXPIRED = ("The token has expired. Only unexpired tokens are accepted until the "
+                    "federation publishes its list of past LS Login keys")
+"""A binding token past its hour. The member is not verified, and the version cannot be
+approved (SPEC.md 6.2.3, 7.3.5)."""

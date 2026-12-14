@@ -176,6 +176,11 @@ CONSEQUENCES = {
         "have seen",
     ("BIOCHEF_SDA_INSECURE_HTTP", "true"):
         "members' access tokens go to the archive in plain HTTP",
+    ("BIOCHEF_MEMBER_TOKEN", "own"):
+        "this node keeps a refresh token of its own for each member who sends it a "
+        "request, until the study ends",
+    ("BIOCHEF_MEMBER_TOKEN", "none"):
+        "members send this node no token: REMS alone decides who reads its data",
 }
 
 

@@ -34,14 +34,14 @@ import rfc8785
 
 import passports
 from store import repo
+from store.states import IDENTITY_EXPIRED
 
 MEMBER_KEYS_VERSION = "biochef.member-keys.v1"
 MALFORMED_KEYS = ("The member's keys are not in the form their nonce is made from, "
                   "so they cannot be tied to this person")
 WRONG_NONCE = ("The token's nonce is not the hash of these keys, so they cannot be "
                "tied to this person")
-EXPIRED = ("The token has expired. Only unexpired tokens are accepted until the "
-           "federation publishes its list of past LS Login keys")
+EXPIRED = IDENTITY_EXPIRED
 WRONG_PERSON = "The token names someone other than this member"
 NO_KEYS = "The LS Login keys could not be fetched, so the token was not checked"
 NOT_VALID = "The token did not pass the LS Login checks"

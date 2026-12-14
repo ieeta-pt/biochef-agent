@@ -583,3 +583,13 @@ def test_the_start_event_is_in_words(engine, trail, tes, words):
 def test_the_listeners_events_say_task(engine, trail, name, words):
     audit.record(name, source="tes", task_id="task-1")
     assert words in audit_text(engine)
+
+
+@pytest.mark.parametrize(("mode", "shown"), [
+    ("none", "the data is inside the TRE, and REMS decides"),
+    ("request", "used for that run, then dropped"),
+    ("own", "exchanged from a request, renewed, revoked when the study ends"),
+    (None, "the node does not start without BIOCHEF_MEMBER_TOKEN")])
+def test_the_member_token_mode_is_on_the_node_page(engine, mode, shown):
+    text = web(engine, member_token=mode).get("/ui/node").text
+    assert '<span class="text-label">Member token</span>' in text and shown in text
