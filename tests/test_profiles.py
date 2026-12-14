@@ -156,6 +156,18 @@ def test_a_node_in_request_has_nothing_to_report(verifiable):
     assert "which means" not in profiles.describe(profiles.apply(environ))
 
 
+def test_a_nodes_coordinator_and_services_are_in_the_egress_list():
+    listed = profiles.egress({"BIOCHEF_COORDINATOR_URL": "https://coordinator.test",
+                              "BIOCHEF_LS_LOGIN_ISSUER": "https://login.test/oidc/",
+                              "BIOCHEF_REMS_URL": "https://rems.test",
+                              "BIOCHEF_SDA_URL": "https://download.test"})
+    text = "\n".join(listed)
+    for host in ("https://coordinator.test", "https://login.test/oidc/", "https://rems.test",
+                 "https://download.test"):
+        assert host in text
+    assert "coordinator" not in "\n".join(profiles.egress({}))
+
+
 def test_importing_convert_does_not_print():
     """A module that writes to stdout when imported interleaves with whatever
     its importer was saying. The catalogue converter imports this."""

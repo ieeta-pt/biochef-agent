@@ -144,6 +144,44 @@ def test_an_acceptance_signed_by_someone_else_is_refused(node):
     assert accepted_by(engine, row, BRUNO) is None
 
 
+@pytest.mark.parametrize(("extra", "match"), [
+    ({"licenses": {f"node-{n:02}": [] for n in range(intake.MAX_NODES + 1)}}, "nodes"),
+    ({"sealed_tokens": {f"node-{n:02}": "sha256:x" for n in range(intake.MAX_NODES + 1)}},
+     "nodes"),
+    ({"licenses": {"n" * (intake.MAX_ID_CHARS + 1): []}}, "too long"),
+    ({"licenses": {"biodata-pt": list(range(intake.MAX_LICENSES + 1))}}, "licenses"),
+    ({"licenses": {"biodata-pt": "all"}}, "licenses"),
+    ({"licenses": ["biodata-pt"]}, "nodes")],
+    ids=["licenses for 65 nodes", "sealed tokens for 65 nodes", "a node too long",
+         "33 licenses", "licenses not a list", "not per node"])
+def test_an_acceptance_above_the_coordinators_limits_is_refused(node, extra, match):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError, match=match):
+        intake.receive_acceptance(session, acceptance(row, BRUNO, **extra))
+    assert accepted_by(engine, row, BRUNO) is None
+
+
+def test_an_acceptance_at_the_limits_is_stored(node):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    at_most = {f"node-{n:02}": [] for n in range(intake.MAX_NODES - 1)}
+    at_most["n" * intake.MAX_ID_CHARS] = list(range(intake.MAX_LICENSES))
+    with db.writing(engine) as session:
+        assert intake.receive_acceptance(session, acceptance(row, BRUNO, licenses=at_most))
+
+
+@pytest.mark.parametrize("member", ["", "m" * (intake.MAX_ID_CHARS + 1), 7])
+def test_an_acceptance_with_no_member_or_one_too_long_is_refused(node, member):
+    engine, node_keys = node
+    row = receive(engine, node_keys, ANA.sign(study(node_keys)))
+    document = raw(BRUNO.sign({"study_id": "st-01", "version": 1, "digest": row.digest,
+                               "member": member, "at": "2026-11-29T10:00:00Z"}))
+    with db.writing(engine) as session, pytest.raises(intake.IntakeError,
+                                                      match="member is missing or too long"):
+        intake.receive_acceptance(session, document)
+
+
 def test_an_acceptance_of_another_digest_is_refused(node):
     engine, node_keys = node
     row = receive(engine, node_keys, ANA.sign(study(node_keys)))
