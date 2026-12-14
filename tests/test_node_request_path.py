@@ -594,3 +594,56 @@ def test_a_member_runs_on_their_own_application_not_the_proposers(engine, data):
     step.tick(NOW)
     assert verdict(engine)[:2] == ("refused", "visa_missing")
     assert step.client.asked == ["at-SECRET"]       # the token passed; the application did not
+
+
+# Checks 1 to 9 come first, and nothing reaches out for a request they refuse
+
+
+@pytest.mark.parametrize("mode", ["request", "own"])
+@pytest.mark.parametrize(("fields", "code"), [
+    ({"node": "node-b"}, "wrong_node"),
+    ({"datasets": ("EGAD9",)}, "dataset_not_in_study"),
+    ({"not_after": NOW}, "expired"),
+])
+def test_a_request_refused_at_checks_1_to_9_never_opens_its_token(  # noqa: F811
+        engine, data, monkeypatch, mode, fields, code):
+    opened = []
+    monkeypatch.setattr(request_path, "open_request_token",
+                        lambda keys, request: opened.append(request.request_id))
+    deliver(engine, **fields)
+    step = path(engine, data, mode=mode)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", code)
+    assert opened == [] and step.client.asked == [] and step.started == []
+    assert step.vault is None or step.vault.asked == step.vault.exchanged == []
+    assert sealed_token_of(engine) is None
+
+
+def test_a_request_that_passes_checks_1_to_9_on_the_second_pass_waits(  # noqa: F811
+        engine, data, monkeypatch):
+    from node.verify import Outcome, Result
+    deliver(engine)
+    monkeypatch.setattr(request_path.checks, "before_check_10",
+                        lambda *args, **kwargs: (Result(Outcome.REFUSED), None))
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None)
+    assert sealed_token_of(engine) is not None
+
+
+def test_an_error_in_one_request_leaves_it_unchecked_and_the_others_go_on(  # noqa: F811
+        engine, data, monkeypatch):
+    deliver(engine)
+    deliver(engine, request_id="req_2")
+    step = path(engine, data)
+    subject = step._subject
+
+    def broken(request_id):
+        if request_id == "req_1":
+            raise TypeError("a row of the wrong shape")
+        return subject(request_id)
+
+    monkeypatch.setattr(step, "_subject", broken)
+    step.tick(NOW)
+    assert verdict(engine, "req_1") == (None, None, None)
+    assert verdict(engine, "req_2")[0] == "accepted"

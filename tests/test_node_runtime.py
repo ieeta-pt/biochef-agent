@@ -324,6 +324,19 @@ def test_an_intake_that_fails_does_not_end_the_tick(engine, monkeypatch, caplog)
     assert "the intake failed; the tick goes on" in caplog.text
 
 
+def test_request_checks_that_fail_do_not_end_the_tick(engine, monkeypatch, caplog):
+    class Broken:
+        def tick(self, now):
+            raise RuntimeError("not what the store holds")
+
+    made = worker(engine, requests=Broken())
+    clocks = []
+    monkeypatch.setattr(made, "_clocks", clocks.append)
+    made.tick(NOW)
+    assert clocks == [NOW], "the clean-up clock still runs"
+    assert "the request checks failed; the tick goes on" in caplog.text
+
+
 def test_cancelling_uses_the_existing_logic(monkeypatch):
     runs = RunStore()
     monkeypatch.setattr(main, "RUNS", runs)
