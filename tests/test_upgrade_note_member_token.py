@@ -35,4 +35,3 @@ def test_an_agent_that_is_not_a_node_starts_without_a_member_token_mode(tmp_path
     monkeypatch.delenv("BIOCHEF_EGRESS_MODE")
     with TestClient(main.app):
         pass
-
