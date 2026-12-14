@@ -204,10 +204,11 @@ def test_the_shape_check_runs_before_a_workspace_is_made():
     source = inspect.getsource(main.perform_run)
     stripped = "\n".join(line for line in source.splitlines()
                          if not line.strip().startswith("#"))
+    # new_workspace is make_workspace, recorded on a node (node/workspaces.py).
     assert ("read_workflow_document" in stripped
-            and "make_workspace" in stripped)
+            and "new_workspace" in stripped)
     assert stripped.index("read_workflow_document") \
-        < stripped.index("make_workspace"), (
+        < stripped.index("new_workspace"), (
         "the document is parsed after the workspace is created, so a malformed "
         "submission makes a directory first"
     )

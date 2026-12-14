@@ -273,6 +273,61 @@ def test_a_first_key_download_failure_is_throttled_then_retried(broker, monkeypa
     assert attempts == [0.0, 30.0]
 
 
+
+def test_a_lookup_while_a_failed_fetch_waits_says_what_the_fetch_said(broker, monkeypatch):
+    # Inside the refetch interval the keys are not asked for again. A lookup then
+    # still fails as the fetch did, so callers see an outage and not a bad token.
+    now = [0.0]
+    failure = OSError("provider unavailable")
+
+    def fetch(url):
+        raise failure
+
+    monkeypatch.setattr(passports.time, "monotonic", lambda: now[0])
+    keys = passports.KeySet("https://keys.test/jwks", fetch=fetch)
+    with pytest.raises(OSError):
+        keys.key_for(broker.kid)
+    now[0] = 10.0
+    with pytest.raises(passports.PassportError) as waiting:
+        keys.key_for(broker.kid)
+    assert waiting.value.__cause__ is failure
+
+
+def test_a_missing_key_after_a_good_fetch_is_not_an_outage(broker, monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(passports.time, "monotonic", lambda: now[0])
+    keys = passports.KeySet("https://keys.test/jwks", fetch=lambda url: broker.jwks())
+    keys.key_for(broker.kid)
+    now[0] = 10.0
+    with pytest.raises(passports.PassportError) as missing:
+        keys.key_for("not-there")
+    with pytest.raises(passports.PassportError) as again:
+        keys.key_for("not-there")
+    assert missing.value.__cause__ is None and again.value.__cause__ is None
+
+
+
+def test_a_good_fetch_ends_the_outage(broker, monkeypatch):
+    now = [0.0]
+    answers = [OSError("provider unavailable")]
+
+    def fetch(url):
+        if answers:
+            raise answers.pop()
+        return broker.jwks()
+
+    monkeypatch.setattr(passports.time, "monotonic", lambda: now[0])
+    keys = passports.KeySet("https://keys.test/jwks", fetch=fetch)
+    with pytest.raises(OSError):
+        keys.key_for(broker.kid)
+    now[0] = 30.0
+    keys.key_for(broker.kid)
+    now[0] = 40.0
+    with pytest.raises(passports.PassportError) as missing:
+        keys.key_for("not-there")
+    assert missing.value.__cause__ is None
+
+
 # --- visas -------------------------------------------------------------------
 
 def test_a_visa_from_a_trusted_issuer_is_accepted(controller):
@@ -1349,3 +1404,38 @@ def test_the_real_lsaai_issuer_is_accepted():
     provider = auth.PassportAuth(issuer=LSAAI, audience=AUDIENCE,
                                  keyset_factory=lambda url, issuer: None)
     assert provider.name == "passport"
+
+
+# --- the token's algorithm and the kind of key it names -----------------------
+
+def _naming_another_kind_of_key(signer):
+    """A token whose header asks for an EC algorithm and names an RSA key."""
+    import base64
+
+    def segment(data):
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).rstrip(b"=")
+
+    header = segment({"alg": "ES256", "typ": "JWT", "kid": signer.kid})
+    token = (header + b"." + segment(passport_claims()) + b"." + segment({})).decode()
+    assert jwt.get_unverified_header(token)["alg"] == "ES256"
+    return token
+
+
+def test_a_token_whose_algorithm_does_not_fit_its_key_is_refused(broker):
+    """PyJWT answers this one with a TypeError, which is not a PyJWTError."""
+    with pytest.raises(passports.PassportError):
+        passports.verify(_naming_another_kind_of_key(broker), keyset_for(broker),
+                         issuer=BROKER, audience=AUDIENCE)
+
+
+def test_such_a_token_is_a_refusal_at_the_provider_too(broker):
+    provider = auth.PassportAuth(issuer=BROKER, audience=AUDIENCE,
+                                 keyset_factory=lambda url, issuer: keyset_for(broker))
+    with pytest.raises(auth.Unauthenticated):
+        provider.authenticate(_Request(f"Bearer {_naming_another_kind_of_key(broker)}"))
+
+
+def test_another_algorithm_of_the_key_s_own_family_still_verifies(broker):
+    token = broker.sign(passport_claims(), alg="PS256")
+    claims = passports.verify(token, keyset_for(broker), issuer=BROKER, audience=AUDIENCE)
+    assert claims["sub"] == "user-1"

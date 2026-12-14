@@ -11,9 +11,15 @@ once with "database is locked" if another writer got there, without waiting for
 busy_timeout. An approval reads before it writes, so it would lose that race.
 
 foreign_keys, which SQLite leaves off on every new connection.
+
+A thread's open writes are known, through open_write. SQLite takes one writer,
+so a second write on the thread that holds the first would wait busy_timeout
+for itself and then fail. What can be reached from inside a write uses the
+write that is open instead.
 """
 
 import os
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -102,6 +108,39 @@ def reading(bind=None):
     return _session(bind or engine())
 
 
+@contextmanager
 def writing(bind=None):
     """A transaction that writes: commits at the end, rolls back on an exception."""
-    return _session((bind or engine()).execution_options(write=True))
+    bind = bind or engine()
+    with _session(bind.execution_options(write=True)) as session:
+        opened = _open_writes()
+        entry = (bind, session)
+        opened.append(entry)
+        try:
+            yield session
+        finally:
+            opened.remove(entry)
+
+
+def open_write(bind=None):
+    """The session of the write this thread has open on `bind`, or None.
+
+    `bind` is compared with what was given to `writing`, as the same object. A
+    read does not count, nor a write on another thread or another database.
+    """
+    bind = bind or _engines.get(url())
+    if bind is None:
+        return None
+    for opened, session in reversed(_open_writes()):
+        if opened is bind:
+            return session
+    return None
+
+
+_this_thread = threading.local()
+
+
+def _open_writes():
+    if not hasattr(_this_thread, "writes"):
+        _this_thread.writes = []
+    return _this_thread.writes

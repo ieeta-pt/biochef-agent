@@ -8,6 +8,7 @@ Times are offsets from the moment of seeding, so that the 24 hour views stay
 filled however long ago the database was made.
 """
 
+import hashlib
 from datetime import timedelta
 
 CARDIO = "cardio-pt"
@@ -72,7 +73,31 @@ UNVERIFIED = {
         "The keys listed are not the ones this LS Login sign in vouches for",
 }
 
-GWAS_STEPS = ("qc_samples", "qc_variants", "assoc", "summarise")
+# (id, tool, description, parameter values). A step's values come from here,
+# except that None takes the workflow's own, which is what tells its variants
+# apart.
+GWAS_STEPS = (
+    ("qc_samples", "plink2", "Removes samples with high missingness.",
+     {"mind": "0.05"}),
+    ("qc_variants", "bcftools", "Keeps variants above the MAF and HWE thresholds.",
+     None),
+    ("assoc", "regenie", "Association test against the phenotype.",
+     {"phenotype": "ldl"}),
+    ("summarise", "biochef-report", "Aggregate table and Manhattan plot.",
+     {"top": "100"}),
+)
+COHORT_STEPS = (
+    ("summarise", "biochef-report", "Aggregate table by group.", None),
+)
+
+TOOL_DIGESTS = {
+    "plink2": ("a1d9", "3e02"),
+    "bcftools": ("77c4", "b1aa"),
+    "regenie": ("c3b8", "5f61"),
+    "biochef-report": ("19fa", "d7c0"),
+}
+TOOL_CHANGES = {"gwas-140": {"bcftools": ("0e5f", "92dd")}}
+"""What differs from TOOL_DIGESTS: the one tool 1.4.0 changed."""
 
 # (key, study, version, name, workflow version, digest ends, parameter values,
 #  state, received). `key` is how the requests below refer to a workflow.
@@ -90,42 +115,56 @@ WORKFLOWS = (
 )
 
 # (id, study, version, workflow key, member, received, verdict, failed check,
-#  joined request, run). Mock 04 lists the first six, mock 02 adds the last two.
+#  repeats, run). Mock 04 lists the first five, mock 02 adds the others. Mock 04
+#  had a sixth row for a repeat; a repeat is the same request_id, so it is now the
+#  count on req_8f21 (section 6.3). req_7c04 is not in the mock: it is the run that
+#  waits for the agent's own review, which a node with no airlock shows (egress
+#  `manual`), as req_8f21 is the one that waits for the airlock. It is older than 24
+#  hours so that the Requests screen keeps the five rows of mock 04.
 REQUESTS = (
     ("req_8e90", SEPSIS, 1, "sepsis-cohort", "Marta Reis", hours(1), "accepted",
-     None, None, "run_8e90"),
+     None, 0, "run_8e90"),
     ("req_8f40", CARDIO, 2, "gwas-140", "Rui Matos", hours(2), "refused",
-     "workflow_not_approved", None, None),
+     "workflow_not_approved", 0, None),
     ("req_8f33", SEPSIS, 1, "sepsis-cohort", "Paulo Neves", hours(3), "refused",
-     "visa_missing", None, None),
-    ("req_8f22", CARDIO, 2, "gwas-maf01", "Rui Matos", hours(5), "joined", None,
-     "req_8f21", "run_8f21"),
+     "visa_missing", 0, None),
     ("req_8f21", CARDIO, 2, "gwas-maf01", "Rui Matos", hours(6), "accepted",
-     None, None, "run_8f21"),
+     None, 1, "run_8f21"),
     ("req_7c03", CARDIO, 2, "gwas-maf01", "Ana Costa", hours(20), "accepted",
-     None, None, "run_7c03"),
+     None, 0, "run_7c03"),
+    ("req_7c04", CARDIO, 2, "gwas-maf05", "Ana Costa", hours(30), "accepted",
+     None, 0, "run_7c04"),
     ("req_7b88", CARDIO, 2, "cohort", "Ana Costa", days(4), "accepted", None,
-     None, "run_7b88"),
+     0, "run_7b88"),
     ("req_7a10", CARDIO, 2, "gwas-maf01", "Rui Matos", days(5), "refused",
-     "expired", None, None),
+     "expired", 0, None),
 )
 
 STUDY_REQUEST_COUNTS = {CARDIO: 14, SEPSIS: 6}
 """The counts on mock 02. Older requests are generated up to these."""
 
 BINDINGS = (
-    (CARDIO_DATASET, "config", "cardio/2019_2024/", "config file"),
-    (SEPSIS_DATASET, "config", "sepsis/icu_v4/", "config file"),
-    (MICROBIOME_DATASET, "page", "micro/16s_2023/", "j.silva"),
+    (CARDIO_DATASET, "config", "cardio/2019_2024/", "config file",
+     f"https://dac.example.org/datasets/{CARDIO_DATASET}"),
+    (SEPSIS_DATASET, "config", "sepsis/icu_v4/", "config file",
+     f"https://dac.example.org/datasets/{SEPSIS_DATASET}"),
+    (MICROBIOME_DATASET, "page", "micro/16s_2023/", "j.silva", None),
 )
 
+def _listed_sha256(name):
+    """A stand-in for the digest a real listing records: there are no files."""
+    return hashlib.sha256(name.encode()).hexdigest()
+
+
 OUTPUT_FILES = (
-    {"file": "assoc_summary.tsv", "size": 412_000, "verdict": "pass",
+    {"file": "assoc_summary.tsv", "size": 412_000,
+     "sha256": _listed_sha256("assoc_summary.tsv"), "verdict": "pass",
      "reason": "aggregate, smallest cell 23"},
-    {"file": "manhattan.png", "size": 1_800_000, "verdict": "pass",
+    {"file": "manhattan.png", "size": 1_800_000,
+     "sha256": _listed_sha256("manhattan.png"), "verdict": "pass",
      "reason": "allowed type"},
-    {"file": "qc_log.txt", "size": 96_000, "verdict": "held_back",
-     "reason": "type not allowed by the study"},
+    {"file": "qc_log.txt", "size": 96_000, "sha256": _listed_sha256("qc_log.txt"),
+     "verdict": "held_back", "reason": "type not allowed by the study"},
 )
 
 # Step durations of run_8f21, in minutes.
