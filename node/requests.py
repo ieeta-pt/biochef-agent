@@ -1,7 +1,10 @@
 """A request's life on this node: received, checked, recorded (section 6.3)."""
 
+import base64
+import binascii
 import json
 import os
+import re
 from urllib.parse import unquote
 
 import audit
@@ -13,6 +16,13 @@ from store.states import Action, RefusalCode, SubjectType, Verdict
 
 AGENT_USER = "agent"
 """Who a refusal is recorded under: the checks made it, not a person."""
+
+TOKEN_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+"""A request's token_digest: the SHA-256 of the sealed token's ciphertext bytes."""
+
+SEALED_ENC = "age-x25519"
+MAX_SEALED_TOKEN_CHARS = 16_384
+"""The coordinator's limit on a sealed token's base64 ciphertext (biochef-coordinator)."""
 
 EVENT_CHECKED = "node.request.checked"
 EVENT_HELD = "node.request.held"
@@ -131,20 +141,56 @@ def _fields(raw):
             "workflow_digest": job["workflow_digest"], "member": job["member"],
             "node": job["node"], "datasets": job["datasets"],
             "not_after": checks.parse_time(job["not_after"]),
-            "payload_digest": job["payload_digest"]}
+            "payload_digest": job["payload_digest"],
+            # Signed by the member: which sealed token is theirs (SPEC 6.8). None on
+            # a request for a node that takes no token.
+            "token_digest": job.get("token_digest")}
     except (ValueError, KeyError, TypeError, AttributeError) as failure:
         raise RequestError(f"not a signed request: {type(failure).__name__}") from None
     if not isinstance(fields["request_id"], str) or not fields["request_id"]:
         raise RequestError("not a signed request: no request_id")
+    digest = fields["token_digest"]
+    if digest is not None and not (isinstance(digest, str) and TOKEN_DIGEST.fullmatch(digest)):
+        raise RequestError("not a signed request: token_digest is not a sha256 digest")
     return fields
 
 
-def receive(session, raw, now=None):
-    """Keep a signed request as received, before any check."""
-    return repo.add_request(session, **_fields(raw), raw=raw, now=now)
+def split(document):
+    """(raw, sealed) of a request as the coordinator relays it.
+
+    `raw` is the signed request ({job_request, signature, payload}) as RFC 8785
+    bytes, the form its signature covers; `sealed` is the age ciphertext of the
+    member's access token beside it, for this node only, or None. The sealed token
+    is not signed: the request's token_digest names it, and check 10 compares them.
+    """
+    if not isinstance(document, dict):
+        raise RequestError("not a signed request: not an object")
+    beside = document.get("sealed_token")
+    signed = {key: value for key, value in document.items() if key != "sealed_token"}
+    try:
+        raw = decisions.canonical(signed)
+    except decisions.DecisionError:
+        raise RequestError("not a signed request: not canonical JSON") from None
+    if beside is None:
+        return raw, None
+    if not isinstance(beside, dict) or beside.get("enc") != SEALED_ENC:
+        raise RequestError(f"the sealed token is not {SEALED_ENC}")
+    text = beside.get("ciphertext")
+    if not isinstance(text, str) or not text or len(text) > MAX_SEALED_TOKEN_CHARS:
+        raise RequestError("the sealed token's ciphertext is missing or too long")
+    try:
+        return raw, base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        raise RequestError("the sealed token is not base64") from None
 
 
-def deliver(session, keys, raw, *, node, visas, now=None):
+def receive(session, raw, now=None, *, sealed_token=None):
+    """Keep a signed request as received, before any check, with its sealed token."""
+    return repo.add_request(session, **_fields(raw), raw=raw, sealed_token=sealed_token,
+                            now=now)
+
+
+def deliver(session, keys, raw, *, node, visas, sealed_token=None, now=None):
     """Everything one delivery from the coordinator gets. Returns the Result.
 
     A new request_id is received and checked. One already here is a repeat: its
@@ -158,14 +204,14 @@ def deliver(session, keys, raw, *, node, visas, now=None):
         # unchecked, and is checked on the first delivery after a current list.
         decisions.require_a_trail()
         if seen is None:
-            receive(session, raw, now=now)
+            receive(session, raw, now=now, sealed_token=sealed_token)
         audit.record(EVENT_HELD, request_id=fields["request_id"],
                      study_id=fields["study_id"],
                      study_version=fields["study_version"],
                      member=fields["member"], reason="site list expired")
         return checks.Result(Outcome.HELD)
     if seen is None:
-        receive(session, raw, now=now)
+        receive(session, raw, now=now, sealed_token=sealed_token)
         return check(session, keys, fields["request_id"], node=node, visas=visas,
                      now=now)
     if seen.verdict is None:
