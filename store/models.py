@@ -383,6 +383,10 @@ class NodeStatus(SQLModel, table=True):
     network_checked_at: Optional[datetime] = _moment(nullable=True)
     network_check_ok: Optional[bool] = None
     network_check_detail: Optional[str] = None
+    # In `own`, the code of LS Login's refusal of the node's own client, or None
+    # once it took it again (node/request_path.py).
+    lslogin_client_refused: Optional[str] = None
+    lslogin_client_at: Optional[datetime] = _moment(nullable=True)
 
 
 IMMUTABLE = {
