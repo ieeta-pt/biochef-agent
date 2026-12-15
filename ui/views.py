@@ -10,7 +10,7 @@ import os
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
-from node import egress, review
+from node import egress, membership, review
 from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
@@ -171,8 +171,10 @@ def _members(session, version, approved):
         accepted = repo.acceptance_of(session, version.id, member)
         error = key.identity_error if key else "No keys were received."
         rows.append({
+            "member": member,
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
+            "new_keys": False,
             "runs_jobs": runs,
             "verified": not runs or bool(key and key.identity_verified),
             "error": error,
@@ -252,6 +254,42 @@ def _approval_blockers(session, version, approved_row, failed, settings=None):
     return blockers
 
 
+KEYS_STOPPED = ("The keys this version takes out stopped signing when it arrived, and "
+                "no result is sealed to them. Refusing this version does not bring "
+                "them back.")
+KEYS_WAIT = ("This version is signed with a key this node has not approved for the "
+             "proposer. It takes no keys out until it is approved.")
+
+
+def _replaced_keys(session, version, approved):
+    """The members both versions list whose signing or result key changed."""
+    before = {row.member: row for row in repo.member_keys(session, approved.id)}
+    return {row.member for row in repo.member_keys(session, version.id)
+            if row.member in before
+            and not membership.lists(session, version, row.member,
+                                     before[row.member].signing_key,
+                                     before[row.member].result_key)}
+
+
+def _proposer_note(session, version, approved):
+    """What changed about who proposes, against the approved version, or None."""
+    now = next((row for row in repo.member_keys(session, version.id)
+                if row.member == version.proposer), None)
+    then = next((row for row in repo.member_keys(session, approved.id)
+                 if row.member == approved.proposer), None)
+    if version.proposer == approved.proposer and now is not None and then is not None:
+        if membership.same_signing_key(now.signing_key, then.signing_key):
+            return None
+        if now.ls_aai_id == then.ls_aai_id:
+            return ("warn", f"The proposer signs with new keys. Same LS Login identity "
+                            f"as the proposer of v{approved.version}.")
+    labels, _ = _labels(session, version)
+    old_labels, _ = _labels(session, approved)
+    return ("bad", f"Another person proposes this version: "
+                   f"{labels.get(version.proposer, UNKNOWN_MEMBER)}. v{approved.version} "
+                   f"was proposed by {old_labels.get(approved.proposer, UNKNOWN_MEMBER)}.")
+
+
 def study_detail(session, version, settings, policy):
     approved = None
     pending = version.state == VersionState.PENDING.value
@@ -261,6 +299,15 @@ def study_detail(session, version, settings, policy):
     members, removed = _members(session, version, approved)
     failed = [row for row in members if not row["verified"]]
     labels, _ = _labels(session, version)
+    keys_note = proposer_note = None
+    if approved is not None:
+        replaced = _replaced_keys(session, version, approved)
+        for row in members:
+            row["new_keys"] = row["member"] in replaced
+        if removed or replaced:
+            keys_note = (KEYS_STOPPED if membership.counts(session, version, approved)
+                         else KEYS_WAIT)
+        proposer_note = _proposer_note(session, version, approved)
 
     compared = None
     if approved is not None:
@@ -287,6 +334,7 @@ def study_detail(session, version, settings, policy):
         "title": version_title(session, version), "compared": compared,
         "proposer": labels.get(version.proposer, UNKNOWN_MEMBER),
         "members": members, "removed": removed, "failed": failed,
+        "keys_note": keys_note, "proposer_note": proposer_note,
         "datasets": _datasets(session, version),
         "nodes": _nodes(session, version, settings),
         "recipients": RECIPIENT_LABELS[version.result_recipients],
@@ -447,6 +495,15 @@ def study_page(session, study_id, settings, tab):
     listed = [entry["member"] for entry in main.members]
     verified = all(keys.get(member) is not None and keys[member].identity_verified
                    for member in listed)
+    # Who a newer version that counts no longer lists, as check 1 sees it.
+    stopped = {}
+    if main.state == VersionState.APPROVED.value:
+        deciding = membership.deciding_version(session, study_id)
+        if deciding is not None and deciding.id != main.id:
+            stopped = {member: {"version": deciding.version,
+                                "href": f"/ui/inbox/study/{deciding.id}"}
+                       for member, key in keys.items()
+                       if not membership.lists(session, deciding, member, key.signing_key)}
     return {
         "study_id": study_id, "version_id": main.id,
         "title": version_title(session, main), "subtitle": subtitle,
@@ -456,7 +513,8 @@ def study_page(session, study_id, settings, tab):
         "request_count": repo.count_requests_of_study(session, study_id),
         "status": status_of(session, SubjectType.STUDY_VERSION, main),
         "members": [{"label": labels[member],
-                     "proposer": member == main.proposer} for member in listed],
+                     "proposer": member == main.proposer,
+                     "stopped": stopped.get(member)} for member in listed],
         "verified": verified, "datasets": _datasets(session, main),
         "recipients": RECIPIENT_LABELS[main.result_recipients],
         "required_visa": settings.required_visa,
@@ -732,7 +790,7 @@ def _egress_decision(session, run_id):
     return about[0] if about else None
 
 
-def run_page(session, run, tab, settings, log="run"):
+def run_page(session, run, tab, settings, log="run", events=()):
     request = (repo.get_request(session, run.request_id)
                if run.request_id else None)
     study = workflow = member = None
@@ -757,6 +815,11 @@ def run_page(session, run, tab, settings, log="run"):
         result = repo.last_message_of(session, run.run_id, MessageKind.RELEASED_RESULT)
     can_undo = bool(decision and not repo.has_left(decision)
                     and run.egress_state in ("released", "withheld"))
+    # Read from the audit trail, as the Node screen reads it.
+    not_sealed = any(event.get("event") == egress.EVENT_NOT_SEALED
+                     and event.get("run_id") == run.run_id for event in events)
+    keys_gone = (request is not None and result is None
+                 and not membership.keys_still_listed(session, request))
     return {
         "id": run.run_id, "tab": tab, "log": log,
         "request_id": run.request_id, "study": study, "workflow": workflow,
@@ -783,6 +846,7 @@ def run_page(session, run, tab, settings, log="run"):
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
                               else None, "given_up": _given_up(notice)},
         "given_up": _given_up(result), "sealed": result is not None,
+        "not_sealed": not_sealed, "keys_gone": keys_gone,
         "review_open": (run.egress_state == "awaiting_review"
                         and settings.egress_mode == "manual"),
         "decision": decision and {

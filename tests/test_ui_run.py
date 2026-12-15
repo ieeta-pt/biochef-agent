@@ -7,7 +7,8 @@ import pytest
 import audit
 from store import db, repo, seed
 from store.fixtures import mock
-from store.states import EgressState, MessageKind, SubjectType
+from node import egress
+from store.states import EgressState, MessageKind, SubjectType, Verdict
 from tests.store_support import NOW, fresh_database
 from tests.ui_support import KEYS, client_for, dev_settings
 
@@ -397,3 +398,58 @@ def test_a_notice_given_up_says_so(engine):
     given_up(engine, "result_409", kind=MessageKind.WITHHELD_RESULT)
     text = web(engine, "manual").get("/ui/runs/run_8e90").text
     assert "Notice not delivered: the coordinator holds other bytes for this result" in text
+
+
+# A member a newer version took out (#174)
+
+
+def paulos_run(engine):
+    """A run of Paulo Neves under SEPSIS v1, waiting for review, and a v2 by the
+    same proposer with the same key that leaves Paulo out."""
+    from datetime import timedelta
+    with db.writing(engine) as session:
+        v1 = repo.study_version_named(session, mock.SEPSIS, 1)
+        repo.add_request(session, request_id="req_pn", study_id=mock.SEPSIS,
+                         study_version=1, study_digest=v1.digest,
+                         workflow_digest="sha256:w", member="m-05", node=mock.NODE,
+                         datasets=[], not_after=NOW + timedelta(days=1),
+                         payload_digest="sha256:pn", raw=b"{}", now=NOW)
+        repo.set_verdict(session, "req_pn", Verdict.ACCEPTED, run_id="run_pn")
+        repo.save_run(session, "run_pn", state="COMPLETE", request_id="req_pn")
+        proposer = next(row for row in repo.member_keys(session, v1.id)
+                        if row.member == v1.proposer)
+        v2 = repo.add_study_version(
+            session, study_id=mock.SEPSIS, version=2, digest="sha256:sepsis-2",
+            raw=b'{"v":2}', goal=v1.goal, proposer=v1.proposer,
+            members=[{"member": v1.proposer}], nodes=[], datasets=list(v1.datasets),
+            output_rules=v1.output_rules, now=NOW)
+        repo.add_member_key(session, study_version_id=v2.id, member=v1.proposer,
+                            ls_aai_id=proposer.ls_aai_id, signing_key=proposer.signing_key,
+                            result_key=proposer.result_key, binding_token="t")
+    to_review(engine, "run_pn")
+
+
+def test_a_result_withheld_from_a_member_taken_out_says_why(engine):
+    paulos_run(engine)
+    with db.writing(engine) as session:
+        repo.set_egress_state(session, "run_pn", EgressState.RELEASED)
+        egress.seal_released(session, KEYS, lambda run_id: object(), node=mock.NODE,
+                             keep_seconds=60)
+    text = web(engine, "manual").get("/ui/runs/run_pn").text
+    assert "Withheld: the member's keys are no longer in the study." in text
+
+
+def test_a_release_for_a_member_taken_out_warns_first(engine):
+    paulos_run(engine)
+    text = web(engine, "manual").get("/ui/runs/run_pn").text
+    warning = "The requester's keys are no longer in the study."
+    assert warning in text and "A release sends a notice with no files." in text
+    assert text.index(warning) < text.index("Release ")
+
+
+def test_a_release_for_a_member_who_stays_has_no_warning(engine):
+    paulos_run(engine)
+    to_review(engine, "run_8e90")
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "The requester's keys are no longer in the study." not in text
+    assert "Release " in text

@@ -4,6 +4,7 @@ import os
 
 from typing import Optional
 
+import audit
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
 
@@ -21,9 +22,10 @@ TABS = ("egress", "logs", "manifest")
 def _detail(request, run_id, tab="egress", log="run"):
     if tab not in TABS:
         raise HTTPException(status_code=404)
+    events = audit.read()
     with db.reading(bind_of(request)) as session:
         run = repo.get_run(session, run_id)
-        detail = run_page(session, run, tab, request.app.state.settings, log)
+        detail = run_page(session, run, tab, request.app.state.settings, log, events)
         detail["manifest"] = _manifest_text(run.manifest_path)
     return detail
 

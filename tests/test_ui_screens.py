@@ -767,3 +767,96 @@ def test_every_page_of_the_seed_loads_only_from_the_agent(client, engine, pendin
 def test_the_study_page_names_the_result_recipients(client):
     text = client.get(f"/ui/studies/{mock.MICROBIOME}").text
     assert "Result recipients" in text and "Submitter only" in text
+
+
+# What a newer version takes out (#174)
+
+
+KEY = {name: {"kty": "EC", "crv": "P-256", "x": name, "y": name}
+       for name in ("p", "a", "b", "p2", "b2")}
+NAMES = {"p": "Pia Prop", "a": "Abel Alves", "b": "Bea Borges", "q": "Quim Outro"}
+EVERYONE = {"p": ("p", "age1p"), "a": ("a", "age1a"), "b": ("b", "age1b")}
+WITHOUT_B = {"p": ("p", "age1p"), "a": ("a", "age1a")}
+
+
+def keyed_version(engine, number, listed, state="pending", proposer="p", ls=None):
+    """A version of keys-st: {member: (signing key name, result key)}, all verified."""
+    ls = ls or {}
+    with db.writing(engine) as session:
+        row = repo.add_study_version(
+            session, study_id="keys-st", version=number, digest=f"sha256:keys-{number}",
+            raw=f'{{"v":{number}}}'.encode(), goal="Keys study", proposer=proposer,
+            members=[{"member": member} for member in listed], nodes=[], datasets=[],
+            output_rules=mock.RULES_V2, now=repo.utcnow())
+        for member, (key, result_key) in listed.items():
+            identity = ls.get(member, f"{member}@ls.test")
+            repo.add_member_key(session, study_version_id=row.id, member=member,
+                                ls_aai_id=identity, signing_key=KEY[key],
+                                result_key=result_key, binding_token="t")
+            session.flush()
+            repo.mark_identity_verified(session, row.id, member,
+                                        {"sub": identity, "name": NAMES[member]})
+        if state == "approved":
+            repo.approve_study_version(session, row.id, now=repo.utcnow())
+        return row.id
+
+
+def pending_detail(client, engine, listed, **options):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    return client.get(f"/ui/inbox/study/{keyed_version(engine, 2, listed, **options)}").text
+
+
+def test_a_version_that_counts_says_the_keys_it_takes_out_stopped(client, engine):
+    text = pending_detail(client, engine, WITHOUT_B)
+    assert "stopped signing when it arrived" in text
+    assert "Refusing this version does not bring them back." in text
+    assert "−</span>Bea Borges · removed" in text
+
+
+def test_a_version_that_does_not_count_says_it_takes_nobody_out_yet(client, engine):
+    text = pending_detail(client, engine, {"p": ("p2", "age1p"), "a": ("a", "age1a")})
+    assert "signed with a key this node has not approved for the proposer" in text
+    assert "stopped signing" not in text
+
+
+def test_a_version_that_takes_nothing_out_says_nothing_about_keys(client, engine):
+    text = pending_detail(client, engine, EVERYONE)
+    assert "stopped signing" not in text
+    assert "has not approved for the proposer" not in text
+
+
+def test_a_member_with_replaced_keys_is_marked(client, engine):
+    text = pending_detail(client, engine, {**WITHOUT_B, "b": ("b2", "age1b")})
+    assert 'Bea Borges · <span class="text-warn">new keys</span>' in text
+    assert text.count("new keys") == 1
+
+
+def test_a_proposer_with_new_keys_and_the_same_identity_is_pointed_out(client, engine):
+    text = pending_detail(client, engine, {**EVERYONE, "p": ("p2", "age1p")})
+    assert ("The proposer signs with new keys. Same LS Login identity as the proposer "
+            "of v1.") in text
+
+
+def test_another_proposer_is_an_alert_that_does_not_block_approval(client, engine):
+    text = pending_detail(client, engine, {**EVERYONE, "q": ("p2", "age1q")},
+                          proposer="q")
+    assert ("Another person proposes this version: Quim Outro. v1 was proposed by "
+            "Pia Prop.") in text
+    buttons = re.findall(r"<button[^>]*>[^<]*sign</button>", text, re.S)
+    approve = next(row for row in buttons if "Approve" in row)
+    assert "disabled" not in approve and "hx-post" in approve
+
+
+def test_an_approved_study_shows_who_can_no_longer_sign(client, engine):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    newer = keyed_version(engine, 2, WITHOUT_B)
+    text = client.get("/ui/studies/keys-st").text
+    assert (f'Bea Borges <span class="text-bad">can no longer sign, taken out by '
+            f'<a href="/ui/inbox/study/{newer}">v2</a></span>') in text
+    assert text.count("can no longer sign") == 1
+
+
+def test_a_newer_version_that_does_not_count_marks_nobody(client, engine):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    keyed_version(engine, 2, {"p": ("p2", "age1p"), "a": ("a", "age1a")})
+    assert "can no longer sign" not in client.get("/ui/studies/keys-st").text

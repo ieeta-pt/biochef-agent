@@ -24,6 +24,15 @@ def _proposer_key(session, version):
                  if row.member == version.proposer), None)
 
 
+def counts(session, version, approved):
+    """Whether `version`, newer than the approved one, can decide who is in the
+    study: the same proposer, listing the same signing key for them."""
+    return (version.version > approved.version
+            and version.proposer == approved.proposer
+            and same_signing_key(_proposer_key(session, version),
+                                 _proposer_key(session, approved)))
+
+
 def deciding_version(session, study_id):
     """The version that decides who is in the study, or None with no approved one.
 
@@ -33,12 +42,10 @@ def deciding_version(session, study_id):
     approved = repo.approved_version(session, study_id)
     if approved is None:
         return None
-    key = _proposer_key(session, approved)
     for version in repo.study_versions(session, study_id):
         if version.version <= approved.version:
             break
-        if (version.proposer == approved.proposer
-                and same_signing_key(_proposer_key(session, version), key)):
+        if counts(session, version, approved):
             return version
     return approved
 
@@ -51,3 +58,17 @@ def lists(session, version, member, signing_key, result_key=None):
     if row is None or not same_signing_key(row.signing_key, signing_key):
         return False
     return result_key is None or row.result_key == result_key
+
+
+def keys_still_listed(session, request):
+    """Whether the version that decides who is in the study still lists the member
+    of `request` with the signing key and the result key of the version it named.
+    What sealing and posting check, and what the Run screen warns about."""
+    deciding = deciding_version(session, request.study_id)
+    named = repo.study_version_named(session, request.study_id, request.study_version)
+    if deciding is None or (named is not None and deciding.id == named.id):
+        return True
+    key = next((row for row in repo.member_keys(session, named.id)
+                if row.member == request.member), None) if named is not None else None
+    return key is not None and lists(session, deciding, request.member,
+                                     key.signing_key, key.result_key)

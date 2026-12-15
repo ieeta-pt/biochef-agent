@@ -35,6 +35,7 @@
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">3 · Encrypt and sign</span>
       <span>{% if detail.egress_state in ('sent', 'undelivered') %}For {{ detail.member }}, signed with the node key{% elif detail.egress_state == 'released' and detail.sealed %}For {{ detail.member }}, signed with the node key, waiting to be sent{% elif detail.egress_state == 'released' %}Waiting to be encrypted for {{ detail.member }}{% elif detail.notice %}Nothing to encrypt. A notice that the result was withheld is signed with the node key{% else %}Not yet{% endif %}</span>
+      {% if detail.not_sealed %}<span class="text-warn">Withheld: the member's keys are no longer in the study.</span>{% endif %}
     </div>
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">4 · Sent to coordinator</span>
@@ -59,6 +60,9 @@
   </section>
   {% if detail.review_open %}
   <section aria-label="Review" class="card flex flex-wrap items-center gap-3 px-6 py-4">
+    {% if detail.keys_gone %}
+    <div class="flex w-full flex-col gap-2 rounded-control bg-warn-soft px-4 py-3.5 text-sm text-warn">The requester's keys are no longer in the study. A release sends a notice with no files.</div>
+    {% endif %}
     {% if detail.unverified %}
     <div id="release-fields" class="flex w-full flex-col gap-2 rounded-control bg-warn-soft px-4 py-3.5">
       <label class="flex min-h-11 items-center gap-2.5 text-sm"><input type="checkbox" name="confirm_unverified" class="size-5"> I have checked {{ detail.unverified | join(' and ') }} myself. The signed release will say they were not verified by the agent.</label>
