@@ -803,9 +803,19 @@ def add_message(session, run_id, kind, document, now=None, *, ciphertext=None):
 
 
 def message_of(session, run_id, kind):
+    """The run's message of this kind that is not given up, or None."""
     return session.exec(select(OutgoingMessage).where(
         OutgoingMessage.run_id == run_id,
-        OutgoingMessage.kind == MessageKind(kind).value)).first()
+        OutgoingMessage.kind == MessageKind(kind).value,
+        OutgoingMessage.abandoned_at.is_(None))).first()
+
+
+def last_message_of(session, run_id, kind):
+    """The run's newest message of this kind, given up or not, or None."""
+    return session.exec(select(OutgoingMessage).where(
+        OutgoingMessage.run_id == run_id,
+        OutgoingMessage.kind == MessageKind(kind).value)
+        .order_by(OutgoingMessage.id.desc())).first()
 
 
 def unsent_messages(session):
@@ -1255,9 +1265,10 @@ def mark_task_ended(session, task_id, attempt, state, seq):
 
 def _withheld_notice_done(session, run_id):
     """Whether a withheld result's notice has left, or was given up."""
-    message = message_of(session, run_id, MessageKind.WITHHELD_RESULT)
-    return message is not None and (message.sent_at is not None
-                                    or message.abandoned_at is not None)
+    live = message_of(session, run_id, MessageKind.WITHHELD_RESULT)
+    if live is not None:
+        return live.sent_at is not None
+    return last_message_of(session, run_id, MessageKind.WITHHELD_RESULT) is not None
 
 
 def task_state(session, task, *, held=False):

@@ -13,7 +13,7 @@ to do about them is in `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_RUN_ROOT`.** A node, which is an agent with `BIOCHEF_EGRESS_MODE` set, and its TES listener refuse to start unless `BIOCHEF_RUN_ROOT` is a directory that exists. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
-- **A node checks its database at start.** A node's API process refuses to start against a database that is not at the latest migration, as the page and the TES listener already do, and says to run `python -m store migrate`. This update brings migrations 0009 to 0014: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013) and results waiting to be posted (0014). See `UPGRADING.md`.
+- **A node checks its database at start.** A node's API process refuses to start against a database that is not at the latest migration, as the page and the TES listener already do, and says to run `python -m store migrate`. This update brings migrations 0009 to 0015: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014) and the message of each attempt of a result, kept when the attempt is lost (0015). See `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_MEMBER_TOKEN`.** A node refuses to start unless `BIOCHEF_MEMBER_TOKEN` is `none`, `request` or `own`, which says whether the node needs a member's LS Login token to read its data. It has no default. `none` needs `BIOCHEF_REMS_URL`, `request` and `own` need `BIOCHEF_LS_LOGIN_ISSUER`, and `own` needs the node's own LS Login client. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
@@ -30,3 +30,5 @@ to do about them is in `UPGRADING.md`.
 ### Fixed
 
 - **An accepted request whose run did not start no longer stays queued.** If the process stopped between the verdict and the start, or the start failed, the next tick ends the request as a run with `SYSTEM_ERROR`, so the coordinator hears `failed` with `system_error` and the member can send a new request (`node.request.run_not_started`).
+
+- **A released result survives a lost attempt.** When the coordinator let go of the attempt a result was sealed for, by a lease it no longer held or a 404 on the post, the result ended `undelivered`; it now waits for the next attempt of the same request and is sealed for it, and only a cancel or no new attempt within the retention time ends it undelivered.

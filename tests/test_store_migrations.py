@@ -8,11 +8,13 @@ import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import inspect
+from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel
 
-from tests.store_support import REPO_ROOT, fresh_database
+from tests.store_support import NOW, REPO_ROOT, fresh_database
 
-from store import db, migrate
+from store import db, migrate, repo
+from store.states import MessageKind
 
 TABLES = {"study", "study_version", "member_key", "workflow_version", "decision",
           "request", "run_summary", "dataset_binding", "federation_list",
@@ -52,6 +54,24 @@ def test_the_partial_index_survives_migration(tmp_path):
             "SELECT sql FROM sqlite_master WHERE name = 'one_approved_version'"
         ).scalar()
     assert "UNIQUE" in sql and "state = 'approved'" in sql
+
+
+def test_a_run_keeps_one_live_message_of_a_kind_beside_those_given_up(tmp_path):
+    """The message of each attempt is kept (0015), and still one that is not given up."""
+    _, engine = fresh_database(tmp_path)
+    with engine.connect() as connection:
+        sql = connection.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE name = 'one_live_message_per_kind'"
+        ).scalar()
+    assert "UNIQUE" in sql and "abandoned_at IS NULL" in sql
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_1", state="COMPLETE")
+        first = repo.add_message(session, "run_1", MessageKind.RELEASED_RESULT, b"{}", NOW)
+        repo.abandon_message(session, first.id, "task_lease_not_valid", NOW)
+        repo.add_message(session, "run_1", MessageKind.RELEASED_RESULT, b"{}", NOW)
+    with pytest.raises(IntegrityError):
+        with db.writing(engine) as session:
+            repo.add_message(session, "run_1", MessageKind.RELEASED_RESULT, b"{}", NOW)
 
 
 def test_the_command_line_migrates_the_configured_database(tmp_path):
