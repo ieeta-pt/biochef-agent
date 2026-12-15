@@ -743,7 +743,10 @@ the existing behaviour and stays the default.
 
 ```json
 {"schema":"biochef.audit-event.v1","event":"run.state","at":"2026-08-28T10:11:12+00:00","authenticated_by":"bearer","caller":null,"error":null,"run_id":"9f3c…","state":"COMPLETE"}
+{"schema":"biochef.audit-event.v1","event":"run.state","at":"2026-12-15T09:30:00+00:00","attempt":1,"authenticated_by":"node","caller":null,"error":null,"request_id":"req_8f21","run_id":"4b7e…","state":"RUNNING","task_id":"t-1"}
 ```
+
+The run of a request also carries `request_id` in every one of its `run.state` events and, when the request came from the coordinator, the `task_id` and `attempt` of the attempt that brought it when the run started.
 
 The record is written at the single point where a run's state changes, not at
 each call site, because a hook per call site is one a new transition forgets —

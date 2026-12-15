@@ -344,9 +344,15 @@ class RequestPath:
             return
         workflow = result.payload["workflow"]
         source = RequestInputs(self.sda, self._staging_token(version.id, key.member, token))
+        # The task that brought the request, for the run's audit events. A request
+        # delivered by file has none.
+        with db.reading(self.bind) as session:
+            task = repo.task_for_request(session, request_id)
         try:
             run_id = self.start(request_id, workflow, inputs.matched,
-                                {RequestInputs.name: source})
+                                {RequestInputs.name: source},
+                                task_id=task.task_id if task else None,
+                                attempt=task.attempt if task else None)
         except Exception:                            # noqa: BLE001
             logger.exception("request %s was accepted but its run did not start", request_id)
             return

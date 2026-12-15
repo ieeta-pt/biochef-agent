@@ -102,8 +102,9 @@ def path(engine, data, *, mode="request", vault=None, visas=None, rems=None,  # 
          client=None):
     started = []
 
-    def start(request_id, workflow, inputs, sources):
+    def start(request_id, workflow, inputs, sources, **task):
         started.append((request_id, workflow, inputs, sources))
+        made.task_given.append(task)
         return "run-1"
 
     if mode == "none":
@@ -116,6 +117,7 @@ def path(engine, data, *, mode="request", vault=None, visas=None, rems=None,  # 
                        visa_check=None if mode == "none" else REQUIRED, start=start,
                        local_root=data)
     made.started = started
+    made.task_given = []
     return made
 
 
@@ -701,3 +703,79 @@ def test_nothing_is_shown_before_ls_login_answers_the_node_client(engine, data):
     path(engine, data, mode="own").tick(NOW)
     with db.reading(engine) as session:
         assert repo.node_status(session) is None
+
+
+# The audit events of a request's run name the request and the task (#167)
+
+
+def run_events(trail, run_id):
+    import json
+    return [event for event in map(json.loads, trail.read_text().splitlines())
+            if event["event"] == "run.state" and event["run_id"] == run_id]
+
+
+def started_for_real(engine, data, monkeypatch):  # noqa: F811
+    """A request path whose start is main.start_request_run, with a run that moves
+    to RUNNING and goes no further."""
+    import asyncio
+
+    import main
+    from runs import RunState
+
+    async def execute(run_id, workflow, inputs, sources=None):
+        main.RUNS.advance(run_id, RunState.INITIALIZING)
+        main.RUNS.advance(run_id, RunState.RUNNING)
+
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(main, "_execute", execute)
+    monkeypatch.setattr(main, "API_LOOP", loop)
+    step = path(engine, data)
+    step.start = main.start_request_run
+    return step, loop
+
+
+def tick_and_run(step, loop):
+    import asyncio
+    try:
+        step.tick(NOW)
+        loop.run_until_complete(asyncio.sleep(0.05))
+    finally:
+        loop.close()
+
+
+def test_a_run_a_task_brought_names_the_request_task_and_attempt(  # noqa: F811
+        engine, data, monkeypatch, tmp_path):
+    deliver(engine)
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="t-1", attempt=1, lease_id="l-1",
+                      request_id="req_1", now=NOW)
+    step, loop = started_for_real(engine, data, monkeypatch)
+    tick_and_run(step, loop)
+    accepted, _, run_id = verdict(engine)
+    assert accepted == "accepted" and run_id is not None
+    events = run_events(tmp_path / "audit.jsonl", run_id)
+    assert [event["state"] for event in events] == ["QUEUED", "INITIALIZING", "RUNNING"]
+    assert all((event["request_id"], event["task_id"], event["attempt"]) == ("req_1", "t-1", 1)
+               for event in events)
+
+
+def test_a_run_of_a_request_delivered_by_file_names_the_request_alone(  # noqa: F811
+        engine, data, monkeypatch, tmp_path):
+    deliver(engine)
+    step, loop = started_for_real(engine, data, monkeypatch)
+    tick_and_run(step, loop)
+    run_id = verdict(engine)[2]
+    events = run_events(tmp_path / "audit.jsonl", run_id)
+    assert [event["state"] for event in events] == ["QUEUED", "INITIALIZING", "RUNNING"]
+    assert all(event["request_id"] == "req_1" for event in events)
+    assert not any("task_id" in event or "attempt" in event for event in events)
+
+
+def test_the_stub_start_is_given_the_task_that_brought_the_request(engine, data):  # noqa: F811
+    deliver(engine)
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="t-1", attempt=2, lease_id="l-1",
+                      request_id="req_1", now=NOW)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert step.task_given == [{"task_id": "t-1", "attempt": 2}]
