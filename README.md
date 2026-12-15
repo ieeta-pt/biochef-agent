@@ -16,15 +16,18 @@ description the editor produces, fetches the tools from the registry, generates
 a [Snakemake](https://snakemake.github.io/) workflow, runs it where it is
 deployed, and returns the results.
 
-The direction of travel is federated. The roadmap works towards GA4GH
-interoperability — resolving DRS identifiers across sites, streaming htsget
-slices as inputs, validating Passport visas to decide what a caller may run and
-read, exposing the agent itself as a WES endpoint, and dispatching heavy steps
-of a DAG to an institutional TES — and then towards silo mode, where an agent
-runs against data that never leaves its site at all, under a policy declaring
-what is eligible and what privacy budget an analysis may spend.
+The direction of travel is federated, towards GA4GH interoperability and then
+towards silo mode, where an agent runs against data that never leaves its site,
+under a policy declaring what is eligible and what privacy budget an analysis
+may spend.
 
-None of that is built yet. What exists today is the single endpoint below.
+Much of that is built. The agent exposes a GA4GH WES surface, reads Passport
+visas to decide what a caller may run, can send heavy steps to an institutional
+TES and offers a TES API of its own, and as a node takes signed requests from a
+coordinator and reads only the datasets its data manager bound, including an
+archive reached through an `sda` binding. Resolving DRS identifiers (#21) and
+streaming htsget slices (#20) are not built, and neither are the policy and the
+privacy budget of silo mode. The synchronous endpoint below is where it started.
 
 ## The contract
 
@@ -36,7 +39,7 @@ Two ways to run the same workflow.
 **Synchronously.** `POST /convert`, `multipart/form-data`, two fields. The
 connection is held for the whole run — up to `BIOCHEF_RUN_TIMEOUT`, fifteen
 minutes by default — and the outputs come back in the response. This is the
-contract the editor speaks today.
+route for a caller that waits for the result.
 
 **Asynchronously.** `POST /runs` takes the same two fields and answers `202`
 immediately with a `run_id`. `GET /runs/{run_id}` reports the state, and carries
@@ -191,9 +194,12 @@ Both take the same fields:
 
 Inputs go through a `DataSource`. Request uploads use `spooled` for `/convert`
 and `handedover` for `/runs`; `upload` remains available for inputs already held
-as bytes. `localpath` lets a workflow name a file already on the agent's host —
-see `BIOCHEF_DATA_SOURCES` below — and a provider writes into the run's workspace
-rather than returning bytes, so a large input is streamed rather than held whole.
+as bytes. `localpath` reads a file already on the agent's host, under
+`BIOCHEF_LOCAL_ROOT`; no route of the API lets a caller name such a file. On a
+node, a binding of type `localpath` names a folder under the same root, and a
+request's run reads that folder's files through the request's own source (see
+`BIOCHEF_DATA_SOURCES` below). A provider writes into the run's workspace rather
+than returning bytes, so a large input is streamed rather than held whole.
 
 **Uploaded files must be named for the edge that carries them.** The converter
 names every intermediate file `{source_node_id}-{source_handle}`, so a file
@@ -286,9 +292,9 @@ a hub to re-derive it from the retention counts.
 `version` is whatever `BIOCHEF_AGENT_VERSION` was set to, and `null` when it was
 not — a deployment that does not say which commit it is built from reports
 nothing rather than something invented. `datasets` is `null` for the same
-reason: which datasets a site holds comes from the DataSource interface, which
-this service does not implement yet, and `[]` would read as "this site holds
-none".
+reason: the plain API has no catalogue of what a site holds, a node's datasets
+are its bindings and those are for its data manager's page, not for this route,
+and `[]` would read as "this site holds none".
 
 Before this, the only way to discover a saturated agent was to submit work and
 be refused with `503`, which is finding out after sending it to the wrong site.
@@ -451,9 +457,12 @@ deployment rather than a gap in the log.
 
 `BIOCHEF_DATA_SOURCES` decides which input providers are enabled. It defaults to
 `upload,spooled,handedover`: direct bytes, the synchronous route's request spool,
-and the asynchronous route's Agent-owned temporary copy. Adding `localpath` lets
-a workflow name a file already on the agent's host, which is the ordinary case
-inside a TRE where the data is already on the machine.
+and the asynchronous route's Agent-owned temporary copy. Adding `localpath`
+enables a source that reads a file already on the agent's host, under
+`BIOCHEF_LOCAL_ROOT`, which is the ordinary case inside a TRE where the data is
+already on the machine; no route of the API lets a caller name such a file. On a
+node, a binding of type `localpath` names a folder under the same root, and a
+request's run reads that folder's files through the request's own source.
 Existing `upload`-only configurations need `spooled` and `handedover` to use
 these HTTP routes.
 With an `upload`-only configuration, a submitted `/runs` workflow reaches `EXECUTOR_ERROR` because `handedover` is disabled, and an output download returns HTTP 409. Check `GET /runs/{run_id}` for the underlying error.
@@ -843,7 +852,7 @@ POST /ga4gh/wes/v1/runs/{run_id}/cancel
 It is a mapping, not a second implementation: every endpoint reads the same run
 store the bespoke API reads, and a run submitted through either is the same run.
 That is why the run states are WES's `RunState` vocabulary and why cancel was
-already at WES's path. The bespoke endpoints stay — the editor uses them.
+already at WES's path. The bespoke endpoints stay for the callers that use them.
 
 **The declared workflow type is `BIOCHEF`, not `CWL`.** This service runs
 BioChef workflow documents converted to Snakemake; it cannot run CWL, and saying
@@ -878,7 +887,7 @@ and HTTP 503 capacity refusal as `/runs`.
 
 ## The node's store
 
-What a node has decided lives in a database, because an approval has to outlast the process that made it. `store/` holds the tables of [the agent UI specification](docs/agent-ui/SPEC.md), section 6.1, and all access goes through `store/repo.py`. The API does not use it yet.
+What a node has decided lives in a database, because an approval has to outlast the process that made it. `store/` holds the tables of [the agent UI specification](docs/agent-ui/SPEC.md), section 6.1, and all access goes through `store/repo.py`.
 
 ```sh
 export BIOCHEF_DB_URL=sqlite:////var/lib/biochef/agent.db
