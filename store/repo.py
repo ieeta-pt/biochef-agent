@@ -1295,9 +1295,3 @@ def task_for_request(session, request_id):
     """The newest task that carried this request, or None (delivered by file)."""
     return session.exec(select(Task).where(Task.request_id == request_id)
                         .order_by(Task.attempt.desc())).first()
-
-
-def live_task_for_request(session, request_id):
-    """The newest task of this request if the coordinator still holds it, or None."""
-    found = task_for_request(session, request_id)
-    return found if found is not None and found.lost_at is None else None
