@@ -41,6 +41,8 @@ docker compose up --build
 
 The registry starts empty, so a workflow that names a tool fails at the pull until the tool is published there. Publish with [biochef-hub](https://github.com/ieeta-pt/biochef-hub), pointed at `REGISTRY_URL=localhost:5000` and `REGISTRY_INSECURE=true`. Because this registry has no signed catalogue, the compose file sets `BIOCHEF_TOOL_CATALOG=off`.
 
+Steps run with the `subprocess` runner, which does not keep a step off the network, so the compose file also sets `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false`, and the agent audits that at start. This stack is for development: never point it at data that may not leave.
+
 ## Calling the agent
 
 Open <http://localhost:8000/docs>, or post a workflow and its inputs:
@@ -63,7 +65,7 @@ In `make up`, each silo runs this image. What it needs there:
 | Catalogue | Left at `required`. The local registries are seeded from production, signed catalogue included |
 | Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` are placeholders for a registry without authentication. Leave them set: defined but empty, the first tool the agent fetches fails, because the registry client then asks for a user name |
 | Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the silo's synthetic data store |
-| Isolation | Steps run with the `subprocess` runner, which does not keep a step off the network, so the compose file sets `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` and the agent audits that at start. This stack is for development: never point it at data that may not leave |
+| Isolation | The agent refuses the `subprocess` runner unless `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` (#122). A silo that runs steps in the agent's own container sets it, and the agent audits that at start |
 | Who calls it | Only the silo's shell (`make shell`), until the agent polls the coordinator |
 | Agent page | It runs next to the agent as a second process, on its own port or unix socket, reachable from inside the silo only, never published |
 | Steps | In the agent's own container for now; the container is the boundary on a laptop |
