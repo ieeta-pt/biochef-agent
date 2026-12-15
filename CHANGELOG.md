@@ -19,6 +19,8 @@ to do about them is in `UPGRADING.md`.
 
 ### Added
 
+- **The audit events of a request's run name the request,** and the coordinator's task and attempt when a task brought it: every `run.state` event of that run carries `request_id`, `task_id` and `attempt`, so a run can be found from the exported trail. Runs of the plain API record the same fields as before.
+
 - **A `tes` runner:** `BIOCHEF_RUNNER=tes` sends each step to a GA4GH TES server that already exists, such as Funnel, through the `tes-step` script. The image is only ever given by digest, the task holds no environment and no secret, and the files that come back are checked by SHA-256 before they are placed. `tes-step-root`, called through one sudo rule, gives the files of a server running as root back to the agent. Its network and filesystem guarantees are `attested` from `BIOCHEF_TES_ISOLATION`, so `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` is needed to use it. See the README. `BIOCHEF_TES_AUTH` is `bearer`, `basic` (a user and a password file) or `none`. Tested in CI against a stand-in and against Funnel v0.12.2, with and without its basic authentication, built from its tag's commit; Funnel mounts inputs read-only, so the step runs in a copy of the workspace.
 
 - **What each runner guarantees:** for every step, network, filesystem and environment, each `enforced`, `attested` or `none`, shown on the Node screen.

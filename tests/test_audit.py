@@ -494,3 +494,30 @@ def test_a_provider_that_does_identify_is_recorded(monkeypatch):
 
     assert captured["caller"] == "researcher@example.org"
     assert captured["authenticated_by"] == "passport-ish"
+
+
+def test_a_run_of_the_plain_api_records_the_same_fields_as_before(tmp_path, monkeypatch):
+    """The request, task and attempt are for a node's runs. A run of /runs, WES or
+    /convert has none of them, and its event keeps the fields it always had."""
+    trail = tmp_path / "audit.jsonl"
+    monkeypatch.setenv(audit.ENV_PATH, str(trail))
+    registry = RunStore()
+    run = registry.create(caller=None, authenticated_by="bearer")
+    registry.advance(run.run_id, RunState.INITIALIZING)
+    for line in trail.read_text().splitlines():
+        assert set(json.loads(line)) == {"schema", "event", "at", "authenticated_by",
+                                         "caller", "error", "run_id", "state"}
+
+
+def test_a_request_runs_event_writes_its_fields_in_alphabetical_order(
+        tmp_path, monkeypatch):
+    """The order the README's example shows."""
+    trail = tmp_path / "audit.jsonl"
+    monkeypatch.setenv(audit.ENV_PATH, str(trail))
+    registry = RunStore()
+    registry.create(caller=None, authenticated_by="node", request_id="req_8f21",
+                    task_id="t-1", attempt=1)
+    entry = json.loads(trail.read_text().splitlines()[0])
+    assert list(entry) == ["schema", "event", "at", "attempt", "authenticated_by",
+                           "caller", "error", "request_id", "run_id", "state", "task_id"]
+    assert (entry["request_id"], entry["task_id"], entry["attempt"]) == ("req_8f21", "t-1", 1)
