@@ -28,3 +28,7 @@ to do about them is in `UPGRADING.md`.
 - **Migration 0006** adds the check's result to `node_status`.
 - **A `singularity` runner** for SingularityCE, with the apptainer runner's flags and guarantees.
 - **A TES API,** `python -m tesapi`: a listener of its own for the TRE's workflow engines, with a token on every route, only listed images, two lists of directories (`BIOCHEF_TESAPI_READ_DIRS` and `BIOCHEF_TESAPI_WRITE_DIRS`, which may share none), only `file://`, and a queue and slots apart from the agent's. Tasks are kept in the database (migrations 0007 and 0008, run `python -m store migrate`), and one that a restart interrupted is read back as `SYSTEM_ERROR`. A second listener on the same database refuses to start, by a lease in the database, instead of ending the first one's tasks. A task goes through the same runner and guarantees as a federated step, never touches the datasets bound to studies, and is audited with `"source": "tes"`. See the README.
+
+### Fixed
+
+- **An accepted request whose run did not start no longer stays queued.** If the process stopped between the verdict and the start, or the start failed, the next tick ends the request as a run with `SYSTEM_ERROR`, so the coordinator hears `failed` with `system_error` and the member can send a new request (`node.request.run_not_started`).
