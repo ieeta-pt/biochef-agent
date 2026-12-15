@@ -438,6 +438,8 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
     retention clock starts then; the audit trail says what left, and signed by
     which key. A post that fails is tried again on the next tick, unless the
     task is gone or the coordinator refused it for good: then it is given up.
+    A sealed result is checked against the study once more before it is posted,
+    and one whose keys are no longer listed is withheld instead.
     """
     now = now or repo.utcnow()
     with db.reading(bind) as session:
@@ -458,6 +460,10 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
             else:
                 _give_up(bind, message_id, run_id, kind, f"task_{lost}",
                          keep_seconds=keep_seconds, now=now)
+            continue
+        if held and _withheld_before_posting(bind, keys, message_id, run_id,
+                                             node=posted["node"], now=now,
+                                             keep_seconds=keep_seconds):
             continue
         try:
             coordinator.post_result(posted)
@@ -488,6 +494,25 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
                              files=[{"file": entry["file"], "sha256": entry["sha256"]}
                                     for entry in passing(run)],
                              signed_by=keys.signing_fingerprint)
+
+
+def _withheld_before_posting(bind, keys, message_id, run_id, *, node, now, keep_seconds):
+    """The check of sealing, once more before posting. A result whose keys the
+    study no longer lists is not posted: its ciphertext is dropped and it is
+    withheld with the notice, which goes on the next tick. True when it was."""
+    with db.writing(bind) as session:
+        run = repo.get_run(session, run_id)
+        request = repo.get_request(session, run.request_id)
+        if _keys_still_listed(session, request):
+            return False
+        request_id = request.request_id
+        repo.abandon_message(session, message_id, "keys_not_listed", now)
+        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
+    logger.warning("the released_result of run %s is not posted: the member's keys "
+                   "are no longer in the study", run_id)
+    audit.record(EVENT_NOT_SEALED, run_id=run_id, request_id=request_id,
+                 reason="the member's keys are no longer in the study")
+    return True
 
 
 def _hold_for_next_attempt(bind, message_id, run_id, kind, reason, now):

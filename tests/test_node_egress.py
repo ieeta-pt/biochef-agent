@@ -1070,3 +1070,44 @@ def test_a_result_kept_for_the_next_attempt_is_checked_again(engine_b, tmp_path)
     assert [(e["run_id"], e["request_id"], e["reason"]) for e in said] == [
         ("run_1", "req_1", "the member's keys are no longer in the study")]
     assert events(tmp_path, "node.egress.not_sent") == []
+
+
+def test_a_result_sealed_before_a_newer_version_is_not_posted(engine_b, tmp_path):
+    review(engine_b, egress.release)
+    send(engine_b, Refusing(503))
+    newer(engine_b, {"p": (SAME, "age1p")})
+    coordinator = egress.FakeCoordinator()
+    send(engine_b, coordinator)
+    send(engine_b, coordinator)
+    assert only_a_notice(coordinator.posted)
+    assert run_of(engine_b).egress_state == "withheld"
+    row = result_message(engine_b)
+    assert (row.abandoned_reason, row.ciphertext, row.sent_at) == ("keys_not_listed", None, None)
+    assert notice(engine_b) is not None
+    said = events(tmp_path, "node.egress.not_sealed")
+    assert [(e["run_id"], e["request_id"], e["reason"]) for e in said] == [
+        ("run_1", "req_1", "the member's keys are no longer in the study")]
+    assert events(tmp_path, "node.egress.not_sent") == []
+    assert events(tmp_path, "node.egress.sent") == []
+
+
+def test_a_result_sealed_before_a_version_that_does_not_count_is_posted(engine_b):
+    review(engine_b, egress.release)
+    send(engine_b, Refusing(503))
+    newer(engine_b, {"p": (OTHER, "age1p")})
+    coordinator = egress.FakeCoordinator()
+    send(engine_b, coordinator)
+    send(engine_b, coordinator)
+    assert [p["statement"]["predicate"]["decision"] for p in coordinator.posted] == ["released"]
+    assert run_of(engine_b).egress_state == "sent"
+
+
+def test_a_result_sealed_for_a_member_who_stays_is_posted(engine_b):
+    review(engine_b, egress.release)
+    send(engine_b, Refusing(503))
+    newer(engine_b, {"p": (SAME, "age1p"), "b": (SAME, str(RESULT.to_public()))})
+    coordinator = egress.FakeCoordinator()
+    send(engine_b, coordinator)
+    send(engine_b, coordinator)
+    assert [p["statement"]["predicate"]["decision"] for p in coordinator.posted] == ["released"]
+    assert run_of(engine_b).egress_state == "sent"
