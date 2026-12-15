@@ -1312,12 +1312,9 @@ async def capacity():
             "by_state": counts,
         },
         "retained": {"runs": RUNS.retained(), "cap": MAX_RUNS},
-        # Null, not []. The DataSource interface is now in this tree, but
-        # neither provider it ships with can enumerate what a site holds: an
-        # upload source has nothing until a caller sends it, and a localpath
-        # source has a root directory rather than a catalogue. So this build
-        # still cannot answer, and [] would read as "this site holds none".
-        # A provider that can enumerate -- DRS (#80) -- is what fills this in.
+        # Null, not []. The plain API has no catalogue of what a site holds. A
+        # node's datasets are its bindings, listed on the data manager's page
+        # and not published here, and [] would read as "this site holds none".
         "datasets": None,
     }
 
