@@ -17,6 +17,8 @@ to do about them is in `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_MEMBER_TOKEN`.** A node refuses to start unless `BIOCHEF_MEMBER_TOKEN` is `none`, `request` or `own`, which says whether the node needs a member's LS Login token to read its data. It has no default. `none` needs `BIOCHEF_REMS_URL`, `request` and `own` need `BIOCHEF_LS_LOGIN_ISSUER`, and `own` needs the node's own LS Login client. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
+- **A node refuses a `request_id` outside the rule.** A delivered request whose `request_id` is not 1 to 128 ASCII letters, digits, `_` or `-` is refused as not a signed request, as an empty id already was.
+
 ### Added
 
 - **A `tes` runner:** `BIOCHEF_RUNNER=tes` sends each step to a GA4GH TES server that already exists, such as Funnel, through the `tes-step` script. The image is only ever given by digest, the task holds no environment and no secret, and the files that come back are checked by SHA-256 before they are placed. `tes-step-root`, called through one sudo rule, gives the files of a server running as root back to the agent. Its network and filesystem guarantees are `attested` from `BIOCHEF_TES_ISOLATION`, so `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` is needed to use it. See the README. `BIOCHEF_TES_AUTH` is `bearer`, `basic` (a user and a password file) or `none`. Tested in CI against a stand-in and against Funnel v0.12.2, with and without its basic authentication, built from its tag's commit; Funnel mounts inputs read-only, so the step runs in a copy of the workspace.
