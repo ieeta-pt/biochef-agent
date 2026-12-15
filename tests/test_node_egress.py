@@ -9,6 +9,7 @@ from datetime import timedelta
 
 import pyrage
 import pytest
+from sqlmodel import select
 
 import audit
 from node import age, decisions, egress, review as node_review
@@ -16,6 +17,7 @@ from node.keys import generate
 from node.policy import FakePolicyEngine, LocalRules
 from store import db, repo
 from store.errors import AlreadyPosted, Conflict, IllegalTransition
+from store.models import OutgoingMessage
 from store.states import EgressState, MessageKind, SubjectType, Verdict
 from tests.store_support import NOW, RULES, add_version, fresh_database
 
@@ -344,7 +346,7 @@ def test_the_rules_used_are_the_studys():
 
 def notice(engine):
     with db.reading(engine) as session:
-        return repo.message_of(session, "run_1", MessageKind.WITHHELD_RESULT)
+        return repo.last_message_of(session, "run_1", MessageKind.WITHHELD_RESULT)
 
 
 def test_withholding_keeps_a_signed_notice_waiting_to_be_sent(engine):
@@ -760,7 +762,7 @@ class Refusing:
 
 def result_message(engine):
     with db.reading(engine) as session:
-        return repo.message_of(session, "run_1", MessageKind.RELEASED_RESULT)
+        return repo.last_message_of(session, "run_1", MessageKind.RELEASED_RESULT)
 
 
 def a_task(engine, lost=None):
@@ -821,28 +823,28 @@ def test_an_outage_is_tried_again_and_nothing_is_given_up(engine, tmp_path):
     assert events(tmp_path, "node.egress.not_delivered") == []
 
 
-def test_a_result_whose_task_was_let_go_is_given_up_and_says_so(engine, tmp_path):
+def test_a_result_whose_task_was_canceled_is_given_up_and_says_so(engine, tmp_path):
     a_task(engine)
     review(engine, egress.release)
     send(engine, Refusing(503))
     with db.writing(engine) as session:
-        repo.mark_task_lost(session, "tk_1", 1, "lease_not_valid", NOW)
+        repo.mark_task_lost(session, "tk_1", 1, "canceled", NOW)
     coordinator = egress.FakeCoordinator()
     send(engine, coordinator)
     send(engine, coordinator)
     assert coordinator.posted == []
     row = result_message(engine)
-    assert (row.abandoned_at, row.abandoned_reason) == (NOW, "task_lease_not_valid")
+    assert (row.abandoned_at, row.abandoned_reason) == (NOW, "task_canceled")
     assert row.ciphertext is None and row.sent_at is None
     run = run_of(engine)
     assert run.egress_state == "undelivered"
     assert run.retain_until == NOW + timedelta(seconds=KEEP)
     said = events(tmp_path, "node.egress.not_delivered")
     assert [(e["run_id"], e["kind"], e["reason"]) for e in said] == [
-        ("run_1", "released_result", "task_lease_not_valid")]
+        ("run_1", "released_result", "task_canceled")]
 
 
-@pytest.mark.parametrize("status", [404, 409, 422])
+@pytest.mark.parametrize("status", [409, 422])
 def test_a_result_the_coordinator_refuses_for_good_is_given_up(engine, status):
     a_task(engine)
     review(engine, egress.release)
@@ -873,3 +875,105 @@ def test_a_message_given_up_cannot_be_sent_or_given_up_after_it_was_sent(engine)
     with pytest.raises(AlreadyPosted):
         with db.writing(engine) as session:
             repo.abandon_message(session, notice(engine).id, "late", NOW)
+
+
+# A lost attempt is not a lost result (#166)
+
+
+def send_at(engine, now, coordinator=None):
+    coordinator = coordinator or egress.FakeCoordinator()
+    with db.writing(engine) as session:
+        egress.seal_released(session, KEYS, lambda run: Workspace(), node=NODE,
+                             keep_seconds=KEEP, now=now)
+    egress.send_messages(engine, KEYS, coordinator, keep_seconds=KEEP, now=now)
+    return coordinator
+
+
+def released_messages(engine):
+    with db.reading(engine) as session:
+        return list(session.exec(select(OutgoingMessage)
+                                 .where(OutgoingMessage.kind == "released_result")
+                                 .order_by(OutgoingMessage.id)))
+
+
+def sealed_then_lost(engine, coordinator=None):
+    """A result sealed for attempt 1, whose lease the coordinator let go."""
+    a_task(engine)
+    review(engine, egress.release)
+    send(engine, Refusing(503))
+    with db.writing(engine) as session:
+        repo.mark_task_lost(session, "tk_1", 1, "lease_not_valid", NOW)
+    return send(engine, coordinator)
+
+
+def second_attempt(engine):
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="tk_1", attempt=2, lease_id="ls_2",
+                      request_id="req_1", now=NOW)
+
+
+def test_a_result_whose_lease_was_lost_is_sealed_for_the_next_attempt(engine, tmp_path):
+    assert sealed_then_lost(engine).posted == []
+    first = result_message(engine)
+    assert (first.abandoned_reason, first.ciphertext, first.sent_at) == (
+        "task_lease_not_valid", None, None)
+    assert run_of(engine).egress_state == "released"
+    held = events(tmp_path, "node.egress.held_for_attempt")
+    assert [(e["run_id"], e["request_id"], e["kind"], e["reason"]) for e in held] == [
+        ("run_1", "req_1", "released_result", "task_lease_not_valid")]
+
+    second_attempt(engine)
+    coordinator = send(engine)
+    assert len(coordinator.posted) == 1
+    assert coordinator.posted[0]["statement"]["predicate"]["attempt"] == 2
+    assert coordinator.posted[0]["attempt"] == 2
+    messages = released_messages(engine)
+    assert [(m.abandoned_reason, m.sent_at) for m in messages] == [
+        ("task_lease_not_valid", None), (None, NOW)]
+    assert run_of(engine).egress_state == "sent"
+    assert len(events(tmp_path, "node.egress.sent")) == 1
+    assert events(tmp_path, "node.egress.not_delivered") == []
+
+
+def test_a_result_with_no_new_attempt_in_time_is_not_delivered(engine, tmp_path):
+    sealed_then_lost(engine)
+    later = NOW + timedelta(seconds=KEEP + 1)
+    assert send_at(engine, later).posted == []
+    run = run_of(engine)
+    assert run.egress_state == "undelivered"
+    assert run.retain_until == later + timedelta(seconds=KEEP)
+    assert len(released_messages(engine)) == 1
+    said = events(tmp_path, "node.egress.not_delivered")
+    assert [(e["run_id"], e["kind"], e["reason"]) for e in said] == [
+        ("run_1", "released_result", "no_attempt_in_time")]
+
+
+def test_a_404_on_the_post_waits_for_the_next_attempt(engine, tmp_path):
+    a_task(engine)
+    review(engine, egress.release)
+    send(engine, Refusing(404))
+    with db.reading(engine) as session:
+        assert repo.find_task(session, "tk_1", 1).lost_reason == "result_404"
+    assert result_message(engine).abandoned_reason == "result_404"
+    assert run_of(engine).egress_state == "released"
+    assert events(tmp_path, "node.egress.not_delivered") == []
+    second_attempt(engine)
+    coordinator = send(engine)
+    assert [p["statement"]["predicate"]["attempt"] for p in coordinator.posted] == [2]
+    assert run_of(engine).egress_state == "sent"
+
+
+def test_a_request_delivered_by_file_is_sealed_and_sent_as_before(engine):
+    review(engine, egress.release)
+    coordinator = send(engine)
+    assert [p["statement"]["predicate"]["attempt"] for p in coordinator.posted] == [1]
+    assert run_of(engine).egress_state == "sent"
+
+
+def test_ticks_while_waiting_change_nothing(engine, tmp_path):
+    sealed_then_lost(engine)
+    for _ in range(3):
+        assert send(engine).posted == []
+    assert len(released_messages(engine)) == 1
+    assert len(events(tmp_path, "node.egress.held_for_attempt")) == 1
+    assert run_of(engine).egress_state == "released"

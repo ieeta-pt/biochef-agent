@@ -745,8 +745,12 @@ def run_page(session, run, tab, settings, log="run"):
     held = sum(row.get("verdict") == "held_back" for row in files)
     good = sum(row.get("verdict") == "pass" for row in files)
     decision = _egress_decision(session, run.run_id)
-    notice = repo.message_of(session, run.run_id, MessageKind.WITHHELD_RESULT)
+    notice = repo.last_message_of(session, run.run_id, MessageKind.WITHHELD_RESULT)
+    # A result whose attempt was let go waits for the next one, so the message
+    # given up for that attempt is shown only once nothing more will be tried.
     result = repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT)
+    if result is None and run.egress_state == "undelivered":
+        result = repo.last_message_of(session, run.run_id, MessageKind.RELEASED_RESULT)
     can_undo = bool(decision and not repo.has_left(decision)
                     and run.egress_state in ("released", "withheld"))
     return {

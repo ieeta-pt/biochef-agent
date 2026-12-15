@@ -262,11 +262,15 @@ class OutgoingMessage(SQLModel, table=True):
     signed statement names its digest and size, and stays as the record. A
     message is given up (`abandoned_at`, with the reason) when the coordinator
     no longer holds its task or refuses it for good; nothing more is tried.
+    A run holds one message of each kind that is not given up, and keeps those
+    that were: a released result is sealed again for the next attempt.
     """
 
     __tablename__ = "outgoing_message"
     __table_args__ = (_one_of("kind", MessageKind),
-                      UniqueConstraint("run_id", "kind", name="one_message_per_kind"))
+                      Index("one_live_message_per_kind", "run_id", "kind", unique=True,
+                            sqlite_where=text("abandoned_at IS NULL"),
+                            postgresql_where=text("abandoned_at IS NULL")))
 
     id: Optional[int] = Field(default=None, primary_key=True)
     run_id: str = Field(foreign_key="run_summary.run_id")
