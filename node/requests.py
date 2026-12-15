@@ -26,6 +26,7 @@ MAX_SEALED_TOKEN_CHARS = 16_384
 
 EVENT_CHECKED = "node.request.checked"
 EVENT_HELD = "node.request.held"
+EVENT_RUN_NOT_STARTED = "node.request.run_not_started"
 
 
 class RequestError(Exception):
