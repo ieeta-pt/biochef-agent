@@ -261,6 +261,17 @@ KEYS_WAIT = ("This version is signed with a key this node has not approved for t
              "proposer. It takes no keys out until it is approved.")
 
 
+def _keys_note(session, version, approved):
+    """What the keys a pending version takes out mean, as node/membership.py decides."""
+    if not membership.counts(session, version, approved):
+        return KEYS_WAIT
+    deciding = membership.deciding_version(session, version.study_id)
+    if deciding.id == version.id:
+        return KEYS_STOPPED
+    return (f"A newer version, v{deciding.version}, now decides which keys may sign. "
+            f"This version takes none out by itself.")
+
+
 def _replaced_keys(session, version, approved):
     """The members both versions list whose signing or result key changed."""
     before = {row.member: row for row in repo.member_keys(session, approved.id)}
@@ -277,17 +288,21 @@ def _proposer_note(session, version, approved):
                 if row.member == version.proposer), None)
     then = next((row for row in repo.member_keys(session, approved.id)
                  if row.member == approved.proposer), None)
-    if version.proposer == approved.proposer and now is not None and then is not None:
-        if membership.same_signing_key(now.signing_key, then.signing_key):
-            return None
-        if now.ls_aai_id == then.ls_aai_id:
-            return ("warn", f"The proposer signs with new keys. Same LS Login identity "
-                            f"as the proposer of v{approved.version}.")
-    labels, _ = _labels(session, version)
-    old_labels, _ = _labels(session, approved)
-    return ("bad", f"Another person proposes this version: "
-                   f"{labels.get(version.proposer, UNKNOWN_MEMBER)}. v{approved.version} "
-                   f"was proposed by {old_labels.get(approved.proposer, UNKNOWN_MEMBER)}.")
+    # The identity first, and the key only after it.
+    if version.proposer != approved.proposer or now is None or then is None:
+        labels, _ = _labels(session, version)
+        old_labels, _ = _labels(session, approved)
+        return ("bad", f"Another person proposes this version: "
+                       f"{labels.get(version.proposer, UNKNOWN_MEMBER)}. "
+                       f"v{approved.version} was proposed by "
+                       f"{old_labels.get(approved.proposer, UNKNOWN_MEMBER)}.")
+    if now.ls_aai_id != then.ls_aai_id:
+        return ("bad", f"The proposer of this version has another LS Login identity "
+                       f"than the proposer of v{approved.version}.")
+    if not membership.same_signing_key(now.signing_key, then.signing_key):
+        return ("warn", f"The proposer signs with new keys. Same LS Login identity "
+                        f"as the proposer of v{approved.version}.")
+    return None
 
 
 def study_detail(session, version, settings, policy):
@@ -305,8 +320,7 @@ def study_detail(session, version, settings, policy):
         for row in members:
             row["new_keys"] = row["member"] in replaced
         if removed or replaced:
-            keys_note = (KEYS_STOPPED if membership.counts(session, version, approved)
-                         else KEYS_WAIT)
+            keys_note = _keys_note(session, version, approved)
         proposer_note = _proposer_note(session, version, approved)
 
     compared = None

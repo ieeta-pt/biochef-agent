@@ -860,3 +860,54 @@ def test_a_newer_version_that_does_not_count_marks_nobody(client, engine):
     keyed_version(engine, 1, EVERYONE, "approved")
     keyed_version(engine, 2, {"p": ("p2", "age1p"), "a": ("a", "age1a")})
     assert "can no longer sign" not in client.get("/ui/studies/keys-st").text
+
+
+def test_the_proposer_under_another_identity_with_the_same_key_is_an_alert(client, engine):
+    text = pending_detail(client, engine, WITHOUT_B, ls={"p": "someone-else@ls.test"})
+    alert = ('<div role="alert" class="rounded-control bg-bad-soft p-4 text-sm text-bad">'
+             'The proposer of this version has another LS Login identity than the '
+             'proposer of v1.</div>')
+    assert alert in text
+    buttons = re.findall(r"<button[^>]*>[^<]*sign</button>", text, re.S)
+    approve = next(row for row in buttons if "Approve" in row)
+    assert "disabled" not in approve and "hx-post" in approve
+
+
+def test_the_proposer_under_another_identity_with_another_key_is_the_same_alert(
+        client, engine):
+    text = pending_detail(client, engine, {**WITHOUT_B, "p": ("p2", "age1p")},
+                          ls={"p": "someone-else@ls.test"})
+    assert ("The proposer of this version has another LS Login identity than the "
+            "proposer of v1.") in text
+    assert "The proposer signs with new keys" not in text
+
+
+def test_with_two_versions_waiting_the_older_says_which_decides(client, engine):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    v2 = keyed_version(engine, 2, WITHOUT_B)
+    v3 = keyed_version(engine, 3, EVERYONE)
+    older = client.get(f"/ui/inbox/study/{v2}").text
+    assert ("A newer version, v3, now decides which keys may sign. This version takes "
+            "none out by itself.") in older
+    assert "stopped signing" not in older
+    newest = client.get(f"/ui/inbox/study/{v3}").text
+    for line in ("stopped signing", "now decides which keys may sign",
+                 "has not approved for the proposer"):
+        assert line not in newest
+
+
+def test_the_seed_keeps_one_signing_key_per_member_through_a_study(client, engine):
+    with db.reading(engine) as session:
+        for study in {row[0] for row in mock.STUDY_VERSIONS}:
+            seen = {}
+            for version in repo.study_versions(session, study):
+                for row in repo.member_keys(session, version.id):
+                    seen.setdefault(row.member, []).append(
+                        json.dumps(row.signing_key, sort_keys=True))
+            assert all(len(set(keys)) == 1 for keys in seen.values()), study
+    text = client.get(f"/ui/inbox/study/{version_id(engine, mock.CARDIO, 3)}").text
+    for line in ("new keys", "The proposer signs with new keys",
+                 "Another person proposes", "another LS Login identity",
+                 "stopped signing", "now decides which keys may sign",
+                 "has not approved for the proposer"):
+        assert line not in text

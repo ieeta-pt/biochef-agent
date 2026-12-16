@@ -453,3 +453,26 @@ def test_a_release_for_a_member_who_stays_has_no_warning(engine):
     text = web(engine, "manual").get("/ui/runs/run_8e90").text
     assert "The requester's keys are no longer in the study." not in text
     assert "Release " in text
+
+
+def test_the_audit_trail_is_read_only_for_the_egress_of_a_withheld_run(engine, monkeypatch):
+    from ui.routes import runs as routes
+    paulos_run(engine)
+    calls = []
+    real = routes.audit.read
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(routes.audit, "read", counting)
+    client = web(engine, "manual")
+    client.get("/ui/_/runs/run_pn/log")
+    client.get("/ui/_/runs/run_pn/tab/egress")
+    assert calls == []
+    with db.writing(engine) as session:
+        repo.set_egress_state(session, "run_pn", EgressState.RELEASED)
+        egress.seal_released(session, KEYS, lambda run_id: object(), node=mock.NODE,
+                             keep_seconds=60)
+    client.get("/ui/_/runs/run_pn/tab/egress")
+    assert calls == [1]
