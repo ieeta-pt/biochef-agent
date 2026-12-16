@@ -15,9 +15,9 @@ For each request not checked yet, the tick:
    - `own`: the same token, exchanged for one of the node's own the first time
      (node/tokens.py), and the node's token used from then on.
    A token that fails any of this refuses the request as `token_invalid`, and
-   REMS is not asked. An application REMS shows as revoked, or a dataset it no
-   longer entitles the member to, refuses it as `access_revoked`, and anything
-   else as `visa_missing`. LS Login or REMS out of reach leaves it for the next
+   REMS is not asked. An application REMS shows as revoked, or as approved while
+   it no longer entitles the member to a dataset, refuses it as `access_revoked`,
+   and anything else as `visa_missing`. LS Login or REMS out of reach leaves it for the next
    tick. All of it before any transaction, and the payload's own `visas` are
    ignored;
 3. lists the files of the request's datasets, still outside the transaction;
@@ -289,7 +289,9 @@ class RequestPath:
                 session, version, key.member))
             revoked = key is not None and self.rems is not None and repo.rems_revoked(
                 session, version, key.member)
-        return request, version, key, applied, revoked, bindings
+            acceptance = key and repo.acceptance_of(session, version.id, key.member)
+            app_id = acceptance.rems_application_id if acceptance else None
+        return request, version, key, applied, revoked, app_id, bindings
 
     def _token(self, request, version, key, now):
         """(access token, visas) for check 10, or (None, []) when the token fails it.
@@ -322,14 +324,14 @@ class RequestPath:
             return None, []
         return access, visas
 
-    def _entitled(self, key, applied, revoked, bindings):
+    def _entitled(self, key, applied, revoked, app_id, bindings):
         """(entitled, the refusal code when not). Without REMS, always entitled.
 
         An application REMS shows as revoked is access_revoked without asking REMS
         about any dataset, and one not approved is visa_missing. Then each bound
         dataset, in the order the request names them, and the first that fails
         decides: no visa value is visa_missing, and REMS no longer entitling the
-        member is access_revoked.
+        member is what their application says now (_no_longer_entitled).
         """
         if self.rems is None:
             return True, None
@@ -343,8 +345,21 @@ class RequestPath:
             if not row.visa_value:
                 return False, RefusalCode.VISA_MISSING
             if not self.rems.entitled(key.ls_aai_id, row.visa_value):
-                return False, RefusalCode.ACCESS_REVOKED
+                return False, self._no_longer_entitled(key, app_id)
         return True, None
+
+    def _no_longer_entitled(self, key, app_id):
+        """The code for a member REMS does not entitle, whose application the node
+        last read as approved. The intake reads it once a minute at most and
+        entitlements are asked live, so the application is read again: closed in
+        between, it is visa_missing, as it is once the intake has read it.
+
+        REMS out of reach goes up: the request waits.
+        """
+        state = self.rems.state(key.ls_aai_id, app_id)
+        if state in (rems_client.APPROVED, rems_client.REVOKED):
+            return RefusalCode.ACCESS_REVOKED
+        return RefusalCode.VISA_MISSING
 
     def _one(self, request_id, now):
         with db.reading(self.bind) as session:
@@ -354,7 +369,8 @@ class RequestPath:
             # Refused at checks 1 to 9: nothing below runs for it.
             self._verdict(request_id, NotReached(), Inputs(None), now)
             return
-        request, version, key, applied, revoked, bindings = self._subject(request_id)
+        (request, version, key, applied, revoked, app_id,
+         bindings) = self._subject(request_id)
         visas, entitled, token, refusal = [], False, None, None
         inputs = Inputs(None)
         if version is not None and key is not None:
@@ -363,7 +379,8 @@ class RequestPath:
             if self.mode != member_token.NONE and token is None:
                 refusal = RefusalCode.TOKEN_INVALID      # REMS is not asked
             else:
-                entitled, refusal = self._entitled(key, applied, revoked, bindings)
+                entitled, refusal = self._entitled(key, applied, revoked, app_id,
+                                                   bindings)
             if entitled and None not in bindings.values():
                 inputs = self._listing(bindings, token)
         result = self._verdict(request_id,

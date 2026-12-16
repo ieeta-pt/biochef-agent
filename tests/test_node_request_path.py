@@ -5,7 +5,7 @@ import hashlib
 import pytest
 
 from datasource import DataSourceError
-from node import age, lslogin, request_path, tokens
+from node import age, lslogin, rems, request_path, tokens
 from node.request_path import Fetched, RequestPath, match_inputs
 from store import db, repo
 from tests.fixtures.federation import signed_request, workflow_digest
@@ -71,8 +71,18 @@ class FakeLsLogin:
 
 
 class FakeRems:
-    def __init__(self, entitled=True):
+    """`state` is the member's application as REMS has it now, which can be newer
+    than the one the intake last read (rems_application)."""
+
+    def __init__(self, entitled=True, state="application.state/approved"):
         self.entitled_now, self.asked = entitled, []
+        self.state_now, self.states_read = state, []
+
+    def state(self, sub, app_id):
+        self.states_read.append((sub, app_id))
+        if self.state_now is None:
+            raise rems.Unavailable("down")
+        return self.state_now
 
     def entitled(self, sub, resid):
         self.asked.append((sub, resid))
@@ -939,6 +949,39 @@ def test_an_application_never_approved_is_visa_missing(engine, data, state):  # 
     step = path(engine, data)
     step.tick(NOW)
     assert verdict(engine)[:2] == ("refused", "visa_missing") and step.started == []
+
+
+@pytest.mark.parametrize("mode", ["request", "none"])
+@pytest.mark.parametrize("state,code", [
+    ("application.state/closed", "visa_missing"),
+    ("application.state/revoked", "access_revoked"),
+    ("application.state/approved", "access_revoked")])
+def test_without_an_entitlement_the_application_is_read_again(  # noqa: F811
+        engine, data, mode, state, code):
+    # The intake last read it as approved, up to a minute ago.
+    deliver(engine, token=None if mode == "none" else b"at-SECRET")
+    step = path(engine, data, mode=mode, rems=FakeRems(entitled=False, state=state))
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", code) and step.started == []
+    assert step.rems.states_read == [(LS_AAI, 7)]
+
+
+def test_rems_down_when_the_application_is_read_again_leaves_the_request_waiting(  # noqa: F811
+        engine, data):
+    deliver(engine)
+    step = path(engine, data, rems=FakeRems(entitled=False, state=None))
+    step.tick(NOW)
+    assert verdict(engine)[:2] == (None, None) and sealed_token_of(engine) is not None
+    step.rems.state_now = "application.state/closed"
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+
+
+def test_the_application_of_an_entitled_member_is_not_read_again(engine, data):  # noqa: F811
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[0] == "accepted" and step.rems.states_read == []
 
 
 def test_the_token_is_looked_at_before_rems(engine, data):  # noqa: F811
