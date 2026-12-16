@@ -174,7 +174,7 @@ def _members(session, version, approved):
             "member": member,
             "label": labels[member], "proposer": member == version.proposer,
             "new": before is not None and member not in before,
-            "new_keys": False,
+            "new_keys": False, "stopped_running": False,
             "runs_jobs": runs,
             "verified": not runs or bool(key and key.identity_verified),
             "error": error,
@@ -272,14 +272,12 @@ def _keys_note(session, version, approved):
             f"This version takes none out by itself.")
 
 
-def _replaced_keys(session, version, approved):
-    """The members both versions list whose signing or result key changed."""
-    before = {row.member: row for row in repo.member_keys(session, approved.id)}
-    return {row.member for row in repo.member_keys(session, version.id)
-            if row.member in before
-            and not membership.lists(session, version, row.member,
-                                     before[row.member].signing_key,
-                                     before[row.member].result_key)}
+def _keys_taken_out(session, version, approved):
+    """{member: their keys in the approved version} for those `version` drops, whether
+    it removes the member, replaces a key, or moves them to results only."""
+    return {row.member: row for row in repo.member_keys(session, approved.id)
+            if not membership.lists(session, version, row.member, row.signing_key,
+                                    row.result_key)}
 
 
 def _proposer_note(session, version, approved):
@@ -300,6 +298,12 @@ def _proposer_note(session, version, approved):
         return ("bad", f"The proposer of this version has another LS Login identity "
                        f"than the proposer of v{approved.version}.")
     if not membership.same_signing_key(now.signing_key, then.signing_key):
+        if not now.identity_verified:
+            # The identity is only what the document says until the token is checked.
+            return ("bad" if now.identity_error else "warn",
+                    f"The proposer signs with new keys, and their identity is not "
+                    f"verified. This node cannot say whether it is the proposer of "
+                    f"v{approved.version}.")
         return ("warn", f"The proposer signs with new keys. Same LS Login identity "
                         f"as the proposer of v{approved.version}.")
     return None
@@ -316,10 +320,15 @@ def study_detail(session, version, settings, policy):
     labels, _ = _labels(session, version)
     keys_note = proposer_note = None
     if approved is not None:
-        replaced = _replaced_keys(session, version, approved)
+        taken_out = _keys_taken_out(session, version, approved)
         for row in members:
-            row["new_keys"] = row["member"] in replaced
-        if removed or replaced:
+            before = taken_out.get(row["member"])
+            row["new_keys"] = before is not None and row["runs_jobs"]
+            row["stopped_running"] = before is not None and not row["runs_jobs"]
+            if row["stopped_running"]:
+                # This version names them by id alone; the approved one knew who they are.
+                row["label"] = repo.member_label(before)
+        if taken_out:
             keys_note = _keys_note(session, version, approved)
         proposer_note = _proposer_note(session, version, approved)
 
@@ -517,7 +526,8 @@ def study_page(session, study_id, settings, tab):
             stopped = {member: {"version": deciding.version,
                                 "href": f"/ui/inbox/study/{deciding.id}"}
                        for member, key in keys.items()
-                       if not membership.lists(session, deciding, member, key.signing_key)}
+                       if not membership.lists(session, deciding, member,
+                                               key.signing_key, key.result_key)}
     return {
         "study_id": study_id, "version_id": main.id,
         "title": version_title(session, main), "subtitle": subtitle,
