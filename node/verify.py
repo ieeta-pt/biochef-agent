@@ -23,8 +23,9 @@ Check 6 comes first, so `not_after` is how long a request_id is held to this.
 
 Check 1 has a second half. The approved version decides what runs, but who may
 sign is decided by the newest version the node holds that its approved proposer
-key signed (node/membership.py), whatever its state. A request signed with a key
-that version no longer lists for the member is refused as `key_not_listed`.
+key signed (node/membership.py), whatever its state. A request of a member whose
+signing key or result key that version no longer lists is refused as
+`key_not_listed`.
 """
 
 import base64
@@ -110,7 +111,9 @@ def _signed_by_member(document, request, session):
 def _key_still_listed(request, session):
     """Check 1, second half. A request under the approved version, whose signature
     passed, is still refused when the version that decides who is in the study is
-    a newer one that no longer lists the member with that key.
+    a newer one that no longer lists the member with that key, or lists another
+    result key for them: nothing is sealed to a key it dropped (node/egress.py),
+    so the request would run for a result that cannot leave.
 
     A request naming any other version is left to check 3.
     """
@@ -122,7 +125,8 @@ def _key_still_listed(request, session):
         return True
     key = next(row for row in repo.member_keys(session, named.id)
                if row.member == request.member)
-    return membership.lists(session, deciding, request.member, key.signing_key)
+    return membership.lists(session, deciding, request.member, key.signing_key,
+                            key.result_key)
 
 
 def es256_valid(jwk, signature, signed):

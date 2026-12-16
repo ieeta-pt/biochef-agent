@@ -125,6 +125,18 @@ def approved_version(session, study_id):
         StudyVersion.state == VersionState.APPROVED.value)).first()
 
 
+def last_approved_version(session, study_id):
+    """The approved version, or with none the newest one that was and was withdrawn.
+
+    Only an approved version can be withdrawn, so a withdrawn one was approved here.
+    """
+    approved = approved_version(session, study_id)
+    if approved is not None:
+        return approved
+    return next((row for row in study_versions(session, study_id)
+                 if row.state == VersionState.WITHDRAWN.value), None)
+
+
 def study_heading(session, version):
     """How the page names a study until study versions carry a title."""
     title = _get(session, Study, version.study_id).title

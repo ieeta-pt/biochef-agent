@@ -79,9 +79,9 @@ class RefusalCode(str, Enum):
     """The request checks of section 6.3, in the order they run.
 
     `key_not_listed` is the second way check 1 refuses: the signature is valid,
-    and a newer version the node holds no longer lists that key for the member.
-    Check 10 refuses in three ways: `token_invalid` when the request's token
-    could not be used, `access_revoked` when REMS shows access approved and then
+    and a newer version the node holds no longer lists the member's signing key or
+    result key. Check 10 refuses in three ways: `token_invalid` when the request's
+    token could not be used, `access_revoked` when REMS shows access approved and then
     revoked, and `visa_missing` for everything else.
     """
 

@@ -779,23 +779,29 @@ EVERYONE = {"p": ("p", "age1p"), "a": ("a", "age1a"), "b": ("b", "age1b")}
 WITHOUT_B = {"p": ("p", "age1p"), "a": ("a", "age1a")}
 
 
-def keyed_version(engine, number, listed, state="pending", proposer="p", ls=None):
-    """A version of keys-st: {member: (signing key name, result key)}, all verified."""
-    ls = ls or {}
+def keyed_version(engine, number, listed, state="pending", proposer="p", ls=None,
+                  results_only=(), unverified=None):
+    """A version of keys-st: {member: (signing key name, result key)}, all verified
+    but those of `unverified`, {member: the error, or None for not checked yet}."""
+    ls, unverified = ls or {}, unverified or {}
     with db.writing(engine) as session:
         row = repo.add_study_version(
             session, study_id="keys-st", version=number, digest=f"sha256:keys-{number}",
             raw=f'{{"v":{number}}}'.encode(), goal="Keys study", proposer=proposer,
-            members=[{"member": member} for member in listed], nodes=[], datasets=[],
-            output_rules=mock.RULES_V2, now=repo.utcnow())
+            members=[{"member": member} for member in listed]
+            + [{"member": member, "runs_jobs": False} for member in results_only],
+            nodes=[], datasets=[], output_rules=mock.RULES_V2, now=repo.utcnow())
         for member, (key, result_key) in listed.items():
             identity = ls.get(member, f"{member}@ls.test")
             repo.add_member_key(session, study_version_id=row.id, member=member,
                                 ls_aai_id=identity, signing_key=KEY[key],
                                 result_key=result_key, binding_token="t")
             session.flush()
-            repo.mark_identity_verified(session, row.id, member,
-                                        {"sub": identity, "name": NAMES[member]})
+            if member not in unverified:
+                repo.mark_identity_verified(session, row.id, member,
+                                            {"sub": identity, "name": NAMES[member]})
+            elif unverified[member]:
+                repo.mark_identity_failed(session, row.id, member, unverified[member])
         if state == "approved":
             repo.approve_study_version(session, row.id, now=repo.utcnow())
         return row.id
@@ -831,10 +837,51 @@ def test_a_member_with_replaced_keys_is_marked(client, engine):
     assert text.count("new keys") == 1
 
 
+def test_a_member_whose_result_key_is_replaced_is_marked_and_can_no_longer_sign(
+        client, engine):
+    # Check 1 refuses them too: nothing would be sealed to the old result key.
+    text = pending_detail(client, engine, {**WITHOUT_B, "b": ("b", "age1new")})
+    assert 'Bea Borges · <span class="text-warn">new keys</span>' in text
+    assert "stopped signing when it arrived" in text
+    assert client.get("/ui/studies/keys-st").text.count("can no longer sign") == 1
+
+
+def test_a_member_moved_to_results_only_is_marked(client, engine):
+    text = pending_detail(client, engine, WITHOUT_B, results_only=("b",))
+    assert ('Bea Borges · <span class="text-warn">no longer runs jobs</span> · '
+            'results only') in text
+    assert "stopped signing when it arrived" in text
+    assert "removed" not in text and "new keys" not in text
+    assert "can no longer sign" in client.get("/ui/studies/keys-st").text
+
+
+def test_a_member_who_only_ever_received_results_takes_no_keys_out(client, engine):
+    keyed_version(engine, 1, WITHOUT_B, "approved", results_only=("b",))
+    kept = keyed_version(engine, 2, WITHOUT_B, results_only=("b",))
+    gone = keyed_version(engine, 3, WITHOUT_B)
+    for version in (kept, gone):
+        text = client.get(f"/ui/inbox/study/{version}").text
+        assert "no longer runs jobs" not in text and "stopped signing" not in text
+    assert "· removed" in text
+
+
 def test_a_proposer_with_new_keys_and_the_same_identity_is_pointed_out(client, engine):
     text = pending_detail(client, engine, {**EVERYONE, "p": ("p2", "age1p")})
     assert ("The proposer signs with new keys. Same LS Login identity as the proposer "
             "of v1.") in text
+
+
+@pytest.mark.parametrize("error,alert", [("The token names other keys", True),
+                                         (None, False)], ids=["failed", "not checked"])
+def test_a_proposer_with_new_keys_is_not_called_the_same_until_verified(
+        client, engine, error, alert):
+    text = pending_detail(client, engine, {**EVERYONE, "p": ("p2", "age1p")},
+                          unverified={"p": error})
+    note = ("The proposer signs with new keys, and their identity is not verified. "
+            "This node cannot say whether it is the proposer of v1.")
+    assert note in text and "Same LS Login identity" not in text
+    assert (f'<div role="alert" class="rounded-control bg-bad-soft p-4 text-sm '
+            f'text-bad">{note}') in text if alert else f'text-warn">{note}' in text
 
 
 def test_another_proposer_is_an_alert_that_does_not_block_approval(client, engine):
