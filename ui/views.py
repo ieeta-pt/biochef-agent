@@ -11,7 +11,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from node import egress, review
-from node.keys import short_fingerprint
+from node.keys import NodeKeyError, read_certificate, short_fingerprint
 from store import repo
 from store.errors import NotFound
 from store.models import Decision
@@ -893,6 +893,22 @@ def _coordinator_card(session, settings, now):
     return {"kind": "ok", "headline": "Online", "detail": f"Last poll {last}"}
 
 
+def _certificate(settings, now):
+    """The certificate the coordinator knows the node by, and until when."""
+    if not settings.certificate:
+        return {"kind": "mute", "sha256": None,
+                "text": "No certificate for the coordinator yet"}
+    try:
+        found = read_certificate(settings.certificate)
+    except NodeKeyError as refused:
+        return {"kind": "bad", "sha256": None, "text": str(refused)}
+    over = found.expires_at <= now
+    return {"kind": "bad" if over else "mute", "sha256": found.sha256,
+            "short": short_fingerprint(found.sha256),
+            "text": f"Certificate {'expired' if over else 'valid until'} "
+                    f"{fmt.day(found.expires_at)} {found.expires_at.year}"}
+
+
 GUARANTEE_WORDS = {"enforced": "enforced by the agent",
                    "attested": "left to the backend, not verified",
                    "none": "none"}
@@ -1198,6 +1214,7 @@ def node_page(session, settings, keys, events, now):
         "signing": keys.signing_fingerprint, "encryption": keys.encryption_fingerprint,
         "signing_short": short_fingerprint(keys.signing_fingerprint),
         "encryption_short": short_fingerprint(keys.encryption_fingerprint),
+        "certificate": _certificate(settings, now),
         "federation": _federation_card(session, now),
         "coordinator": _coordinator_card(session, settings, now),
         "runner": settings.runner, "busy": repo.count_busy_runs(session),

@@ -96,11 +96,12 @@ class Client:
         url = (os.getenv("BIOCHEF_COORDINATOR_URL") or "").strip()
         if not url:
             return None
-        names = ("BIOCHEF_COORDINATOR_CLIENT_CERT", "BIOCHEF_COORDINATOR_CLIENT_KEY",
-                 "BIOCHEF_COORDINATOR_CA")
-        cert, key, ca = ((os.getenv(name) or "").strip() for name in names)
-        if not (cert and key and ca):
-            raise ValueError(f"{', '.join(names)} are required with BIOCHEF_COORDINATOR_URL")
+        names = ("BIOCHEF_COORDINATOR_CLIENT_CERT", "BIOCHEF_COORDINATOR_CLIENT_KEY")
+        cert, key = ((os.getenv(name) or "").strip() for name in names)
+        if not (cert and key):
+            raise ValueError(f"{' and '.join(names)} are required with BIOCHEF_COORDINATOR_URL")
+        # Without a file of its own, the public authorities this machine trusts.
+        ca = (os.getenv("BIOCHEF_COORDINATOR_CA") or "").strip() or None
         context = ssl.create_default_context(cafile=ca)
         context.load_cert_chain(cert, key)
         return cls(url, context=context)
@@ -131,7 +132,10 @@ class Client:
             status, answer_headers, payload = self._send(method, self.url + API + path,
                                                          sent, data)
         except OSError as failure:
-            raise CoordinatorError(f"{method} {path}: {type(failure).__name__}") from None
+            # urllib wraps what went wrong, such as a certificate nobody here trusts.
+            cause = getattr(failure, "reason", None)
+            cause = cause if isinstance(cause, Exception) else failure
+            raise CoordinatorError(f"{method} {path}: {type(cause).__name__}") from None
         if len(payload or b"") > MAX_ANSWER_BYTES:
             raise CoordinatorError(f"{method} {path}: the answer is larger than "
                                    f"{MAX_ANSWER_BYTES} bytes", status)

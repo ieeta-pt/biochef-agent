@@ -17,11 +17,19 @@ to do about them is in `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_MEMBER_TOKEN`.** A node refuses to start unless `BIOCHEF_MEMBER_TOKEN` is `none`, `request` or `own`, which says whether the node needs a member's LS Login token to read its data. It has no default. `none` needs `BIOCHEF_REMS_URL`, `request` and `own` need `BIOCHEF_LS_LOGIN_ISSUER`, and `own` needs the node's own LS Login client. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
+- **`python -m node.keys export` writes the file for the site list.** It now also holds the SHA-256 of the node's certificate and the datasets that have a public `title`, so it needs `BIOCHEF_COORDINATOR_CLIENT_CERT` and refuses without it. See `UPGRADING.md`.
+
+- **`BIOCHEF_COORDINATOR_CA` is optional.** Without it the coordinator's certificate must come from a public authority this machine trusts. A node that sets it is not affected.
+
 - **A node refuses a `request_id` outside the rule.** A delivered request whose `request_id` is not 1 to 128 ASCII letters, digits, `_` or `-` is refused as not a signed request, as an empty id already was.
 
 ### Added
 
 - **The audit events of a request's run name the request,** and the coordinator's task and attempt when a task brought it: every `run.state` event of that run carries `request_id`, `task_id` and `attempt`, so a run can be found from the exported trail. Runs of the plain API record the same fields as before.
+
+- **`python -m node.keys certificate --out <dir>`** makes the node's certificate for the coordinator and its key. No authority signs it: the site list holds its SHA-256. The Node screen shows the fingerprint and the last day it is valid.
+
+- **`title` and `description` in `BIOCHEF_DATASET_BINDINGS_FILE`,** optional: what the export says in public about a dataset. One without a title is left out of the export.
 
 - **A `tes` runner:** `BIOCHEF_RUNNER=tes` sends each step to a GA4GH TES server that already exists, such as Funnel, through the `tes-step` script. The image is only ever given by digest, the task holds no environment and no secret, and the files that come back are checked by SHA-256 before they are placed. `tes-step-root`, called through one sudo rule, gives the files of a server running as root back to the agent. Its network and filesystem guarantees are `attested` from `BIOCHEF_TES_ISOLATION`, so `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` is needed to use it. See the README. `BIOCHEF_TES_AUTH` is `bearer`, `basic` (a user and a password file) or `none`. Tested in CI against a stand-in and against Funnel v0.12.2, with and without its basic authentication, built from its tag's commit; Funnel mounts inputs read-only, so the step runs in a copy of the workspace.
 

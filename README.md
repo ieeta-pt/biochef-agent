@@ -334,7 +334,8 @@ Configuration is by environment variable, and `example.env` lists them:
 | `BIOCHEF_NODE_NAME` | | this node's name, required by the UI |
 | `BIOCHEF_FEDERATION_KEY` | | path of the PEM public key that signs the site list |
 | `BIOCHEF_COORDINATOR_URL` | *(unset)* | the coordinator's agent API (https), polled over mTLS; with it the node fetches studies, acceptances, workflows and tasks and posts its decisions |
-| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | | the node's client certificate and key, and the federation CA that checks the coordinator; required with `BIOCHEF_COORDINATOR_URL` |
+| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY` | | the node's certificate and its key, required with `BIOCHEF_COORDINATOR_URL`, see [The node's certificate](#the-nodes-certificate) |
+| `BIOCHEF_COORDINATOR_CA` | the public authorities this machine trusts | PEM file of the authority that checks the coordinator's certificate, in place of them |
 | `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | how often the coordinator is polled, in seconds, at least 1; the coordinator may ask for a longer wait, up to 300; three intervals with no success shows it as offline |
 | `BIOCHEF_EGRESS_MODE` | | `airlock` or `manual`, required by the UI, and what makes an agent a node, see [Egress](#egress) |
 | `BIOCHEF_DATASET_BINDINGS_FILE` | | YAML file of dataset bindings, locked on the page |
@@ -908,7 +909,33 @@ python -m node.keys init --out /etc/biochef/keys
 
 It prints both public fingerprints, for registering the node, and refuses to replace a key that exists. The files must stay readable by their owner only. Point `BIOCHEF_NODE_SIGNING_KEY` and `BIOCHEF_NODE_ENCRYPTION_KEY` at them; a key that is missing, exposed, inside the repository or of the wrong type is refused.
 
-With those set, `BIOCHEF_NODE_NAME` and `BIOCHEF_MEMBER_TOKEN`, `python -m node.keys export` prints the node's public document (`biochef.node.v1`: name, age recipient and its fingerprint, signing key, `member_token`, and outside `none` the `member_token_scope`). The TRE serves it at `/.well-known/biochef-node.json`. The editor reads `member_token` there, and for a node that needs it seals a member's access token with that scope to the age recipient, in each job request.
+### The node's certificate
+
+```sh
+python -m node.keys certificate --out /etc/biochef/keys
+```
+
+This makes the certificate the node shows the coordinator (`node-certificate.pem`) and its key, prints the certificate's SHA-256, and replaces neither if they exist. No authority signs it: the site list holds its SHA-256, and the coordinator finds the node by that. Point `BIOCHEF_COORDINATOR_CLIENT_CERT` and `BIOCHEF_COORDINATOR_CLIENT_KEY` at the two files. It lasts two years, or `--days`.
+
+To replace it, make another in a new directory, send a new export, and change the two settings once a site list with it is out. Until then the coordinator knows only the old one.
+
+### Entering the site list
+
+```sh
+python -m node.keys export > biochef-node.json
+```
+
+This prints the file a node sends to enter the site list (`biochef.node.v1`), from the node's settings. Nothing in it is private:
+
+| Field | What it is |
+|---|---|
+| `node` | `BIOCHEF_NODE_NAME` |
+| `signing_key`, `encryption_key`, `encryption_key_fingerprint` | the node's two public keys |
+| `certificate` | the SHA-256 of its certificate |
+| `member_token`, `member_token_scope` | its [member token](#member-tokens) mode, and outside `none` the scope the token needs. The editor seals a member's token to the node only where this asks for it |
+| `datasets` | each dataset of `BIOCHEF_DATASET_BINDINGS_FILE` that has a `title`: its `id`, `title` and `description` |
+
+A dataset without a `title` is left out, with a line on stderr that says so. Its location and visa value are never in the file. Export again after a key, the certificate or a title changes, and send the new file.
 
 #### Member tokens
 
@@ -1000,7 +1027,11 @@ EGAD00001009912:
   type: localpath
   location: cardio/2019_2024/
   visa_value: https://dac.example.org/datasets/EGAD00001009912
+  title: Cardiology cohort, 2019 to 2024
+  description: Whole genomes of consenting patients, as FASTQ.
 ```
+
+`title` and `description` are optional and public: they are what `python -m node.keys export` says about the dataset, see [Entering the site list](#entering-the-site-list). The page does not show them.
 
 `visa_value` is the exact value the data access committee issues in a visa for this dataset, usually a URL. A request is compared with it and with nothing else, so a dataset with no `visa_value` refuses every request as `visa_missing`, and the Datasets page says so.
 

@@ -410,7 +410,8 @@ Each node fetches the visas itself (biochef-infra `docs/identity.md`, Visas). Wh
 - Two keys per node: **Ed25519 signing key** (signs every decision and every result) and **X25519 encryption key** (request payloads are encrypted for it with `age-x25519`).
 - Paths from `BIOCHEF_NODE_SIGNING_KEY` and `BIOCHEF_NODE_ENCRYPTION_KEY`, PEM, file mode 0600, **outside** any container image and outside the repo. Refuse to start if the file is missing, unreadable, or readable by group or others.
 - A CLI to create them: `python -m node.keys init --out <dir>`. Never print private keys. Never commit keys (CONTRIBUTING rule).
-- The public keys go in the signed site list (7.4). `python -m node.keys export` writes the node's document (`biochef.node.v1`), which the TRE sends to enter the list. The TRE serves nothing. A key changes only with a new signed list.
+- The public keys go in the signed site list (7.4). `python -m node.keys export` writes the node's document (`biochef.node.v1`), which the TRE sends to enter the list: its public keys, the SHA-256 of its certificate, its member token mode and scope, and the `title` and `description` of each dataset in `BIOCHEF_DATASET_BINDINGS_FILE` that has a title. Never a location or a visa value. The TRE serves nothing. A key changes only with a new signed list.
+- The node also makes its TLS certificate for the coordinator, with `python -m node.keys certificate --out <dir>`. No authority signs it: the site list holds its SHA-256. It lasts two years unless `--days` says otherwise, and the Node page shows its fingerprint and its last day.
 - Fingerprint format on the page: `ed25519:` or `x25519:` plus the first 4 and last 4 hex chars of the SHA-256 of the raw public key, full value on "Show fingerprints".
 
 ### 7.2 Signed decisions
@@ -588,7 +589,8 @@ All read with `os.getenv`, all in `README.md` and `example.env` (test enforced).
 | `BIOCHEF_COORDINATOR_OUTBOX_DIR` | none | 8 | Until the coordinator client: results go to this folder, and documents come in with `python -m node.deliver` |
 | `BIOCHEF_COORDINATOR_URL` | none, required | 8 | Coordinator base URL |
 | `BIOCHEF_COORDINATOR_POLL_SECONDS` | `30` | 8 | Poll interval |
-| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY`, `BIOCHEF_COORDINATOR_CA` | none, required | 8 | mTLS material |
+| `BIOCHEF_COORDINATOR_CLIENT_CERT`, `BIOCHEF_COORDINATOR_CLIENT_KEY` | none, required | 7.1, 8 | The node's certificate and its key |
+| `BIOCHEF_COORDINATOR_CA` | the public authorities the machine trusts | 8 | The authority that checks the coordinator's certificate, in place of them |
 
 `BIOCHEF_RUN_ROOT` already exists. On a node it decides whether run directories a restart left behind are found and removed (6.5): only under it, because without it they are in the system's shared temporary directory, where nothing is looked for, and the Node screen says so.
 

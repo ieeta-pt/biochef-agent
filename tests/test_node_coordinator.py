@@ -220,11 +220,10 @@ def test_redirects_are_never_followed():
 
 
 @pytest.mark.parametrize("missing", ["BIOCHEF_COORDINATOR_CLIENT_CERT",
-                                     "BIOCHEF_COORDINATOR_CLIENT_KEY", "BIOCHEF_COORDINATOR_CA"])
-def test_the_client_certificate_key_and_ca_are_required(monkeypatch, missing):
+                                     "BIOCHEF_COORDINATOR_CLIENT_KEY"])
+def test_the_client_certificate_and_key_are_required(monkeypatch, missing):
     monkeypatch.setenv("BIOCHEF_COORDINATOR_URL", "https://coordinator.test")
-    for name in ("BIOCHEF_COORDINATOR_CLIENT_CERT", "BIOCHEF_COORDINATOR_CLIENT_KEY",
-                 "BIOCHEF_COORDINATOR_CA"):
+    for name in ("BIOCHEF_COORDINATOR_CLIENT_CERT", "BIOCHEF_COORDINATOR_CLIENT_KEY"):
         monkeypatch.setenv(name, "/etc/biochef/x.pem")
     monkeypatch.delenv(missing)
     with pytest.raises(ValueError, match=missing):
