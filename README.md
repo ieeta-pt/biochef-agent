@@ -16,15 +16,18 @@ description the editor produces, fetches the tools from the registry, generates
 a [Snakemake](https://snakemake.github.io/) workflow, runs it where it is
 deployed, and returns the results.
 
-The direction of travel is federated. The roadmap works towards GA4GH
-interoperability — resolving DRS identifiers across sites, streaming htsget
-slices as inputs, validating Passport visas to decide what a caller may run and
-read, exposing the agent itself as a WES endpoint, and dispatching heavy steps
-of a DAG to an institutional TES — and then towards silo mode, where an agent
-runs against data that never leaves its site at all, under a policy declaring
-what is eligible and what privacy budget an analysis may spend.
+The direction of travel is federated, towards GA4GH interoperability and then
+towards silo mode, where an agent runs against data that never leaves its site,
+under a policy declaring what is eligible and what privacy budget an analysis
+may spend.
 
-None of that is built yet. What exists today is the single endpoint below.
+Much of that is built. The agent exposes a GA4GH WES surface, reads Passport
+visas to decide what a caller may run, can send heavy steps to an institutional
+TES and offers a TES API of its own, and as a node takes signed requests from a
+coordinator and reads only the datasets its data manager bound, including an
+archive reached through an `sda` binding. Resolving DRS identifiers (#21) and
+streaming htsget slices (#20) are not built, and neither are the policy and the
+privacy budget of silo mode. The synchronous endpoint below is where it started.
 
 ## The contract
 
@@ -36,7 +39,7 @@ Two ways to run the same workflow.
 **Synchronously.** `POST /convert`, `multipart/form-data`, two fields. The
 connection is held for the whole run — up to `BIOCHEF_RUN_TIMEOUT`, fifteen
 minutes by default — and the outputs come back in the response. This is the
-contract the editor speaks today.
+route for a caller that waits for the result.
 
 **Asynchronously.** `POST /runs` takes the same two fields and answers `202`
 immediately with a `run_id`. `GET /runs/{run_id}` reports the state, and carries
@@ -191,9 +194,12 @@ Both take the same fields:
 
 Inputs go through a `DataSource`. Request uploads use `spooled` for `/convert`
 and `handedover` for `/runs`; `upload` remains available for inputs already held
-as bytes. `localpath` lets a workflow name a file already on the agent's host —
-see `BIOCHEF_DATA_SOURCES` below — and a provider writes into the run's workspace
-rather than returning bytes, so a large input is streamed rather than held whole.
+as bytes. `localpath` reads a file already on the agent's host, under
+`BIOCHEF_LOCAL_ROOT`; no route of the API lets a caller name such a file. On a
+node, a binding of type `localpath` names a folder under the same root, and a
+request's run reads that folder's files through the request's own source (see
+`BIOCHEF_DATA_SOURCES` below). A provider writes into the run's workspace rather
+than returning bytes, so a large input is streamed rather than held whole.
 
 **Uploaded files must be named for the edge that carries them.** The converter
 names every intermediate file `{source_node_id}-{source_handle}`, so a file
@@ -286,9 +292,9 @@ a hub to re-derive it from the retention counts.
 `version` is whatever `BIOCHEF_AGENT_VERSION` was set to, and `null` when it was
 not — a deployment that does not say which commit it is built from reports
 nothing rather than something invented. `datasets` is `null` for the same
-reason: which datasets a site holds comes from the DataSource interface, which
-this service does not implement yet, and `[]` would read as "this site holds
-none".
+reason: the plain API has no catalogue of what a site holds, a node's datasets
+are its bindings and those are for its data manager's page, not for this route,
+and `[]` would read as "this site holds none".
 
 Before this, the only way to discover a saturated agent was to submit work and
 be refused with `503`, which is finding out after sending it to the wrong site.
@@ -451,9 +457,12 @@ deployment rather than a gap in the log.
 
 `BIOCHEF_DATA_SOURCES` decides which input providers are enabled. It defaults to
 `upload,spooled,handedover`: direct bytes, the synchronous route's request spool,
-and the asynchronous route's Agent-owned temporary copy. Adding `localpath` lets
-a workflow name a file already on the agent's host, which is the ordinary case
-inside a TRE where the data is already on the machine.
+and the asynchronous route's Agent-owned temporary copy. Adding `localpath`
+enables a source that reads a file already on the agent's host, under
+`BIOCHEF_LOCAL_ROOT`, which is the ordinary case inside a TRE where the data is
+already on the machine; no route of the API lets a caller name such a file. On a
+node, a binding of type `localpath` names a folder under the same root, and a
+request's run reads that folder's files through the request's own source.
 Existing `upload`-only configurations need `spooled` and `handedover` to use
 these HTTP routes.
 With an `upload`-only configuration, a submitted `/runs` workflow reaches `EXECUTOR_ERROR` because `handedover` is disabled, and an output download returns HTTP 409. Check `GET /runs/{run_id}` for the underlying error.
@@ -743,7 +752,10 @@ the existing behaviour and stays the default.
 
 ```json
 {"schema":"biochef.audit-event.v1","event":"run.state","at":"2026-08-28T10:11:12+00:00","authenticated_by":"bearer","caller":null,"error":null,"run_id":"9f3c…","state":"COMPLETE"}
+{"schema":"biochef.audit-event.v1","event":"run.state","at":"2026-12-15T09:30:00+00:00","attempt":1,"authenticated_by":"node","caller":null,"error":null,"request_id":"req_8f21","run_id":"4b7e…","state":"RUNNING","task_id":"t-1"}
 ```
+
+The run of a request also carries `request_id` in every one of its `run.state` events and, when the request came from the coordinator, the `task_id` and `attempt` of the attempt that brought it when the run started.
 
 The record is written at the single point where a run's state changes, not at
 each call site, because a hook per call site is one a new transition forgets —
@@ -840,7 +852,7 @@ POST /ga4gh/wes/v1/runs/{run_id}/cancel
 It is a mapping, not a second implementation: every endpoint reads the same run
 store the bespoke API reads, and a run submitted through either is the same run.
 That is why the run states are WES's `RunState` vocabulary and why cancel was
-already at WES's path. The bespoke endpoints stay — the editor uses them.
+already at WES's path. The bespoke endpoints stay for the callers that use them.
 
 **The declared workflow type is `BIOCHEF`, not `CWL`.** This service runs
 BioChef workflow documents converted to Snakemake; it cannot run CWL, and saying
@@ -875,7 +887,7 @@ and HTTP 503 capacity refusal as `/runs`.
 
 ## The node's store
 
-What a node has decided lives in a database, because an approval has to outlast the process that made it. `store/` holds the tables of [the agent UI specification](docs/agent-ui/SPEC.md), section 6.1, and all access goes through `store/repo.py`. The API does not use it yet.
+What a node has decided lives in a database, because an approval has to outlast the process that made it. `store/` holds the tables of [the agent UI specification](docs/agent-ui/SPEC.md), section 6.1, and all access goes through `store/repo.py`.
 
 ```sh
 export BIOCHEF_DB_URL=sqlite:////var/lib/biochef/agent.db
@@ -964,7 +976,7 @@ The Policy Engine, the airlock and the coordinator's result endpoint are protoco
 
 ## Requests
 
-A request is checked in the eleven steps of the specification (section 6.3), and the first failure stops the rest. Every verdict writes an audit event, and a refusal is also a signed decision. A repeat is the same `request_id`, which the member signs: delivered again, it joins the run of an accepted request and gets the same refusal as a refused one, and only a count is kept. A new `request_id` is a new request even with the same payload, and the same `request_id` on a different signed request is refused as `replay`. Check 6 comes first, so a request_id is held to this until its `not_after`. Check 1 has a second half. The approved version decides what runs, but who may sign follows the newest version the node holds whose proposer is the approved version's proposer, listing the same signing key, whatever its state. A request under the approved version signed with a key that version no longer lists for the member is refused as `key_not_listed`, the other members keep running, and a newer version signed with any other key takes nobody out until it is approved. Every dataset a request names has to be in its study version (check 5): a member of two studies holds visas for the datasets of both, and a request under one study must not read the other's. On a node in `request` or `own` (see [Member tokens](#member-tokens)), visas are checked on every request (check 10), so the node needs all three of these: `BIOCHEF_PASSPORT_REQUIRE_VISA` names the visa type required for each dataset, `BIOCHEF_PASSPORT_VISA_ISSUERS` the issuers trusted to sign one, and `BIOCHEF_PASSPORT_VISA_MAX_AGE` the oldest visa accepted, in seconds from its `asserted` time, with no default because the age is the data access committee's to set. The visa's value must be exactly the `visa_value` of the dataset's binding, and the visa must belong to the member: its subject is the member's LS AAI id, or a LinkedIdentities visa of the member, from a trusted issuer and within the age, names its subject and issuer. A binding with no `visa_value` matches no visa. The UI refuses to start without `BIOCHEF_PASSPORT_REQUIRE_VISA`.
+A request is checked in the eleven steps of the specification (section 6.3), and the first failure stops the rest. Every verdict writes an audit event, and a refusal is also a signed decision. A repeat is the same `request_id`, which the member signs: delivered again, it joins the run of an accepted request and gets the same refusal as a refused one, and only a count is kept. A new `request_id` is a new request even with the same payload, and the same `request_id` on a different signed request is refused as `replay`. A `request_id` has 1 to 128 characters, only ASCII letters, digits, `_` and `-`; a delivery with another id is not a signed request and is refused as such. Check 6 comes first, so a request_id is held to this until its `not_after`. Check 1 has a second half. The approved version decides what runs, but who may sign follows the newest version the node holds whose proposer is the approved version's proposer, listing the same signing key, whatever its state. A request under the approved version signed with a key that version no longer lists for the member is refused as `key_not_listed`, the other members keep running, and a newer version signed with any other key takes nobody out until it is approved. Every dataset a request names has to be in its study version (check 5): a member of two studies holds visas for the datasets of both, and a request under one study must not read the other's. On a node in `request` or `own` (see [Member tokens](#member-tokens)), visas are checked on every request (check 10), so the node needs all three of these: `BIOCHEF_PASSPORT_REQUIRE_VISA` names the visa type required for each dataset, `BIOCHEF_PASSPORT_VISA_ISSUERS` the issuers trusted to sign one, and `BIOCHEF_PASSPORT_VISA_MAX_AGE` the oldest visa accepted, in seconds from its `asserted` time, with no default because the age is the data access committee's to set. The visa's value must be exactly the `visa_value` of the dataset's binding, and the visa must belong to the member: its subject is the member's LS AAI id, or a LinkedIdentities visa of the member, from a trusted issuer and within the age, names its subject and issuer. A binding with no `visa_value` matches no visa. The UI refuses to start without `BIOCHEF_PASSPORT_REQUIRE_VISA`.
 
 Check 10 follows the node's member token mode, and the visas in the payload count for nothing. In `none` REMS alone decides: the member's own application for this study version is approved, and REMS, asked as the member, entitles them to each dataset. In `request` the request has the member's access token sealed beside it: it must open with this node's key and be the one whose `token_digest` the member signed, LS Login's UserInfo must name the member as its `sub`, and the Passport it returns must pass the visa rules above; then REMS, as in `none`, when `BIOCHEF_REMS_URL` is set. REMS entitles per dataset, so another version's approval would count otherwise. In `own` the same token is exchanged, the first time, for one the node keeps, and the node's token is used from then on. A token that fails any of this refuses the request as `visa_missing`; LS Login, REMS or the archive out of reach leaves it for the next tick. Once checked, the sealed token is cleared from the request, whatever the verdict. An accepted request then runs in the API process. An accepted request whose run did not start, because the process stopped between the verdict and the start or because the start failed, is given as `failed` with `system_error` on the next tick, with the event `node.request.run_not_started`, and the member sends a new request. Until the payload maps its inputs, a provisional convention applies: each input node takes the one dataset file named after it (`reads` takes `reads` or `reads.fastq`). The files are listed before the checks, and a workflow whose inputs they do not give is refused at check 11 (`dataset_not_bound`), never guessed. Folder bindings are read under `BIOCHEF_LOCAL_ROOT`, and `type: sda` bindings from the archive with the member's access token (in `request` the request's, held in memory for the run; in `own` the node's), which never reaches the environment, the workspace or a log. A node in `none` refuses `sda` bindings at start, since it never has the token. An archive that refuses the token or cannot be reached while a run stages its files fails that run, with the reason: the member sends a new request, with a new token.
 

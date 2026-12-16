@@ -110,6 +110,10 @@ class Run:
         self.exit_code = None
         self.request_id = None
         """The node request behind this run, on a node. None for the plain API."""
+        self.task_id = None
+        self.attempt = None
+        """The coordinator's task and attempt that brought the request, when one
+        did: the attempt current when the run started."""
         self.pgid = None
         """The process group executing this run, once there is one.
 
@@ -186,7 +190,8 @@ class RunStore:
         if self.observer is not None and run is not None:
             self.observer(run)
 
-    def create(self, caller=None, authenticated_by=None) -> Run:
+    def create(self, caller=None, authenticated_by=None, request_id=None,
+               task_id=None, attempt=None) -> Run:
         with self._lock:
             self._evict_if_needed()
             run = Run(uuid.uuid4().hex)
@@ -196,6 +201,9 @@ class RunStore:
             # one that is late.
             run.caller = caller
             run.authenticated_by = authenticated_by
+            run.request_id = request_id
+            run.task_id = task_id
+            run.attempt = attempt
             self._record_state(run, RunState.QUEUED)
             self._runs[run.run_id] = run
         self._notify(run)
@@ -204,6 +212,11 @@ class RunStore:
     @staticmethod
     def _record_state(run: Run, state: RunState,
                       error: Optional[str] = None) -> None:
+        # A request's run names its request, and the coordinator's task and
+        # attempt when a task brought it. A run of the plain API has none of
+        # them, and its event keeps exactly the fields it always had.
+        about = {name: value for name in ("request_id", "task_id", "attempt")
+                 if (value := getattr(run, name, None)) is not None}
         audit.record(
             "run.state",
             run_id=run.run_id,
@@ -216,6 +229,7 @@ class RunStore:
             caller=getattr(run, "caller", None),
             authenticated_by=getattr(run, "authenticated_by", None),
             error=error if error is not None else run.error,
+            **about,
         )
 
     def discard(self, run_id: str) -> None:

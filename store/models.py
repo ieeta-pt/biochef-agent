@@ -201,7 +201,7 @@ class Request(SQLModel, table=True):
     failed_check: Optional[str] = None
     run_id: Optional[str] = None
     # The same request_id delivered again: it joins the run or repeats the refusal
-    # (section 6.3, check 6), and only the count and the last time are kept.
+    # (section 6.3, check 7), and only the count and the last time are kept.
     repeats: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     last_repeat_at: Optional[datetime] = _moment(nullable=True)
     # The member's access token for this node (section 6.8): its digest, as the
