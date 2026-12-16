@@ -19,7 +19,7 @@ to do about them is in `UPGRADING.md`.
 
 - **A node refuses a `request_id` outside the rule.** A delivered request whose `request_id` is not 1 to 128 ASCII letters, digits, `_` or `-` is refused as not a signed request, as an empty id already was.
 
-- **A key a newer version no longer lists stops at once.** A newer study version signed with the proposer key the approved version lists decides who may sign, whatever its state: a request signed with a key it no longer lists for the member is refused as `key_not_listed` (migration 0016, run `python -m store migrate`), and no result is sealed or posted to such a key. The approved version still decides what runs.
+- **A key a newer version no longer lists stops at once.** A newer study version signed with the proposer key the approved version lists decides who may sign, whatever its state: a request from a member whose signing key or result key it no longer lists is refused as `key_not_listed` (migration 0016, run `python -m store migrate`), and no result is sealed or posted to such a key, not even once the approved version is withdrawn. The approved version still decides what runs.
 
 ### Added
 

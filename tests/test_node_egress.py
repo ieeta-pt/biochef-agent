@@ -1059,6 +1059,48 @@ def test_a_member_a_newer_version_keeps_is_sealed_as_before(engine_b, tmp_path):
     assert run_of(engine_b).egress_state == "sent"
 
 
+def withdraw(engine, number):
+    with db.writing(engine) as session:
+        row = repo.study_version_named(session, "st-01", number)
+        repo.withdraw_study_version(session, row.id, now=NOW)
+
+
+def approve(engine, number, *members):
+    with db.writing(engine) as session:
+        row = repo.study_version_named(session, "st-01", number)
+        for name in members:
+            repo.mark_identity_verified(session, row.id, name,
+                                        {"sub": f"{name}@example.org"})
+        repo.approve_study_version(session, row.id, now=NOW)
+
+
+def test_withdrawing_the_approved_version_brings_no_key_back(engine_b, tmp_path):
+    newer(engine_b, {"p": (SAME, "age1p")})
+    withdraw(engine_b, 1)
+    review(engine_b, egress.release)
+    assert only_a_notice(send(engine_b).posted)
+    withheld_for_keys(engine_b, tmp_path)
+
+
+def test_withdrawing_the_version_that_took_a_member_out_brings_no_key_back(
+        engine_b, tmp_path):
+    # Signed with another proposer key, so only its approval took b out.
+    newer(engine_b, {"p": (OTHER, "age1p")})
+    approve(engine_b, 2, "p")
+    withdraw(engine_b, 2)
+    review(engine_b, egress.release)
+    assert only_a_notice(send(engine_b).posted)
+    withheld_for_keys(engine_b, tmp_path)
+
+
+def test_a_member_every_version_lists_is_sealed_after_a_withdrawal(engine_b):
+    newer(engine_b, {"p": (SAME, "age1p"), "b": (SAME, str(RESULT.to_public()))})
+    withdraw(engine_b, 1)
+    review(engine_b, egress.release)
+    assert len(send(engine_b).posted) == 1
+    assert run_of(engine_b).egress_state == "sent"
+
+
 def test_a_result_kept_for_the_next_attempt_is_checked_again(engine_b, tmp_path):
     assert sealed_then_lost(engine_b).posted == []
     assert run_of(engine_b).egress_state == "released"

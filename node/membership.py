@@ -7,6 +7,9 @@ the same signing key for them. node/intake.py keeps a version only when it
 verifies against the key it lists for its proposer, so such a version was signed
 with the proposer key this node approved. A newer version signed with any other
 key takes nobody out until the data manager approves it.
+
+Withdrawing the approved version brings no key back: with none approved, the last
+one this node approved stands in its place, for the results still to leave.
 """
 
 from store import repo
@@ -25,12 +28,12 @@ def _proposer_key(session, version):
 
 
 def deciding_version(session, study_id):
-    """The version that decides who is in the study, or None with no approved one.
+    """The version that decides who is in the study, or None when none was approved.
 
     The highest newer version that counts, whatever its state, or else the approved
-    one.
+    one. With none approved now, the last one withdrawn takes its place.
     """
-    approved = repo.approved_version(session, study_id)
+    approved = repo.last_approved_version(session, study_id)
     if approved is None:
         return None
     key = _proposer_key(session, approved)
