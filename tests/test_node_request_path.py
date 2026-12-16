@@ -102,8 +102,9 @@ def path(engine, data, *, mode="request", vault=None, visas=None, rems=None,  # 
          client=None):
     started = []
 
-    def start(request_id, workflow, inputs, sources):
+    def start(request_id, workflow, inputs, sources, **task):
         started.append((request_id, workflow, inputs, sources))
+        made.task_given.append(task)
         return "run-1"
 
     if mode == "none":
@@ -116,6 +117,7 @@ def path(engine, data, *, mode="request", vault=None, visas=None, rems=None,  # 
                        visa_check=None if mode == "none" else REQUIRED, start=start,
                        local_root=data)
     made.started = started
+    made.task_given = []
     return made
 
 
@@ -701,3 +703,217 @@ def test_nothing_is_shown_before_ls_login_answers_the_node_client(engine, data):
     path(engine, data, mode="own").tick(NOW)
     with db.reading(engine) as session:
         assert repo.node_status(session) is None
+
+
+# An accepted request whose run did not start (#165)
+
+
+def run_not_started_events(trail):
+    import json
+    return [json.loads(line) for line in trail.read_text().splitlines()
+            if '"node.request.run_not_started"' in line]
+
+
+def with_task(engine, request_id="req_1"):  # noqa: F811
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="task-1", attempt=1, lease_id="lease-1",
+                      request_id=request_id, now=NOW)
+
+
+def task_now(engine):  # noqa: F811
+    with db.reading(engine) as session:
+        task = repo.get_task(session, "task-1", 1)
+        ends = [(row.task_id, state, reason)
+                for row, state, reason in repo.task_ends_to_report(session)]
+        return repo.task_state(session, task), ends
+
+
+def runs_of(engine, request_id="req_1"):  # noqa: F811
+    from sqlmodel import select
+    from store.models import RunSummary
+    with db.reading(engine) as session:
+        return [(row.run_id, row.state, row.ended_at is not None) for row in session.exec(
+            select(RunSummary).where(RunSummary.request_id == request_id))]
+
+
+def left_accepted(engine, *, mirrored=None):  # noqa: F811
+    """What a process that stopped between the verdict and link_run leaves: the
+    request accepted with no run, its token cleared, its task held, and, when
+    `mirrored` names a state, the run's row as the mirror last wrote it."""
+    from store.states import Verdict
+    deliver(engine)
+    with_task(engine)
+    with db.writing(engine) as session:
+        repo.set_verdict(session, "req_1", Verdict.ACCEPTED)
+        repo.get_request(session, "req_1").sealed_token = None
+        if mirrored is not None:
+            # settle_lost_runs ends a run this process no longer holds at start.
+            ended = NOW if mirrored == "SYSTEM_ERROR" else None
+            repo.save_run(session, "run-old", state=mirrored, request_id="req_1",
+                          started_at=NOW, ended_at=ended)
+
+
+def counting(path_made):
+    calls = []
+
+    def start(*args, **task):
+        calls.append(args)
+        return "run-1"
+
+    path_made.start = start
+    return calls
+
+
+def assert_settled(engine, trail, run_id=None):  # noqa: F811
+    accepted, failed_check, linked = verdict(engine)
+    assert (accepted, failed_check) == ("accepted", None) and linked is not None
+    assert run_id is None or linked == run_id
+    assert runs_of(engine) == [(linked, "SYSTEM_ERROR", True)]
+    assert task_now(engine) == ("failed", [("task-1", "failed", "system_error")])
+    assert [(event["request_id"], event["run_id"])
+            for event in run_not_started_events(trail)] == [("req_1", linked)]
+
+
+def test_an_accepted_request_whose_start_raises_ends_with_system_error(  # noqa: F811
+        engine, data, tmp_path):
+    deliver(engine)
+    with_task(engine)
+    step = path(engine, data)
+
+    def start(*args, **task):
+        raise RuntimeError("the API loop is gone")
+
+    step.start = start
+    step.tick(NOW)
+    assert_settled(engine, tmp_path / "audit.jsonl")
+
+
+def test_a_request_left_accepted_with_no_run_ends_with_system_error(  # noqa: F811
+        engine, data, tmp_path):
+    left_accepted(engine)
+    assert task_now(engine) == ("queued", [])
+    step = path(engine, data)
+    calls = counting(step)
+    step.tick(NOW)
+    assert calls == []
+    assert_settled(engine, tmp_path / "audit.jsonl")
+
+
+@pytest.mark.parametrize("mirrored", ["SYSTEM_ERROR", "RUNNING"])
+def test_a_run_an_earlier_process_mirrored_is_the_one_linked(  # noqa: F811
+        engine, data, tmp_path, mirrored):
+    left_accepted(engine, mirrored=mirrored)
+    step = path(engine, data)
+    calls = counting(step)
+    step.tick(NOW)
+    assert calls == []
+    assert_settled(engine, tmp_path / "audit.jsonl", run_id="run-old")
+
+
+def test_an_accepted_request_with_its_run_is_left_alone(engine, data, tmp_path):  # noqa: F811
+    deliver(engine)
+    with_task(engine)
+    step = path(engine, data)
+
+    def start(request_id, *args, **task):
+        with db.writing(engine) as session:
+            repo.save_run(session, "run-1", state="RUNNING", request_id=request_id,
+                          started_at=NOW)
+        return "run-1"
+
+    step.start = start
+    step.tick(NOW)
+    step.tick(NOW)
+    assert verdict(engine) == ("accepted", None, "run-1")
+    assert runs_of(engine) == [("run-1", "RUNNING", False)]
+    assert task_now(engine) == ("running", [])
+    assert run_not_started_events(tmp_path / "audit.jsonl") == []
+
+
+@pytest.mark.parametrize("mirrored", [None, "RUNNING"])
+def test_settling_a_request_twice_changes_nothing(engine, data, tmp_path, mirrored):  # noqa: F811
+    left_accepted(engine, mirrored=mirrored)
+    step = path(engine, data)
+    counting(step)
+    step.tick(NOW)
+    first = verdict(engine)
+    step.tick(NOW)
+    assert verdict(engine) == first
+    assert len(runs_of(engine)) == 1
+    assert len(run_not_started_events(tmp_path / "audit.jsonl")) == 1
+
+
+# The audit events of a request's run name the request and the task (#167)
+
+
+def run_events(trail, run_id):
+    import json
+    return [event for event in map(json.loads, trail.read_text().splitlines())
+            if event["event"] == "run.state" and event["run_id"] == run_id]
+
+
+def started_for_real(engine, data, monkeypatch):  # noqa: F811
+    """A request path whose start is main.start_request_run, with a run that moves
+    to RUNNING and goes no further."""
+    import asyncio
+
+    import main
+    from runs import RunState
+
+    async def execute(run_id, workflow, inputs, sources=None):
+        main.RUNS.advance(run_id, RunState.INITIALIZING)
+        main.RUNS.advance(run_id, RunState.RUNNING)
+
+    loop = asyncio.new_event_loop()
+    monkeypatch.setattr(main, "_execute", execute)
+    monkeypatch.setattr(main, "API_LOOP", loop)
+    step = path(engine, data)
+    step.start = main.start_request_run
+    return step, loop
+
+
+def tick_and_run(step, loop):
+    import asyncio
+    try:
+        step.tick(NOW)
+        loop.run_until_complete(asyncio.sleep(0.05))
+    finally:
+        loop.close()
+
+
+def test_a_run_a_task_brought_names_the_request_task_and_attempt(  # noqa: F811
+        engine, data, monkeypatch, tmp_path):
+    deliver(engine)
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="t-1", attempt=1, lease_id="l-1",
+                      request_id="req_1", now=NOW)
+    step, loop = started_for_real(engine, data, monkeypatch)
+    tick_and_run(step, loop)
+    accepted, _, run_id = verdict(engine)
+    assert accepted == "accepted" and run_id is not None
+    events = run_events(tmp_path / "audit.jsonl", run_id)
+    assert [event["state"] for event in events] == ["QUEUED", "INITIALIZING", "RUNNING"]
+    assert all((event["request_id"], event["task_id"], event["attempt"]) == ("req_1", "t-1", 1)
+               for event in events)
+
+
+def test_a_run_of_a_request_delivered_by_file_names_the_request_alone(  # noqa: F811
+        engine, data, monkeypatch, tmp_path):
+    deliver(engine)
+    step, loop = started_for_real(engine, data, monkeypatch)
+    tick_and_run(step, loop)
+    run_id = verdict(engine)[2]
+    events = run_events(tmp_path / "audit.jsonl", run_id)
+    assert [event["state"] for event in events] == ["QUEUED", "INITIALIZING", "RUNNING"]
+    assert all(event["request_id"] == "req_1" for event in events)
+    assert not any("task_id" in event or "attempt" in event for event in events)
+
+
+def test_the_stub_start_is_given_the_task_that_brought_the_request(engine, data):  # noqa: F811
+    deliver(engine)
+    with db.writing(engine) as session:
+        repo.put_task(session, task_id="t-1", attempt=2, lease_id="l-1",
+                      request_id="req_1", now=NOW)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert step.task_given == [{"task_id": "t-1", "attempt": 2}]

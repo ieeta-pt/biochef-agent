@@ -99,8 +99,9 @@ class EgressState(str, Enum):
     RELEASED = "released"
     WITHHELD = "withheld"
     SENT = "sent"
-    # Released, and given up on: the coordinator let go of the task (its lease,
-    # a cancel, a 404) or refused the result for good. Nothing more is tried.
+    # Released, and given up on: the coordinator canceled the task, refused the
+    # result for good, or no new attempt came within the retention time after
+    # it let go of one. Nothing more is tried.
     UNDELIVERED = "undelivered"
 
 

@@ -17,10 +17,13 @@ sent: what goes out is what was decided then.
 
 Messages are sent outside any transaction, and retried on the next tick while the
 coordinator cannot be reached. A released result's ciphertext is kept only until
-it is sent. When the coordinator no longer holds the message's task (a lease it
-let go, a cancel, a 404) or refuses the message for good (409, 422), the node
-stops trying and says so: the message is given up, its ciphertext dropped, the
-result ends `undelivered`, and the audit trail and the Run screen say why.
+it is sent. Losing an attempt is not losing the result: when the coordinator lets
+go of the attempt a released result was sealed for (a lease it no longer holds,
+a 404 on the post), that message is given up and its ciphertext dropped, the run
+stays `released`, and the result is sealed again for the next attempt of the same
+request. Only a cancel, a refusal for good (409, 422), or no new attempt within
+the retention time ends the result `undelivered`, and the audit trail and the Run
+screen say why. A withheld notice whose attempt is let go is given up with it.
 """
 
 import base64
@@ -54,6 +57,11 @@ EVENT_NOTICE = "node.egress.notice"
 EVENT_SENT = "node.egress.sent"
 EVENT_NOT_SENT = "node.egress.not_sent"
 EVENT_NOT_DELIVERED = "node.egress.not_delivered"
+EVENT_HELD = "node.egress.held_for_attempt"
+
+CANCELED = "canceled"
+"""The reason a task is lost when the coordinator cancels it: the one loss that
+ends a released result rather than holding it for the next attempt."""
 
 FINAL_STATUSES = (404, 409, 422)
 """What the coordinator answers that no retry changes: the task is not the node's
@@ -326,11 +334,20 @@ def seal_released(session, keys, workspace_of, *, node, keep_seconds, now=None):
     """Stage 3, in the caller's transaction: check, encrypt for the submitter, sign, keep.
 
     Each run on its own: one that fails is logged and tried again next time,
-    and neither stops the others nor undoes what was recorded for them.
+    and neither stops the others nor undoes what was recorded for them. A result
+    whose newest attempt the coordinator let go waits for the next attempt, up to
+    the retention time, and is sealed for it.
     """
     now = now or repo.utcnow()
     for run in repo.runs_in_egress_state(session, EgressState.RELEASED):
         if repo.message_of(session, run.run_id, MessageKind.RELEASED_RESULT) is not None:
+            continue
+        latest = repo.task_for_request(session, run.request_id)
+        # A canceled attempt is sealed for as before, and send_messages gives it up.
+        if (latest is not None and latest.lost_at is not None
+                and latest.lost_reason != CANCELED):
+            if (now - latest.lost_at).total_seconds() > keep_seconds:
+                _not_delivered(session, run, "no_attempt_in_time", now, keep_seconds)
             continue
         ws = workspace_of(run.run_id)
         if ws is None:
@@ -341,6 +358,15 @@ def seal_released(session, keys, workspace_of, *, node, keep_seconds, now=None):
                       keep_seconds=keep_seconds)
         except Exception:                            # noqa: BLE001
             logger.exception("could not seal the result of run %s", run.run_id)
+
+
+def _not_delivered(session, run, reason, now, keep_seconds):
+    """A released result that no attempt will carry: it ends undelivered, once."""
+    repo.set_egress_state(session, run.run_id, EgressState.UNDELIVERED, now,
+                          retain_seconds=keep_seconds)
+    logger.error("the released_result of run %s is given up: %s", run.run_id, reason)
+    audit.record(EVENT_NOT_DELIVERED, run_id=run.run_id, request_id=run.request_id,
+                 kind=MessageKind.RELEASED_RESULT.value, reason=reason)
 
 
 def _seal(session, keys, ws, run, *, node, now, keep_seconds):
@@ -399,9 +425,13 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
         with db.reading(bind) as session:
             task = repo.find_task(session, predicate["task_id"], predicate["attempt"])
             lost = None if task is None else task.lost_reason
+        held = kind == MessageKind.RELEASED_RESULT.value
         if lost is not None:
-            _give_up(bind, message_id, run_id, kind, f"task_{lost}",
-                     keep_seconds=keep_seconds, now=now)
+            if held and lost != CANCELED:
+                _hold_for_next_attempt(bind, message_id, run_id, kind, f"task_{lost}", now)
+            else:
+                _give_up(bind, message_id, run_id, kind, f"task_{lost}",
+                         keep_seconds=keep_seconds, now=now)
             continue
         try:
             coordinator.post_result(posted)
@@ -415,6 +445,10 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
                 with db.writing(bind) as session:
                     repo.mark_task_lost(session, task.task_id, task.attempt,
                                         "result_404", now)
+                if held:
+                    _hold_for_next_attempt(bind, message_id, run_id, kind, "result_404",
+                                           now)
+                    continue
             _give_up(bind, message_id, run_id, kind, f"result_{status}",
                      keep_seconds=keep_seconds, now=now)
             continue
@@ -428,6 +462,17 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
                              files=[{"file": entry["file"], "sha256": entry["sha256"]}
                                     for entry in passing(run)],
                              signed_by=keys.signing_fingerprint)
+
+
+def _hold_for_next_attempt(bind, message_id, run_id, kind, reason, now):
+    """The attempt is gone, the result is not: this message is given up and its
+    ciphertext dropped, the run stays released, and the next tick with a live
+    attempt seals the result for it."""
+    with db.writing(bind) as session:
+        repo.abandon_message(session, message_id, reason, now)
+        request_id = repo.get_run(session, run_id).request_id
+    logger.warning("the %s of run %s waits for the next attempt: %s", kind, run_id, reason)
+    audit.record(EVENT_HELD, run_id=run_id, request_id=request_id, kind=kind, reason=reason)
 
 
 def _give_up(bind, message_id, run_id, kind, reason, *, keep_seconds, now):

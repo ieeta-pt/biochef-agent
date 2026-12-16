@@ -20,12 +20,18 @@ AGENT_USER = "agent"
 TOKEN_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 """A request's token_digest: the SHA-256 of the sealed token's ciphertext bytes."""
 
+MAX_REQUEST_ID_CHARS = 128
+REQUEST_ID = re.compile(rf"\A[A-Za-z0-9_-]{{1,{MAX_REQUEST_ID_CHARS}}}\Z")
+"""A request_id: a primary key here, in audit lines, logs, outbox file names and the
+coordinator's paths: only characters safe in all of them, and no longer than a task_id."""
+
 SEALED_ENC = "age-x25519"
 MAX_SEALED_TOKEN_CHARS = 16_384
 """The coordinator's limit on a sealed token's base64 ciphertext (biochef-coordinator)."""
 
 EVENT_CHECKED = "node.request.checked"
 EVENT_HELD = "node.request.held"
+EVENT_RUN_NOT_STARTED = "node.request.run_not_started"
 
 
 class RequestError(Exception):
@@ -147,8 +153,10 @@ def _fields(raw):
             "token_digest": job.get("token_digest")}
     except (ValueError, KeyError, TypeError, AttributeError) as failure:
         raise RequestError(f"not a signed request: {type(failure).__name__}") from None
-    if not isinstance(fields["request_id"], str) or not fields["request_id"]:
-        raise RequestError("not a signed request: no request_id")
+    request_id = fields["request_id"]
+    if not (isinstance(request_id, str) and REQUEST_ID.fullmatch(request_id)):
+        raise RequestError("not a signed request: the request_id is not 1 to "
+                           f"{MAX_REQUEST_ID_CHARS} ASCII letters, digits, _ or -")
     digest = fields["token_digest"]
     if digest is not None and not (isinstance(digest, str) and TOKEN_DIGEST.fullmatch(digest)):
         raise RequestError("not a signed request: token_digest is not a sha256 digest")

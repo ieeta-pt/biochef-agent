@@ -10,6 +10,7 @@ waiting for it.
 """
 
 import unicodedata
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete, func, or_, update
@@ -557,6 +558,37 @@ def link_run(session, request_id, run_id):
     return row
 
 
+def accepted_without_run(session):
+    """Accepted requests whose run was never linked, oldest first: the run did not
+    start, or the process stopped before it was linked (node/request_path.py)."""
+    return list(session.exec(select(Request).where(
+        Request.verdict == Verdict.ACCEPTED.value, Request.run_id.is_(None))
+        .order_by(Request.received_at)))
+
+
+def settle_unstarted(session, request_id, now=None):
+    """Give an accepted request with no run the run it ends with. Returns its id.
+
+    A run of this request mirrored by an earlier process is the one linked, and
+    ended with SYSTEM_ERROR if it had not ended. With none, a new run is recorded
+    as ended with SYSTEM_ERROR. Either way the coordinator then hears `failed`
+    with `system_error`, unless the mirrored run had already ended otherwise.
+    """
+    now = now or utcnow()
+    found = session.exec(select(RunSummary).where(RunSummary.request_id == request_id)
+                         .order_by(RunSummary.started_at.desc())).first()
+    if found is None:
+        run_id = uuid.uuid4().hex
+        save_run(session, run_id, state="SYSTEM_ERROR", request_id=request_id,
+                 started_at=now, ended_at=now)
+    else:
+        run_id = found.run_id
+        if found.state in RUN_NOT_FINISHED:
+            save_run(session, run_id, state="SYSTEM_ERROR", ended_at=now)
+    link_run(session, request_id, run_id)
+    return run_id
+
+
 def find_request(session, request_id):
     """The request with this id, or None: how a repeat is told from a new one."""
     return session.get(Request, request_id)
@@ -703,9 +735,12 @@ def runs_in_egress_state(session, state):
         RunSummary.egress_state == state.value)))
 
 
+RUN_NOT_FINISHED = ("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")
+
+
 def runs_not_finished(session):
     return list(session.exec(select(RunSummary).where(
-        RunSummary.state.in_(("QUEUED", "INITIALIZING", "RUNNING", "CANCELING")))))
+        RunSummary.state.in_(RUN_NOT_FINISHED))))
 
 
 def runs_ready_for_egress(session):
@@ -768,9 +803,19 @@ def add_message(session, run_id, kind, document, now=None, *, ciphertext=None):
 
 
 def message_of(session, run_id, kind):
+    """The run's message of this kind that is not given up, or None."""
     return session.exec(select(OutgoingMessage).where(
         OutgoingMessage.run_id == run_id,
-        OutgoingMessage.kind == MessageKind(kind).value)).first()
+        OutgoingMessage.kind == MessageKind(kind).value,
+        OutgoingMessage.abandoned_at.is_(None))).first()
+
+
+def last_message_of(session, run_id, kind):
+    """The run's newest message of this kind, given up or not, or None."""
+    return session.exec(select(OutgoingMessage).where(
+        OutgoingMessage.run_id == run_id,
+        OutgoingMessage.kind == MessageKind(kind).value)
+        .order_by(OutgoingMessage.id.desc())).first()
 
 
 def unsent_messages(session):
@@ -1220,9 +1265,10 @@ def mark_task_ended(session, task_id, attempt, state, seq):
 
 def _withheld_notice_done(session, run_id):
     """Whether a withheld result's notice has left, or was given up."""
-    message = message_of(session, run_id, MessageKind.WITHHELD_RESULT)
-    return message is not None and (message.sent_at is not None
-                                    or message.abandoned_at is not None)
+    live = message_of(session, run_id, MessageKind.WITHHELD_RESULT)
+    if live is not None:
+        return live.sent_at is not None
+    return last_message_of(session, run_id, MessageKind.WITHHELD_RESULT) is not None
 
 
 def task_state(session, task, *, held=False):

@@ -221,6 +221,7 @@ class RequestPath:
             self._record_client(now)
 
     def _requests(self, now):
+        self._settle_unstarted(now)
         with db.reading(self.bind) as session:
             if repo.site_list_expired(session, now):
                 return      # held, unchecked, until the site list is current (7.4)
@@ -344,14 +345,38 @@ class RequestPath:
             return
         workflow = result.payload["workflow"]
         source = RequestInputs(self.sda, self._staging_token(version.id, key.member, token))
+        # The task that brought the request, for the run's audit events. A request
+        # delivered by file has none.
+        with db.reading(self.bind) as session:
+            task = repo.task_for_request(session, request_id)
         try:
             run_id = self.start(request_id, workflow, inputs.matched,
-                                {RequestInputs.name: source})
+                                {RequestInputs.name: source},
+                                task_id=task.task_id if task else None,
+                                attempt=task.attempt if task else None)
         except Exception:                            # noqa: BLE001
             logger.exception("request %s was accepted but its run did not start", request_id)
+            with db.writing(self.bind) as session:
+                self._settle(session, request_id, now)
             return
         with db.writing(self.bind) as session:
             repo.link_run(session, request_id, run_id)
+
+    def _settle_unstarted(self, now):
+        """Accepted requests with no run, left by an earlier process that stopped
+        between the verdict and the run. The tick is sequential, so none of them is
+        being started now. Each ends as a run with SYSTEM_ERROR: the member sends a
+        new request."""
+        with db.writing(self.bind) as session:
+            for row in repo.accepted_without_run(session):
+                logger.warning("request %s was accepted and its run never started; "
+                               "it ends with SYSTEM_ERROR", row.request_id)
+                self._settle(session, row.request_id, now)
+
+    @staticmethod
+    def _settle(session, request_id, now):
+        run_id = repo.settle_unstarted(session, request_id, now)
+        audit.record(requests.EVENT_RUN_NOT_STARTED, request_id=request_id, run_id=run_id)
 
     def _verdict(self, request_id, visas, inputs, now):
         """Run the checks and record the verdict. The sealed token is cleared in the

@@ -1047,10 +1047,13 @@ API_LOOP = None
 """The API process's event loop, where a node's runs execute like any other."""
 
 
-def start_request_run(request_id, workflow, inputs, sources):
-    """Start the run of an accepted request, from the worker's thread. Returns its id."""
-    run = RUNS.create(caller=None, authenticated_by="node")
-    run.request_id = request_id
+def start_request_run(request_id, workflow, inputs, sources, *, task_id=None, attempt=None):
+    """Start the run of an accepted request, from the worker's thread. Returns its id.
+
+    The request, and the task and attempt that brought it, are the run's before its
+    first audit event."""
+    run = RUNS.create(caller=None, authenticated_by="node", request_id=request_id,
+                      task_id=task_id, attempt=attempt)
     # The sources hold no token: an archive fetch asks the vault for one when it
     # stages its file (node/request_path.RequestInputs).
     asyncio.run_coroutine_threadsafe(
@@ -1312,12 +1315,9 @@ async def capacity():
             "by_state": counts,
         },
         "retained": {"runs": RUNS.retained(), "cap": MAX_RUNS},
-        # Null, not []. The DataSource interface is now in this tree, but
-        # neither provider it ships with can enumerate what a site holds: an
-        # upload source has nothing until a caller sends it, and a localpath
-        # source has a root directory rather than a catalogue. So this build
-        # still cannot answer, and [] would read as "this site holds none".
-        # A provider that can enumerate -- DRS (#80) -- is what fills this in.
+        # Null, not []. The plain API has no catalogue of what a site holds. A
+        # node's datasets are its bindings, listed on the data manager's page
+        # and not published here, and [] would read as "this site holds none".
         "datasets": None,
     }
 
