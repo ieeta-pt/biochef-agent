@@ -2,46 +2,38 @@
 
 Two ways to run the agent on one machine:
 
-- **This repository's stack:** a registry, the agent and the editor, with one `docker compose up`. Use it to work on the agent itself.
-- **The local TRE:** `make up` in [biochef-infra](https://github.com/ieeta-pt/biochef-infra) runs the whole platform with simulated silos, and builds the agent from this repository's `Dockerfile`. Its docs are in biochef-infra's `docs/local-build.md`.
+- **This repository's stack:** a registry, the agent and its page, with one command. Use it to work on the agent itself.
+- **The whole platform:** `make up` in [biochef-infra](https://github.com/ieeta-pt/biochef-infra) runs BioChef with simulated silos, each with an agent of its own, from the same image. Its docs are in biochef-infra's `docs/local-build.md`.
 
-Both are development setups: plain HTTP, no real data, bound to `127.0.0.1`.
+Both are development setups, for invented data only.
 
 ## How the agent talks
 
-In BioChef nothing connects to an agent. The editor submits jobs to the coordinator, and each agent, inside its silo, polls the coordinator for them. The agent opens every connection: to the coordinator, and to a registry for tools.
+Nothing connects to a node's agent from outside its silo. The agent opens every connection: it polls the coordinator for studies and requests, posts decisions and results back, and fetches tools from a registry.
 
-The coordinator's side of this is not built yet, so for now you call the agent directly, from the same machine (below).
-
-The agent also has a frontend of its own: the agent page (`python -m ui`), where a node's data manager approves studies and workflows, follows runs and releases outputs. It is a separate process on its own port, reachable only inside the TRE, and it is not in this stack. It is a different thing from the editor, which researchers use.
+The agent page is a second process (`python -m ui`), where a node's data manager approves studies and workflows, follows runs and releases outputs. It is reachable only from inside the silo, through whatever login the TRE puts in front of it. It is not the editor, which researchers use.
 
 ## This repository's stack
 
-You need Docker with Compose v2, and the editor checked out beside this repository, as the biochef-infra submodules are:
+You need Docker with Compose v2. From the root of the repository:
 
 ```
-.
-├── biochef-agent      # you are here
-└── biochef-app        # the editor
-```
-
-From `biochef-agent`:
-
-```
-docker compose up --build
+docker compose -f infra/docker/compose.yaml up --build
 ```
 
 | | |
 |---|---|
-| the editor | <http://localhost:3000> |
 | the agent | <http://localhost:8000/docs> |
+| the agent page | <http://localhost:8081> |
 | the registry | <http://localhost:5000/v2/> |
 
 `./ci/stack_smoke.sh` checks that each one answers; CI runs the same script.
 
-The registry starts empty, so a workflow that names a tool fails at the pull until the tool is published there. Publish with [biochef-hub](https://github.com/ieeta-pt/biochef-hub), pointed at `REGISTRY_URL=localhost:5000` and `REGISTRY_INSECURE=true`. Because this registry has no signed catalogue, the compose file sets `BIOCHEF_TOOL_CATALOG=off`.
+**The agent** here is not a node: it has no coordinator and no members, and you call it directly.
 
-Steps run with the `subprocess` runner, which does not keep a step off the network, so the compose file also sets `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false`, and the agent audits that at start. This stack is for development: never point it at data that may not leave.
+**The page** is what `./run-ui.sh --dev` starts: invented studies and runs, and a fixed user, marked in red on every page. It shows the screens, not what the agent beside it runs. To approve a study, tick that the data access committee granted access.
+
+**The registry** starts empty, so a workflow that names a tool fails at the pull until the tool is published there. Publish with [biochef-hub](https://github.com/ieeta-pt/biochef-hub), pointed at `REGISTRY_URL=localhost:5000` and `REGISTRY_INSECURE=true`. Because this registry has no signed catalogue, the compose file sets `BIOCHEF_TOOL_CATALOG=off`.
 
 ## Calling the agent
 
@@ -49,38 +41,60 @@ Open <http://localhost:8000/docs>, or post a workflow and its inputs:
 
 ```
 curl -F "biochef_workflow=<workflow.json" -F files=@input.fasta \
-     http://localhost:8000/convert -o results.zip
+     http://localhost:8000/convert -o results.json
 ```
 
-Use `<` (the workflow is a form field) and keep the quotes, or the agent answers 422.
+Use `<` (the workflow is a form field) and keep the quotes, or the agent answers 422. Each output comes back in the JSON, base64 encoded.
 
-## The agent in the local TRE
+## What `subprocess` does not isolate
 
-In `make up`, each silo runs this image. What it needs there:
+This stack, and the silos of `make up`, run steps with the `subprocess` runner, in the agent's own container. A step can reach what the agent can:
+
+- every address the agent's network allows;
+- the agent's own API;
+- the agent's files. On a node that includes its signing key and its database.
+
+The agent refuses this runner unless `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false`, and records that choice in its audit trail at every start. Use it only with invented data and keys made for this machine.
+
+A node with real data leaves that setting on and runs steps with Podman or Apptainer, where each step gets no network, only its own workspace, and a clean environment. The README says what each runner guarantees.
+
+## The image
+
+`infra/docker/dockerfile/agent.Dockerfile` builds one image for every process of a node:
+
+| Process | Command |
+|---|---|
+| API (the default) | `uvicorn main:app --host 0.0.0.0 --port 8000` |
+| page | `python -m ui` |
+| keys, once | `python -m node.keys init --out <dir>` |
+| database, at each update | `python -m store migrate` |
+
+It runs as an unprivileged user (uid 10001) that cannot change the code in `/app`. Everything it keeps goes under `/data`, so mount a volume there.
+
+## Settings a node needs
+
+`.env.example` lists every setting. These are the ones a node in a silo cannot do without:
 
 | | |
 |---|---|
-| Network | An internal network with no published port. Its only ways out are the coordinator and, under avenue A, the global registry, both through the silo's egress proxy |
-| Tools | `REGISTRY_URL` names the global registry (avenue A) or the silo's own registry (avenue B), picked in the silo's `.env`. `REGISTRY_INSECURE=true`, because the local registries are plain HTTP |
-| Catalogue | Left at `required`. The local registries are seeded from production, signed catalogue included |
-| Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` are placeholders for a registry without authentication. Leave them set: defined but empty, the first tool the agent fetches fails, because the registry client then asks for a user name |
-| Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the silo's synthetic data store |
-| Isolation | The agent refuses the `subprocess` runner unless `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` (#122). A silo that runs steps in the agent's own container sets it, and the agent audits that at start |
-| Who calls it | Only the silo's shell (`make shell`), until the agent polls the coordinator |
-| Agent page | It runs next to the agent as a second process, on its own port or unix socket, reachable from inside the silo only, never published |
-| Steps | In the agent's own container for now; the container is the boundary on a laptop |
-
-The image runs as an unprivileged user (uid 10001), and `/app` is writable by it, because the agent writes uploads and tool bundles under its working directory.
+| Tools | `REGISTRY_URL` names the global registry, or a registry inside the silo that holds a copy of it. The signed catalogue names the registry it was published for, and the agent refuses it from any other name, so a copy has to answer to the same name inside the silo |
+| Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` are placeholders for a registry without authentication. Leave them set: defined but empty, the registry client asks for a user name, and the first tool the agent fetches fails |
+| Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the directory with the datasets |
+| Runs | `BIOCHEF_RUN_ROOT` is a directory that exists and that the agent owns |
+| Results | `BIOCHEF_EGRESS_MODE` is `manual` or `airlock`. Setting it is what makes the agent a node |
+| Visas | `BIOCHEF_PASSPORT_VISA_ISSUERS`, `BIOCHEF_PASSPORT_REQUIRE_VISA` and `BIOCHEF_PASSPORT_VISA_MAX_AGE` |
+| Page | `BIOCHEF_UI_IDENTITY=header`, and who may set that header |
 
 ## Changing this stack
 
+Every command below starts with `docker compose -f infra/docker/compose.yaml`.
+
 | What you want | How |
 |---|---|
-| other ports | `AGENT_PORT=9000 docker compose up`, also `REGISTRY_PORT` and `FRONTEND_PORT` |
-| the editor elsewhere | `FRONTEND_CONTEXT=/path/to/biochef-app docker compose up` |
-| agent logs | `docker compose logs -f agent` |
-| a shell in the agent | `docker compose exec agent sh` |
-| your agent changes | `docker compose up --build agent`; editor changes reload on their own |
-| start over | `docker compose down -v`, which also empties the registry |
+| other ports | `AGENT_PORT=8100` before the command, also `REGISTRY_PORT` and `PAGE_PORT` |
+| agent logs | `logs -f agent` |
+| a shell in the agent | `exec agent sh` |
+| your agent changes | `up --build` |
+| start over | `down -v`, which also empties the registry and the page's data |
 
-Every port binds to `127.0.0.1`. `BIND_HOST=0.0.0.0` makes the stack reachable from your network, where anyone can call the agent and push to the registry, so use it only on a network you trust.
+Every port binds to `127.0.0.1`. `BIND_HOST=0.0.0.0` makes the agent and the registry reachable from your network, where anyone can call the agent and push to the registry, so use it only on a network you trust. The page stays on this machine.

@@ -1,4 +1,10 @@
-# The agent, as a container.
+# The agent, as a container. The build context is the repository's root:
+#
+#   docker compose -f infra/docker/compose.yaml build
+#
+# One image for every process of a node: the API (the default command), the page
+# (`python -m ui`), the keys (`python -m node.keys`) and the database
+# (`python -m store migrate`).
 #
 # Debian rather than alpine: snakemake shells out for every rule and the tools
 # it runs are ordinary glibc binaries pulled from the registry, so a musl base
@@ -19,14 +25,16 @@ COPY . .
 # them as uid 0 would leave the container boundary as the only thing between an
 # untrusted binary and everything the container can reach.
 #
-# /app has to be writable by that user: this version of the agent writes uploads
-# to ./tmp and pulls each tool bundle into a directory named after it, both
-# relative to the working directory.
+# The code in /app stays root's, so a step cannot rewrite the agent that runs it.
+# Everything the agent keeps goes under /data: mount a volume there, and it takes
+# this owner the first time.
 RUN useradd --create-home --uid 10001 agent \
- && chown -R agent:agent /app
+ && install -d -o agent -g agent -m 0750 /data
 USER agent
 
-ENV PYTHONUNBUFFERED=1
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    BIOCHEF_TOOL_CACHE=/data/tool-cache
 
 EXPOSE 8000
 
