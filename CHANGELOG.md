@@ -35,6 +35,8 @@ to do about them is in `UPGRADING.md`.
 
 ### Fixed
 
+- **`python -m store migrate` works on a node that has runs.** SQLite rebuilds a table to change it, and the foreign keys refused that while a run pointed at its request, or a message at its run, so migrations 0014 and 0016 stopped with `FOREIGN KEY constraint failed` and the node could not start. They are now checked as each migration ends, and one that would leave a row pointing at nothing is undone.
+
 - **An accepted request whose run did not start no longer stays queued.** If the process stopped between the verdict and the start, or the start failed, the next tick ends the request as a run with `SYSTEM_ERROR`, so the coordinator hears `failed` with `system_error` and the member can send a new request (`node.request.run_not_started`).
 
 - **A released result survives a lost attempt.** When the coordinator let go of the attempt a result was sealed for, by a lease it no longer held or a 404 on the post, the result ended `undelivered`; it now waits for the next attempt of the same request and is sealed for it, and only a cancel or no new attempt within the retention time ends it undelivered.
