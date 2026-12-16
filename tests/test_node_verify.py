@@ -551,6 +551,22 @@ def test_7_a_delivery_with_no_request_id_is_no_request(engine, raw):
                              visas=NO_VISA, now=NOW)
 
 
+@pytest.mark.parametrize("request_id", ["r" * 129, "rq/1", "rq.1", "rq 1", "rq:1",
+                                        "rq_\u00e9"])
+def test_7_a_request_id_outside_the_rule_is_no_request(engine, request_id):
+    with pytest.raises(RequestError):
+        deliver(engine, request_id=request_id)
+    with db.reading(engine) as session:
+        assert repo.find_request(session, request_id) is None
+
+
+@pytest.mark.parametrize("request_id", ["rq_5b8e", "a", "Az09" * 32, "rq-1_b"])
+def test_7_a_request_id_inside_the_rule_is_delivered_as_before(engine, request_id):
+    deliver(engine, request_id=request_id)
+    with db.reading(engine) as session:
+        assert repo.find_request(session, request_id).verdict is not None
+
+
 # 8 cannot_decrypt
 
 
