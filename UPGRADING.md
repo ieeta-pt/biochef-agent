@@ -91,7 +91,7 @@ Before this change the API process started against an older database and failed 
 
 ### What to do
 
-Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0016: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), and the refusal code `key_not_listed` (0016).
+Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0017: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), and the refusal code `key_not_listed` (0016), and the refusal codes `token_invalid` and `access_revoked` (0017).
 
 ## A node needs `BIOCHEF_MEMBER_TOKEN`
 

@@ -826,6 +826,26 @@ def test_10_settings_without_a_usable_age(monkeypatch, value):
         VisaCheck.from_settings()
 
 
+class Refusing:
+    """Check 10 not passing, saying why or not."""
+
+    def __init__(self, refusal=None):
+        if refusal is not None:
+            self.refusal = refusal
+
+    def allow(self, tokens, ls_aai_id, values, now):
+        return False
+
+
+@pytest.mark.parametrize("refusal,code", [
+    (None, Code.VISA_MISSING),
+    (Code.TOKEN_INVALID, Code.TOKEN_INVALID),
+    (Code.ACCESS_REVOKED, Code.ACCESS_REVOKED),
+])
+def test_10_the_code_is_the_one_check_10_gives(engine, refusal, code):
+    assert run(engine, visas=Refusing(refusal)).failed_check is code
+
+
 # 11 dataset_not_bound
 
 

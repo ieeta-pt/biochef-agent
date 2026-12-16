@@ -1187,6 +1187,12 @@ def open_applications_before(session, version, member):
     return found
 
 
+def rems_revoked(session, version, member):
+    """Whether REMS shows this member's application for this version as revoked."""
+    row = acceptance_of(session, version.id, member)
+    return row is not None and row.rems_state == "application.state/revoked"
+
+
 def rems_approved(session, version, member=None):
     """Whether REMS approved this member's application for this version.
 

@@ -38,7 +38,8 @@ CHECK_LABELS = {
     "workflow_not_approved": "workflow not approved",
     "dataset_not_in_study": "dataset not in study", "expired": "expired",
     "replay": "replay", "cannot_decrypt": "cannot decrypt",
-    "hash_mismatch": "hash mismatch", "visa_missing": "visa missing",
+    "hash_mismatch": "hash mismatch", "token_invalid": "token invalid",
+    "visa_missing": "visa missing", "access_revoked": "access revoked",
     "dataset_not_bound": "dataset not bound",
 }
 
@@ -639,9 +640,11 @@ def _check_marks(request):
     stop = None
     if request.verdict == Verdict.REFUSED.value:
         stop = request.failed_check
-        # The second way check 1 refuses marks the same line.
+        # The other ways checks 1 and 10 refuse mark the same lines.
         if stop == "key_not_listed":
             stop = "bad_signature"
+        elif stop in ("token_invalid", "access_revoked"):
+            stop = "visa_missing"
     marks, reached = [], True
     for code, text in REQUEST_CHECKS:
         if not reached:

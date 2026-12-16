@@ -95,6 +95,28 @@ def test_key_not_listed_comes_with_0016_and_goes_with_it(tmp_path):
     assert migrate.is_current(engine)
 
 
+def test_the_check_10_codes_come_with_0017_and_turn_back_into_visa_missing(tmp_path):
+    """0017: token_invalid and access_revoked; going down, they are visa_missing again."""
+    url, engine = fresh_database(tmp_path)
+    codes = {"req_1": "token_invalid", "req_2": "access_revoked", "req_3": "expired"}
+    with db.writing(engine) as session:
+        for request_id, code in codes.items():
+            add_request(session, request_id)
+            repo.set_verdict(session, request_id, Verdict.REFUSED, failed_check=code)
+    migrate.downgrade(url, "0016")
+    with engine.connect() as connection:
+        rows = dict(connection.exec_driver_sql(
+            "SELECT request_id, failed_check FROM request").all())
+    assert rows == {"req_1": "visa_missing", "req_2": "visa_missing", "req_3": "expired"}
+    for code in ("token_invalid", "access_revoked"):
+        with pytest.raises(Exception, match="CHECK"):
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    f"UPDATE request SET failed_check = '{code}' WHERE request_id = 'req_1'")
+    migrate.upgrade(url)
+    assert migrate.is_current(engine)
+
+
 def test_the_command_line_migrates_the_configured_database(tmp_path):
     url = f"sqlite:///{tmp_path}/cli.db"
     subprocess.run([sys.executable, "-m", "store", "migrate"], cwd=REPO_ROOT,
