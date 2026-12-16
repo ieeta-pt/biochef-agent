@@ -19,7 +19,7 @@ to do about them is in `UPGRADING.md`.
 
 - **A node refuses a `request_id` outside the rule.** A delivered request whose `request_id` is not 1 to 128 ASCII letters, digits, `_` or `-` is refused as not a signed request, as an empty id already was.
 
-- **A key a newer version no longer lists stops at once.** A newer study version signed with the proposer key the approved version lists decides who may sign, whatever its state: a request signed with a key it no longer lists for the member is refused as `key_not_listed` (migration 0016, run `python -m store migrate`), and no result is sealed or posted to such a key. The approved version still decides what runs.
+- **A key a newer version no longer lists stops at once.** A newer study version signed with the proposer key the approved version lists decides who may sign, whatever its state: a request from a member whose signing key or result key it no longer lists is refused as `key_not_listed` (migration 0016, run `python -m store migrate`), and no result is sealed or posted to such a key, not even once the approved version is withdrawn. The approved version still decides what runs.
 
 ### Added
 
@@ -34,6 +34,8 @@ to do about them is in `UPGRADING.md`.
 - **A TES API,** `python -m tesapi`: a listener of its own for the TRE's workflow engines, with a token on every route, only listed images, two lists of directories (`BIOCHEF_TESAPI_READ_DIRS` and `BIOCHEF_TESAPI_WRITE_DIRS`, which may share none), only `file://`, and a queue and slots apart from the agent's. Tasks are kept in the database (migrations 0007 and 0008, run `python -m store migrate`), and one that a restart interrupted is read back as `SYSTEM_ERROR`. A second listener on the same database refuses to start, by a lease in the database, instead of ending the first one's tasks. A task goes through the same runner and guarantees as a federated step, never touches the datasets bound to studies, and is audited with `"source": "tes"`. See the README.
 
 ### Fixed
+
+- **`python -m store migrate` works on a node that has runs.** SQLite rebuilds a table to change it, and the foreign keys refused that while a run pointed at its request, or a message at its run, so migrations 0014 and 0016 stopped with `FOREIGN KEY constraint failed` and the node could not start. They are now checked as each migration ends, and one that would leave a row pointing at nothing is undone.
 
 - **An accepted request whose run did not start no longer stays queued.** If the process stopped between the verdict and the start, or the start failed, the next tick ends the request as a run with `SYSTEM_ERROR`, so the coordinator hears `failed` with `system_error` and the member can send a new request (`node.request.run_not_started`).
 

@@ -230,6 +230,13 @@ def test_1_a_key_a_newer_version_replaced_is_key_not_listed(engine):
     assert ask(engine, new_b, "b", request_id="req_k2").failed_check is Code.BAD_SIGNATURE
 
 
+def test_1_a_result_key_a_newer_version_replaced_is_key_not_listed(engine):
+    # Nothing would be sealed to the old result key, so the request does not run.
+    keyed(engine, (2, {**WITHOUT_B, "b": (B, "age1other")}, "pending", "p"))
+    assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED
+    assert ask(engine, A, "a", request_id="req_k2").outcome is Outcome.ACCEPTED
+
+
 def test_1_a_newer_version_the_data_manager_refused_still_decides_who_signs(engine):
     keyed(engine, (2, WITHOUT_B, "refused", "p"))
     assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED

@@ -519,6 +519,34 @@ def test_a_decision_is_posted_once(engine):
 # Requests
 
 
+def test_the_last_approved_version_is_the_approved_one_or_the_last_withdrawn(engine):
+    def last():
+        with db.reading(engine) as session:
+            row = repo.last_approved_version(session, "st-01")
+            return row and row.version
+
+    def step(number, act):
+        with db.writing(engine) as session:
+            act(session, repo.study_version_named(session, "st-01", number).id, now=NOW)
+
+    with db.writing(engine) as session:
+        add_version(session, 1)
+    assert last() is None                           # only ever pending
+    step(1, repo.approve_study_version)
+    with db.writing(engine) as session:
+        add_version(session, 3)
+    assert last() == 1                              # 3 waits
+    step(1, repo.withdraw_study_version)
+    assert last() == 1
+    step(3, repo.approve_study_version)
+    step(3, repo.withdraw_study_version)
+    assert last() == 3
+    with db.writing(engine) as session:
+        add_version(session, 2)                     # arrives late, with none approved
+    step(2, repo.approve_study_version)
+    assert last() == 2                              # the approved one comes first
+
+
 def test_every_refusal_code_can_be_recorded(engine):
     assert len(RefusalCode) == 12
     with db.writing(engine) as session:
