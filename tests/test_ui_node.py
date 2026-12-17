@@ -373,6 +373,7 @@ def test_an_undo_with_no_decision_event_before_it_still_has_a_subject(bare, trai
     ("node.egress.notice", "Notice of a withheld result signed"),
     ("node.egress.sent", "Result encrypted, signed and sent"),
     ("node.egress.not_sent", "Result withheld, the files no longer match the release"),
+    ("node.egress.not_sealed", "Result withheld, the member&#39;s keys are no longer in the study"),
     ("node.workspace.orphan_found", "Run directory left by a restart found, kept for now"),
     ("node.workspace.orphan_removed", "Run directory left by a restart removed"),
     ("node.workspace.orphan_kept", "Run directory left by a restart not removed"),

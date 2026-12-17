@@ -35,7 +35,7 @@ import tarfile
 from typing import Protocol
 
 import audit
-from node import decisions
+from node import decisions, membership
 from node.policy import UNVERIFIED_HERE
 from store import db, repo
 from store.errors import AlreadyPosted, Conflict
@@ -56,6 +56,7 @@ WITHHELD = "withheld"
 EVENT_NOTICE = "node.egress.notice"
 EVENT_SENT = "node.egress.sent"
 EVENT_NOT_SENT = "node.egress.not_sent"
+EVENT_NOT_SEALED = "node.egress.not_sealed"
 EVENT_NOT_DELIVERED = "node.egress.not_delivered"
 EVENT_HELD = "node.egress.held_for_attempt"
 
@@ -369,8 +370,35 @@ def _not_delivered(session, run, reason, now, keep_seconds):
                  kind=MessageKind.RELEASED_RESULT.value, reason=reason)
 
 
+def _keys_still_listed(session, request):
+    """Whether the version that decides who is in the study still lists the member
+    with the signing key and the result key of the version the request named."""
+    deciding = membership.deciding_version(session, request.study_id)
+    named = repo.study_version_named(session, request.study_id, request.study_version)
+    if deciding is None or (named is not None and deciding.id == named.id):
+        return True
+    key = next((row for row in repo.member_keys(session, named.id)
+                if row.member == request.member), None)
+    return key is not None and membership.lists(session, deciding, request.member,
+                                                key.signing_key, key.result_key)
+
+
+def _withhold(session, keys, run, *, node, now, keep_seconds):
+    """A released result that does not leave: withheld, with the notice kept."""
+    repo.set_egress_state(session, run.run_id, EgressState.WITHHELD, now,
+                          retain_seconds=keep_seconds)
+    keep_withheld_notice(session, keys, run.run_id, node=node, now=now)
+
+
 def _seal(session, keys, ws, run, *, node, now, keep_seconds):
     request = repo.get_request(session, run.request_id)
+    # Nothing is sealed to a key the study no longer lists. Checked at every
+    # sealing, so a result kept for the next attempt is checked again.
+    if not _keys_still_listed(session, request):
+        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
+        audit.record(EVENT_NOT_SEALED, run_id=run.run_id, request_id=request.request_id,
+                     reason="the member's keys are no longer in the study")
+        return
     contents, problem = {}, None
     for entry in passing(run):
         name = entry["file"]
@@ -390,9 +418,7 @@ def _seal(session, keys, ws, run, *, node, now, keep_seconds):
     if problem is not None:
         # What was released is not what is there. Nothing leaves, and the
         # requester is told the result was withheld.
-        repo.set_egress_state(session, run.run_id, EgressState.WITHHELD, now,
-                              retain_seconds=keep_seconds)
-        keep_withheld_notice(session, keys, run.run_id, node=node, now=now)
+        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
         audit.record(EVENT_NOT_SENT, run_id=run.run_id, request_id=request.request_id,
                      reason=problem)
         return
@@ -412,6 +438,8 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
     retention clock starts then; the audit trail says what left, and signed by
     which key. A post that fails is tried again on the next tick, unless the
     task is gone or the coordinator refused it for good: then it is given up.
+    A sealed result is checked against the study once more before it is posted,
+    and one whose keys are no longer listed is withheld instead.
     """
     now = now or repo.utcnow()
     with db.reading(bind) as session:
@@ -432,6 +460,10 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
             else:
                 _give_up(bind, message_id, run_id, kind, f"task_{lost}",
                          keep_seconds=keep_seconds, now=now)
+            continue
+        if held and _withheld_before_posting(bind, keys, message_id, run_id,
+                                             node=posted["node"], now=now,
+                                             keep_seconds=keep_seconds):
             continue
         try:
             coordinator.post_result(posted)
@@ -462,6 +494,25 @@ def send_messages(bind, keys, coordinator, *, keep_seconds, now=None):
                              files=[{"file": entry["file"], "sha256": entry["sha256"]}
                                     for entry in passing(run)],
                              signed_by=keys.signing_fingerprint)
+
+
+def _withheld_before_posting(bind, keys, message_id, run_id, *, node, now, keep_seconds):
+    """The check of sealing, once more before posting. A result whose keys the
+    study no longer lists is not posted: its ciphertext is dropped and it is
+    withheld with the notice, which goes on the next tick. True when it was."""
+    with db.writing(bind) as session:
+        run = repo.get_run(session, run_id)
+        request = repo.get_request(session, run.request_id)
+        if _keys_still_listed(session, request):
+            return False
+        request_id = request.request_id
+        repo.abandon_message(session, message_id, "keys_not_listed", now)
+        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
+    logger.warning("the released_result of run %s is not posted: the member's keys "
+                   "are no longer in the study", run_id)
+    audit.record(EVENT_NOT_SEALED, run_id=run_id, request_id=request_id,
+                 reason="the member's keys are no longer in the study")
+    return True
 
 
 def _hold_for_next_attempt(bind, message_id, run_id, kind, reason, now):

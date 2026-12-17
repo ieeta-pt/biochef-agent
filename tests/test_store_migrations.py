@@ -1,6 +1,7 @@
 """The schema moves up and down, and matches the models (agent UI, part 1)."""
 
 import os
+import sqlite3
 import subprocess
 import sys
 
@@ -11,10 +12,12 @@ from sqlalchemy import inspect
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import SQLModel
 
-from tests.store_support import NOW, REPO_ROOT, fresh_database
+from tests.store_support import (NOW, REPO_ROOT, add_request, add_version,
+                                 fresh_database)
 
 from store import db, migrate, repo
-from store.states import MessageKind
+from store.errors import StoreError
+from store.states import MessageKind, Verdict
 
 TABLES = {"study", "study_version", "member_key", "workflow_version", "decision",
           "request", "run_summary", "dataset_binding", "federation_list",
@@ -72,6 +75,69 @@ def test_a_run_keeps_one_live_message_of_a_kind_beside_those_given_up(tmp_path):
     with pytest.raises(IntegrityError):
         with db.writing(engine) as session:
             repo.add_message(session, "run_1", MessageKind.RELEASED_RESULT, b"{}", NOW)
+
+
+def test_key_not_listed_comes_with_0016_and_goes_with_it(tmp_path):
+    """0016: a refusal can name key_not_listed, and going down drops those refusals."""
+    url, engine = fresh_database(tmp_path)
+    with db.writing(engine) as session:
+        for request_id, code in (("req_1", "key_not_listed"), ("req_2", "bad_signature")):
+            add_request(session, request_id)
+            repo.set_verdict(session, request_id, Verdict.REFUSED, failed_check=code)
+    migrate.downgrade(url, "0015")
+    with engine.connect() as connection:
+        rows = connection.exec_driver_sql("SELECT request_id FROM request").all()
+    assert rows == [("req_2",)]
+    with pytest.raises(Exception, match="CHECK"):
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE request SET failed_check = 'key_not_listed'")
+    migrate.upgrade(url)
+    with engine.begin() as connection:
+        connection.exec_driver_sql("UPDATE request SET failed_check = 'key_not_listed'")
+    assert migrate.is_current(engine)
+
+
+def a_run_with_a_notice(engine):
+    """Rows that point at each other: a message at its run, the run at its request."""
+    with db.writing(engine) as session:
+        add_version(session)
+        add_request(session, "req_1")
+        repo.set_verdict(session, "req_1", Verdict.ACCEPTED, run_id="run_1")
+        repo.save_run(session, "run_1", state="COMPLETE", request_id="req_1")
+        repo.add_message(session, "run_1", MessageKind.WITHHELD_RESULT, b"{}", NOW)
+
+
+@pytest.mark.parametrize("revision", ["0015", "0013", "0008"])
+def test_a_database_with_runs_migrates_and_keeps_them(tmp_path, revision):
+    """Rebuilding a table drops it, which foreign keys refuse while rows point at it."""
+    url, engine = fresh_database(tmp_path)
+    a_run_with_a_notice(engine)
+    migrate.downgrade(url, revision)
+    migrate.upgrade(url)
+    assert migrate.is_current(engine)
+    with engine.connect() as connection:
+        rows = connection.exec_driver_sql(
+            "SELECT request.request_id, run_summary.run_id, outgoing_message.kind "
+            "FROM outgoing_message JOIN run_summary USING (run_id) "
+            "JOIN request USING (request_id)").all()
+        broken = connection.exec_driver_sql("PRAGMA foreign_key_check").all()
+        enforced = connection.exec_driver_sql("PRAGMA foreign_keys").scalar()
+    assert rows == [("req_1", "run_1", "withheld_result")]
+    assert broken == [] and enforced == 1
+
+
+def test_a_migration_that_would_leave_rows_pointing_at_nothing_is_undone(tmp_path):
+    url, engine = fresh_database(tmp_path)
+    a_run_with_a_notice(engine)
+    migrate.downgrade(url, "0015")
+    raw = sqlite3.connect(tmp_path / "agent.db")        # foreign keys off, as SQLite's default
+    raw.execute("DELETE FROM request")
+    raw.commit()
+    raw.close()
+    with pytest.raises(StoreError, match="run_summary"):
+        migrate.upgrade(url)
+    assert migrate.current(engine) == "0015"
 
 
 def test_the_command_line_migrates_the_configured_database(tmp_path):

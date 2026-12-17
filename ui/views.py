@@ -32,7 +32,8 @@ RECIPIENT_LABELS = {ResultRecipients.SUBMITTER.value: "Submitter only"}
 STATE_PILLS = {"pending": "warn", "approved": "ok", "refused": "bad",
                "withdrawn": "mute", "superseded": "mute"}
 CHECK_LABELS = {
-    "bad_signature": "bad signature", "wrong_node": "wrong node",
+    "bad_signature": "bad signature", "key_not_listed": "key not listed",
+    "wrong_node": "wrong node",
     "study_not_approved": "study not approved",
     "workflow_not_approved": "workflow not approved",
     "dataset_not_in_study": "dataset not in study", "expired": "expired",
@@ -545,7 +546,7 @@ def request_rows(session, study_id, offset=0):
 # Requests
 
 REQUEST_CHECKS = (
-    ("bad_signature", "Request signed by a study member"),
+    ("bad_signature", "Request signed by a member the study still lists"),
     ("wrong_node", "Addressed to this node"),
     ("study_not_approved", "Study version approved here"),
     ("workflow_not_approved", "Workflow hash approved for this study"),
@@ -566,6 +567,9 @@ def _check_marks(request):
     stop = None
     if request.verdict == Verdict.REFUSED.value:
         stop = request.failed_check
+        # The second way check 1 refuses marks the same line.
+        if stop == "key_not_listed":
+            stop = "bad_signature"
     marks, reached = [], True
     for code, text in REQUEST_CHECKS:
         if not reached:
@@ -821,6 +825,7 @@ EVENT_LABELS = {
     "node.egress.notice": "Notice of a withheld result signed",
     "node.egress.sent": "Result encrypted, signed and sent",
     "node.egress.not_sent": "Result withheld, the files no longer match the release",
+    "node.egress.not_sealed": "Result withheld, the member's keys are no longer in the study",
     "node.egress.not_delivered": lambda event: (
         f'{"Result" if event.get("kind") == "released_result" else "Notice"} not delivered, '
         f'given up: {GIVEN_UP.get(event.get("reason") or "", event.get("reason") or "?")}'),

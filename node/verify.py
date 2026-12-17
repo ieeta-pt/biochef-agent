@@ -20,6 +20,12 @@ refusal when it was refused, whatever has changed since: a refused request is
 sent again under a new request_id. A new request_id is a new request, even with
 the same payload. The same request_id on a different signed request is a replay.
 Check 6 comes first, so `not_after` is how long a request_id is held to this.
+
+Check 1 has a second half. The approved version decides what runs, but who may
+sign is decided by the newest version the node holds that its approved proposer
+key signed (node/membership.py), whatever its state. A request of a member whose
+signing key or result key that version no longer lists is refused as
+`key_not_listed`.
 """
 
 import base64
@@ -37,7 +43,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
 
-from node import age, decisions
+from node import age, decisions, membership
 from store import repo
 from store.states import RefusalCode, Verdict, VersionState
 
@@ -100,6 +106,27 @@ def _signed_by_member(document, request, session):
         return False
     return es256_valid(key.signing_key, document.get("signature"),
                        document["job_request"])
+
+
+def _key_still_listed(request, session):
+    """Check 1, second half. A request under the approved version, whose signature
+    passed, is still refused when the version that decides who is in the study is
+    a newer one that no longer lists the member with that key, or lists another
+    result key for them: nothing is sealed to a key it dropped (node/egress.py),
+    so the request would run for a result that cannot leave.
+
+    A request naming any other version is left to check 3.
+    """
+    named = repo.study_version_named(session, request.study_id, request.study_version)
+    if named is None or named.state != VersionState.APPROVED.value:
+        return True
+    deciding = membership.deciding_version(session, request.study_id)
+    if deciding is None or deciding.id == named.id:
+        return True
+    key = next(row for row in repo.member_keys(session, named.id)
+               if row.member == request.member)
+    return membership.lists(session, deciding, request.member, key.signing_key,
+                            key.result_key)
 
 
 def es256_valid(jwk, signature, signed):
@@ -233,6 +260,8 @@ def before_check_10(request, store, keys, now, *, node):
 
     if not _signed_by_member(document, request, session):
         return _refused(RefusalCode.BAD_SIGNATURE), None
+    if not _key_still_listed(request, session):
+        return _refused(RefusalCode.KEY_NOT_LISTED), None
     if request.node != node:
         return _refused(RefusalCode.WRONG_NODE), None
     if not _study_approved(request, session):
