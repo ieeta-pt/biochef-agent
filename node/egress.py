@@ -370,19 +370,6 @@ def _not_delivered(session, run, reason, now, keep_seconds):
                  kind=MessageKind.RELEASED_RESULT.value, reason=reason)
 
 
-def _keys_still_listed(session, request):
-    """Whether the version that decides who is in the study still lists the member
-    with the signing key and the result key of the version the request named."""
-    deciding = membership.deciding_version(session, request.study_id)
-    named = repo.study_version_named(session, request.study_id, request.study_version)
-    if deciding is None or (named is not None and deciding.id == named.id):
-        return True
-    key = next((row for row in repo.member_keys(session, named.id)
-                if row.member == request.member), None)
-    return key is not None and membership.lists(session, deciding, request.member,
-                                                key.signing_key, key.result_key)
-
-
 def _withhold(session, keys, run, *, node, now, keep_seconds):
     """A released result that does not leave: withheld, with the notice kept."""
     repo.set_egress_state(session, run.run_id, EgressState.WITHHELD, now,
@@ -394,7 +381,7 @@ def _seal(session, keys, ws, run, *, node, now, keep_seconds):
     request = repo.get_request(session, run.request_id)
     # Nothing is sealed to a key the study no longer lists. Checked at every
     # sealing, so a result kept for the next attempt is checked again.
-    if not _keys_still_listed(session, request):
+    if not membership.keys_still_listed(session, request):
         _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
         audit.record(EVENT_NOT_SEALED, run_id=run.run_id, request_id=request.request_id,
                      reason="the member's keys are no longer in the study")
@@ -503,7 +490,7 @@ def _withheld_before_posting(bind, keys, message_id, run_id, *, node, now, keep_
     with db.writing(bind) as session:
         run = repo.get_run(session, run_id)
         request = repo.get_request(session, run.request_id)
-        if _keys_still_listed(session, request):
+        if membership.keys_still_listed(session, request):
             return False
         request_id = request.request_id
         repo.abandon_message(session, message_id, "keys_not_listed", now)

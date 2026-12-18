@@ -4,6 +4,7 @@ import os
 
 from typing import Optional
 
+import audit
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import PlainTextResponse, Response
 
@@ -23,7 +24,11 @@ def _detail(request, run_id, tab="egress", log="run"):
         raise HTTPException(status_code=404)
     with db.reading(bind_of(request)) as session:
         run = repo.get_run(session, run_id)
-        detail = run_page(session, run, tab, request.app.state.settings, log)
+        # The whole trail is read only where it can say something: why a result
+        # was withheld, on the egress tab.
+        events = (audit.read() if tab == "egress" and run.egress_state == "withheld"
+                  else ())
+        detail = run_page(session, run, tab, request.app.state.settings, log, events)
         detail["manifest"] = _manifest_text(run.manifest_path)
     return detail
 

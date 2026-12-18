@@ -284,6 +284,21 @@ def test_1_a_request_naming_a_version_not_approved_is_left_to_check_3(engine):
     assert ask(engine, A, "a", version=2).failed_check is Code.STUDY_NOT_APPROVED
 
 
+@pytest.mark.parametrize("listed,proposer,counted", [
+    (WITHOUT_B, "p", True),
+    ({"p": (Member(), "age1p"), "a": (A, "age1a")}, "p", False),
+    (WITHOUT_B, "a", False),
+])
+def test_1_which_newer_version_counts(engine, listed, proposer, counted):
+    from node import membership
+    keyed(engine, (2, listed, "pending", proposer))
+    with db.reading(engine) as session:
+        approved = repo.study_version_named(session, STUDY, 1)
+        newer = repo.study_version_named(session, STUDY, 2)
+        assert membership.counts(session, newer, approved) is counted
+        assert membership.counts(session, approved, approved) is False
+
+
 # 2 wrong_node
 
 
