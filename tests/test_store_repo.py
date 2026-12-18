@@ -548,7 +548,7 @@ def test_the_last_approved_version_is_the_approved_one_or_the_last_withdrawn(eng
 
 
 def test_every_refusal_code_can_be_recorded(engine):
-    assert len(RefusalCode) == 12
+    assert len(RefusalCode) == 14
     with db.writing(engine) as session:
         for index, code in enumerate(RefusalCode):
             add_request(session, f"req_{index}")

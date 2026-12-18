@@ -80,7 +80,9 @@ class RefusalCode(str, Enum):
 
     `key_not_listed` is the second way check 1 refuses: the signature is valid,
     and a newer version the node holds no longer lists the member's signing key or
-    result key.
+    result key. Check 10 refuses in three ways: `token_invalid` when the request's
+    token could not be used, `access_revoked` when REMS shows access approved and then
+    revoked, and `visa_missing` for everything else.
     """
 
     BAD_SIGNATURE = "bad_signature"
@@ -93,7 +95,9 @@ class RefusalCode(str, Enum):
     REPLAY = "replay"
     CANNOT_DECRYPT = "cannot_decrypt"
     HASH_MISMATCH = "hash_mismatch"
+    TOKEN_INVALID = "token_invalid"
     VISA_MISSING = "visa_missing"
+    ACCESS_REVOKED = "access_revoked"
     DATASET_NOT_BOUND = "dataset_not_bound"
 
 

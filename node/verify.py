@@ -294,6 +294,9 @@ def verify(request, store, keys, now, *, node, visas, inputs=None):
     `inputs`, when given, is the rest of check 11: whether the bound datasets give
     the payload's workflow its inputs (node/request_path.py). Anything it cannot
     match is refused, never guessed.
+
+    `visas` is check 10. When it does not allow the request, its `refusal`, if it
+    has one, is the code; otherwise the code is visa_missing.
     """
     session = store
     early, payload = before_check_10(request, session, keys, now, node=node)
@@ -301,7 +304,8 @@ def verify(request, store, keys, now, *, node, visas, inputs=None):
         return early
     if not visas.allow(payload.get("visas"), _member_id(request, session),
                        _visa_values(request, session), now):
-        return _refused(RefusalCode.VISA_MISSING)
+        # Which of check 10's three refusals: what the caller found, or visa_missing.
+        return _refused(getattr(visas, "refusal", None) or RefusalCode.VISA_MISSING)
     if any(repo.dataset_binding(session, dataset) is None
            for dataset in request.datasets):
         return _refused(RefusalCode.DATASET_NOT_BOUND)
