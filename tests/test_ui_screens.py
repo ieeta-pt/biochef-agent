@@ -767,3 +767,194 @@ def test_every_page_of_the_seed_loads_only_from_the_agent(client, engine, pendin
 def test_the_study_page_names_the_result_recipients(client):
     text = client.get(f"/ui/studies/{mock.MICROBIOME}").text
     assert "Result recipients" in text and "Submitter only" in text
+
+
+# What a newer version takes out (#174)
+
+
+KEY = {name: {"kty": "EC", "crv": "P-256", "x": name, "y": name}
+       for name in ("p", "a", "b", "p2", "b2")}
+NAMES = {"p": "Pia Prop", "a": "Abel Alves", "b": "Bea Borges", "q": "Quim Outro"}
+EVERYONE = {"p": ("p", "age1p"), "a": ("a", "age1a"), "b": ("b", "age1b")}
+WITHOUT_B = {"p": ("p", "age1p"), "a": ("a", "age1a")}
+
+
+def keyed_version(engine, number, listed, state="pending", proposer="p", ls=None,
+                  results_only=(), unverified=None):
+    """A version of keys-st: {member: (signing key name, result key)}, all verified
+    but those of `unverified`, {member: the error, or None for not checked yet}."""
+    ls, unverified = ls or {}, unverified or {}
+    with db.writing(engine) as session:
+        row = repo.add_study_version(
+            session, study_id="keys-st", version=number, digest=f"sha256:keys-{number}",
+            raw=f'{{"v":{number}}}'.encode(), goal="Keys study", proposer=proposer,
+            members=[{"member": member} for member in listed]
+            + [{"member": member, "runs_jobs": False} for member in results_only],
+            nodes=[], datasets=[], output_rules=mock.RULES_V2, now=repo.utcnow())
+        for member, (key, result_key) in listed.items():
+            identity = ls.get(member, f"{member}@ls.test")
+            repo.add_member_key(session, study_version_id=row.id, member=member,
+                                ls_aai_id=identity, signing_key=KEY[key],
+                                result_key=result_key, binding_token="t")
+            session.flush()
+            if member not in unverified:
+                repo.mark_identity_verified(session, row.id, member,
+                                            {"sub": identity, "name": NAMES[member]})
+            elif unverified[member]:
+                repo.mark_identity_failed(session, row.id, member, unverified[member])
+        if state == "approved":
+            repo.approve_study_version(session, row.id, now=repo.utcnow())
+        return row.id
+
+
+def pending_detail(client, engine, listed, **options):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    return client.get(f"/ui/inbox/study/{keyed_version(engine, 2, listed, **options)}").text
+
+
+def test_a_version_that_counts_says_the_keys_it_takes_out_stopped(client, engine):
+    text = pending_detail(client, engine, WITHOUT_B)
+    assert "stopped signing when it arrived" in text
+    assert "Refusing this version does not bring them back." in text
+    assert "−</span>Bea Borges · removed" in text
+
+
+def test_a_version_that_does_not_count_says_it_takes_nobody_out_yet(client, engine):
+    text = pending_detail(client, engine, {"p": ("p2", "age1p"), "a": ("a", "age1a")})
+    assert "signed with a key this node has not approved for the proposer" in text
+    assert "stopped signing" not in text
+
+
+def test_a_version_that_takes_nothing_out_says_nothing_about_keys(client, engine):
+    text = pending_detail(client, engine, EVERYONE)
+    assert "stopped signing" not in text
+    assert "has not approved for the proposer" not in text
+
+
+def test_a_member_with_replaced_keys_is_marked(client, engine):
+    text = pending_detail(client, engine, {**WITHOUT_B, "b": ("b2", "age1b")})
+    assert 'Bea Borges · <span class="text-warn">new keys</span>' in text
+    assert text.count("new keys") == 1
+
+
+def test_a_member_whose_result_key_is_replaced_is_marked_and_can_no_longer_sign(
+        client, engine):
+    # Check 1 refuses them too: nothing would be sealed to the old result key.
+    text = pending_detail(client, engine, {**WITHOUT_B, "b": ("b", "age1new")})
+    assert 'Bea Borges · <span class="text-warn">new keys</span>' in text
+    assert "stopped signing when it arrived" in text
+    assert client.get("/ui/studies/keys-st").text.count("can no longer sign") == 1
+
+
+def test_a_member_moved_to_results_only_is_marked(client, engine):
+    text = pending_detail(client, engine, WITHOUT_B, results_only=("b",))
+    assert ('Bea Borges · <span class="text-warn">no longer runs jobs</span> · '
+            'results only') in text
+    assert "stopped signing when it arrived" in text
+    assert "removed" not in text and "new keys" not in text
+    assert "can no longer sign" in client.get("/ui/studies/keys-st").text
+
+
+def test_a_member_who_only_ever_received_results_takes_no_keys_out(client, engine):
+    keyed_version(engine, 1, WITHOUT_B, "approved", results_only=("b",))
+    kept = keyed_version(engine, 2, WITHOUT_B, results_only=("b",))
+    gone = keyed_version(engine, 3, WITHOUT_B)
+    for version in (kept, gone):
+        text = client.get(f"/ui/inbox/study/{version}").text
+        assert "no longer runs jobs" not in text and "stopped signing" not in text
+    assert "· removed" in text
+
+
+def test_a_proposer_with_new_keys_and_the_same_identity_is_pointed_out(client, engine):
+    text = pending_detail(client, engine, {**EVERYONE, "p": ("p2", "age1p")})
+    assert ("The proposer signs with new keys. Same LS Login identity as the proposer "
+            "of v1.") in text
+
+
+@pytest.mark.parametrize("error,alert", [("The token names other keys", True),
+                                         (None, False)], ids=["failed", "not checked"])
+def test_a_proposer_with_new_keys_is_not_called_the_same_until_verified(
+        client, engine, error, alert):
+    text = pending_detail(client, engine, {**EVERYONE, "p": ("p2", "age1p")},
+                          unverified={"p": error})
+    note = ("The proposer signs with new keys, and their identity is not verified. "
+            "This node cannot say whether it is the proposer of v1.")
+    assert note in text and "Same LS Login identity" not in text
+    assert (f'<div role="alert" class="rounded-control bg-bad-soft p-4 text-sm '
+            f'text-bad">{note}') in text if alert else f'text-warn">{note}' in text
+
+
+def test_another_proposer_is_an_alert_that_does_not_block_approval(client, engine):
+    text = pending_detail(client, engine, {**EVERYONE, "q": ("p2", "age1q")},
+                          proposer="q")
+    assert ("Another person proposes this version: Quim Outro. v1 was proposed by "
+            "Pia Prop.") in text
+    buttons = re.findall(r"<button[^>]*>[^<]*sign</button>", text, re.S)
+    approve = next(row for row in buttons if "Approve" in row)
+    assert "disabled" not in approve and "hx-post" in approve
+
+
+def test_an_approved_study_shows_who_can_no_longer_sign(client, engine):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    newer = keyed_version(engine, 2, WITHOUT_B)
+    text = client.get("/ui/studies/keys-st").text
+    assert (f'Bea Borges <span class="text-bad">can no longer sign, taken out by '
+            f'<a href="/ui/inbox/study/{newer}">v2</a></span>') in text
+    assert text.count("can no longer sign") == 1
+
+
+def test_a_newer_version_that_does_not_count_marks_nobody(client, engine):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    keyed_version(engine, 2, {"p": ("p2", "age1p"), "a": ("a", "age1a")})
+    assert "can no longer sign" not in client.get("/ui/studies/keys-st").text
+
+
+def test_the_proposer_under_another_identity_with_the_same_key_is_an_alert(client, engine):
+    text = pending_detail(client, engine, WITHOUT_B, ls={"p": "someone-else@ls.test"})
+    alert = ('<div role="alert" class="rounded-control bg-bad-soft p-4 text-sm text-bad">'
+             'The proposer of this version has another LS Login identity than the '
+             'proposer of v1.</div>')
+    assert alert in text
+    buttons = re.findall(r"<button[^>]*>[^<]*sign</button>", text, re.S)
+    approve = next(row for row in buttons if "Approve" in row)
+    assert "disabled" not in approve and "hx-post" in approve
+
+
+def test_the_proposer_under_another_identity_with_another_key_is_the_same_alert(
+        client, engine):
+    text = pending_detail(client, engine, {**WITHOUT_B, "p": ("p2", "age1p")},
+                          ls={"p": "someone-else@ls.test"})
+    assert ("The proposer of this version has another LS Login identity than the "
+            "proposer of v1.") in text
+    assert "The proposer signs with new keys" not in text
+
+
+def test_with_two_versions_waiting_the_older_says_which_decides(client, engine):
+    keyed_version(engine, 1, EVERYONE, "approved")
+    v2 = keyed_version(engine, 2, WITHOUT_B)
+    v3 = keyed_version(engine, 3, EVERYONE)
+    older = client.get(f"/ui/inbox/study/{v2}").text
+    assert ("A newer version, v3, now decides which keys may sign. This version takes "
+            "none out by itself.") in older
+    assert "stopped signing" not in older
+    newest = client.get(f"/ui/inbox/study/{v3}").text
+    for line in ("stopped signing", "now decides which keys may sign",
+                 "has not approved for the proposer"):
+        assert line not in newest
+
+
+def test_the_seed_keeps_one_signing_key_per_member_through_a_study(client, engine):
+    with db.reading(engine) as session:
+        for study in {row[0] for row in mock.STUDY_VERSIONS}:
+            seen = {}
+            for version in repo.study_versions(session, study):
+                for row in repo.member_keys(session, version.id):
+                    seen.setdefault(row.member, []).append(
+                        json.dumps(row.signing_key, sort_keys=True))
+            assert all(len(set(keys)) == 1 for keys in seen.values()), study
+    text = client.get(f"/ui/inbox/study/{version_id(engine, mock.CARDIO, 3)}").text
+    for line in ("new keys", "The proposer signs with new keys",
+                 "Another person proposes", "another LS Login identity",
+                 "stopped signing", "now decides which keys may sign",
+                 "has not approved for the proposer"):
+        assert line not in text

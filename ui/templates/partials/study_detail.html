@@ -16,6 +16,16 @@
   </div>
   <div class="flex flex-col gap-5 px-6 py-5">
     {% if detail.status %}{{ status_line(detail.status) }}{% endif %}
+    {% if detail.proposer_note %}
+    {% if detail.proposer_note[0] == 'bad' %}
+    <div role="alert" class="rounded-control bg-bad-soft p-4 text-sm text-bad">{{ detail.proposer_note[1] }}</div>
+    {% else %}
+    <div class="rounded-control bg-warn-soft p-4 text-sm text-warn">{{ detail.proposer_note[1] }}</div>
+    {% endif %}
+    {% endif %}
+    {% if detail.keys_note %}
+    <div class="rounded-control bg-warn-soft p-4 text-sm text-warn">{{ detail.keys_note }}</div>
+    {% endif %}
     {% if detail.pending and detail.failed %}
     <div role="alert" class="flex flex-col gap-1 rounded-control bg-bad-soft p-4 text-sm text-bad">
       <strong class="font-medium">This version cannot be approved</strong>
@@ -35,7 +45,7 @@
         {% for member in detail.members %}
         <div class="border-t border-line-soft px-3 py-2.5 first:border-t-0 {{ 'bg-bad-soft' if not member.verified else ('bg-ok-soft' if member.new) }}">
           <div class="flex flex-wrap justify-between gap-3">
-            <span>{% if member.new %}<span class="mr-1.5 font-bold text-ok">+</span>{% endif %}{{ member.label }}{% if member.proposer %} · proposer{% endif %}{% if member.new %} · new{% endif %}{% if not member.runs_jobs %} · results only{% endif %}</span>
+            <span>{% if member.new %}<span class="mr-1.5 font-bold text-ok">+</span>{% endif %}{{ member.label }}{% if member.proposer %} · proposer{% endif %}{% if member.new %} · new{% endif %}{% if member.new_keys %} · <span class="text-warn">new keys</span>{% endif %}{% if member.stopped_running %} · <span class="text-warn">no longer runs jobs</span>{% endif %}{% if not member.runs_jobs %} · results only{% endif %}</span>
             {% if not member.runs_jobs %}<span class="text-label">no keys needed</span>{% elif member.verified %}<span class="text-ok">✓ identity verified</span>{% else %}<span class="font-medium text-bad">✗ identity not verified</span>{% endif %}
           </div>
           {% if detail.rems and member.rems %}<div class="mt-1 text-xs text-label">{{ member.rems }}</div>{% endif %}

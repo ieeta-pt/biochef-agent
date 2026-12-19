@@ -122,6 +122,46 @@ def test_a_request_not_checked_yet_says_so(client):
     assert "Not checked yet" in text and "· not checked yet" in text
 
 
+def test_a_request_refused_as_key_not_listed_marks_the_first_check(client):
+    bind = client.app.state.bind
+    from store import db
+    from store.states import Verdict
+    with db.writing(bind) as session:
+        repo.add_request(
+            session, request_id="req_kn", study_id=mock.CARDIO, study_version=2,
+            study_digest="s", workflow_digest="sha256:w", member="m-01", node=mock.NODE,
+            datasets=[], not_after=repo.utcnow(), payload_digest="sha256:k", raw=b"{}")
+        repo.set_verdict(session, "req_kn", Verdict.REFUSED, failed_check="key_not_listed")
+    page = client.get("/ui/requests?selected=req_kn").text
+    assert "Refused · key not listed" in page
+    text = panel(page)
+    assert text.count("· not reached") == 10
+    first = text.index("Request signed by a member the study still lists")
+    assert "✗" in text[max(0, first - 200):first]
+    assert text.count("✗") == 1
+
+
+@pytest.mark.parametrize("code,label", [("token_invalid", "token invalid"),
+                                        ("access_revoked", "access revoked")])
+def test_a_check_10_refusal_marks_the_visa_line(client, code, label):
+    bind = client.app.state.bind
+    from store import db
+    from store.states import Verdict
+    with db.writing(bind) as session:
+        repo.add_request(
+            session, request_id="req_c10", study_id=mock.CARDIO, study_version=2,
+            study_digest="s", workflow_digest="sha256:w", member="m-01", node=mock.NODE,
+            datasets=[], not_after=repo.utcnow(), payload_digest="sha256:c", raw=b"{}")
+        repo.set_verdict(session, "req_c10", Verdict.REFUSED, failed_check=code)
+    page = client.get("/ui/requests?selected=req_c10").text
+    assert f"Refused · {label}" in page
+    text = panel(page)
+    assert text.count("· not reached") == 1
+    line = text.index("Member visas allow the datasets")
+    assert "✗" in text[max(0, line - 200):line]
+    assert text.count("✗") == 1
+
+
 def test_a_request_for_a_version_this_node_does_not_hold(client):
     bind = client.app.state.bind
     from store import db

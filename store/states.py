@@ -76,9 +76,17 @@ class Verdict(str, Enum):
 
 
 class RefusalCode(str, Enum):
-    """The request checks of section 6.3, in the order they run."""
+    """The request checks of section 6.3, in the order they run.
+
+    `key_not_listed` is the second way check 1 refuses: the signature is valid,
+    and a newer version the node holds no longer lists the member's signing key or
+    result key. Check 10 refuses in three ways: `token_invalid` when the request's
+    token could not be used, `access_revoked` when REMS shows access approved and then
+    revoked, and `visa_missing` for everything else.
+    """
 
     BAD_SIGNATURE = "bad_signature"
+    KEY_NOT_LISTED = "key_not_listed"
     WRONG_NODE = "wrong_node"
     STUDY_NOT_APPROVED = "study_not_approved"
     WORKFLOW_NOT_APPROVED = "workflow_not_approved"
@@ -87,7 +95,9 @@ class RefusalCode(str, Enum):
     REPLAY = "replay"
     CANNOT_DECRYPT = "cannot_decrypt"
     HASH_MISMATCH = "hash_mismatch"
+    TOKEN_INVALID = "token_invalid"
     VISA_MISSING = "visa_missing"
+    ACCESS_REVOKED = "access_revoked"
     DATASET_NOT_BOUND = "dataset_not_bound"
 
 

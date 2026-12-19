@@ -5,7 +5,7 @@ import hashlib
 import pytest
 
 from datasource import DataSourceError
-from node import age, lslogin, request_path, tokens
+from node import age, lslogin, rems, request_path, tokens
 from node.request_path import Fetched, RequestPath, match_inputs
 from store import db, repo
 from tests.fixtures.federation import signed_request, workflow_digest
@@ -71,8 +71,18 @@ class FakeLsLogin:
 
 
 class FakeRems:
-    def __init__(self, entitled=True):
+    """`state` is the member's application as REMS has it now, which can be newer
+    than the one the intake last read (rems_application)."""
+
+    def __init__(self, entitled=True, state="application.state/approved"):
         self.entitled_now, self.asked = entitled, []
+        self.state_now, self.states_read = state, []
+
+    def state(self, sub, app_id):
+        self.states_read.append((sub, app_id))
+        if self.state_now is None:
+            raise rems.Unavailable("down")
+        return self.state_now
 
     def entitled(self, sub, resid):
         self.asked.append((sub, resid))
@@ -178,24 +188,24 @@ def test_the_visas_in_the_payload_count_for_nothing(engine, data):  # noqa: F811
     assert step.started == []
 
 
-def test_an_entitlement_revoked_in_rems_is_visa_missing(engine, data):  # noqa: F811
+def test_an_entitlement_revoked_in_rems_is_access_revoked(engine, data):  # noqa: F811
     deliver(engine)
     path(engine, data, rems=FakeRems(entitled=False)).tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing")
+    assert verdict(engine)[:2] == ("refused", "access_revoked")
 
 
 @pytest.mark.parametrize("mode", ["request", "own"])
-def test_a_request_with_no_token_is_visa_missing(engine, data, mode):  # noqa: F811
+def test_a_request_with_no_token_is_token_invalid(engine, data, mode):  # noqa: F811
     deliver(engine, token=None)
     step = path(engine, data, mode=mode)
     step.tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing")
+    assert verdict(engine)[:2] == ("refused", "token_invalid")
     assert step.client.asked == [] and step.started == []
     assert step.vault is None or step.vault.asked == step.vault.exchanged == []
 
 
 @pytest.mark.parametrize("change", ["another digest", "another node", "not age"])
-def test_a_sealed_token_that_is_not_the_one_signed_or_not_ours_is_visa_missing(  # noqa: F811
+def test_a_sealed_token_that_is_not_the_one_signed_or_not_ours_is_token_invalid(  # noqa: F811
         engine, data, change):
     from node import keys
     if change == "another digest":
@@ -206,22 +216,22 @@ def test_a_sealed_token_that_is_not_the_one_signed_or_not_ours_is_visa_missing( 
         deliver(engine, ciphertext=b"at-SECRET")
     step = path(engine, data)
     step.tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing") and step.client.asked == []
+    assert verdict(engine)[:2] == ("refused", "token_invalid") and step.client.asked == []
 
 
-def test_a_token_ls_login_refuses_is_visa_missing(engine, data):  # noqa: F811
+def test_a_token_ls_login_refuses_is_token_invalid(engine, data):  # noqa: F811
     deliver(engine)
     step = path(engine, data)
     step.client.refused.add("at-SECRET")
     step.tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing") and step.started == []
+    assert verdict(engine)[:2] == ("refused", "token_invalid") and step.started == []
 
 
-def test_someone_elses_token_is_visa_missing(engine, data):  # noqa: F811
+def test_someone_elses_token_is_token_invalid(engine, data):  # noqa: F811
     deliver(engine)
     step = path(engine, data, client=FakeLsLogin([VISAS.visa()], sub="bruno@example.org"))
     step.tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing") and step.rems.asked == []
+    assert verdict(engine)[:2] == ("refused", "token_invalid") and step.rems.asked == []
 
 
 @pytest.mark.parametrize("accepted", [True, False], ids=["accepted", "refused"])
@@ -357,11 +367,11 @@ def test_in_own_the_first_request_is_exchanged_and_the_next_uses_the_nodes_token
     assert verdict(engine, "req_2")[0] == "accepted" and len(vault.exchanged) == 1
 
 
-def test_in_own_a_refused_exchange_is_visa_missing(engine, data):  # noqa: F811
+def test_in_own_a_refused_exchange_is_token_invalid(engine, data):  # noqa: F811
     deliver(engine)
     step = path(engine, data, mode="own", vault=FakeVault(refuse=True))
     step.tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing") and step.client.asked == []
+    assert verdict(engine)[:2] == ("refused", "token_invalid") and step.client.asked == []
 
 
 def test_in_none_rems_alone_decides_and_no_token_is_asked_for(engine, data):  # noqa: F811
@@ -373,10 +383,10 @@ def test_in_none_rems_alone_decides_and_no_token_is_asked_for(engine, data):  # 
     assert step.started[0][3]["request"]._token_for is None
 
 
-def test_in_none_a_member_rems_does_not_entitle_is_visa_missing(engine, data):  # noqa: F811
+def test_in_none_an_entitlement_revoked_in_rems_is_access_revoked(engine, data):  # noqa: F811
     deliver(engine, token=None)
     path(engine, data, mode="none", rems=FakeRems(entitled=False)).tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing")
+    assert verdict(engine)[:2] == ("refused", "access_revoked")
 
 
 def test_in_none_an_sda_binding_cannot_be_read(engine, data):  # noqa: F811
@@ -511,7 +521,7 @@ def test_the_files_are_listed_only_for_an_entitled_member(engine, data, monkeypa
                         lambda self, b, t: listed.append(t) or real(self, b, t))
     deliver(engine)
     path(engine, data, rems=FakeRems(entitled=False)).tick(NOW)
-    assert verdict(engine)[:2] == ("refused", "visa_missing") and listed == []
+    assert verdict(engine)[:2] == ("refused", "access_revoked") and listed == []
 
 
 def test_a_link_in_a_bound_folder_cannot_lead_out_of_it(engine, data, tmp_path):  # noqa: F811
@@ -917,3 +927,95 @@ def test_the_stub_start_is_given_the_task_that_brought_the_request(engine, data)
     step = path(engine, data)
     step.tick(NOW)
     assert step.task_given == [{"task_id": "t-1", "attempt": 2}]
+
+
+# Check 10 says why it refused
+
+
+@pytest.mark.parametrize("mode", ["request", "none"])
+def test_an_application_revoked_in_rems_is_access_revoked(engine, data, mode):  # noqa: F811
+    rems_application(engine, "application.state/revoked")
+    deliver(engine, token=None if mode == "none" else b"at-SECRET")
+    step = path(engine, data, mode=mode)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "access_revoked") and step.started == []
+    assert step.rems.asked == []
+
+
+@pytest.mark.parametrize("state", ["application.state/draft", "application.state/rejected"])
+def test_an_application_never_approved_is_visa_missing(engine, data, state):  # noqa: F811
+    rems_application(engine, state)
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing") and step.started == []
+
+
+@pytest.mark.parametrize("mode", ["request", "none"])
+@pytest.mark.parametrize("state,code", [
+    ("application.state/closed", "visa_missing"),
+    ("application.state/revoked", "access_revoked"),
+    ("application.state/approved", "access_revoked")])
+def test_without_an_entitlement_the_application_is_read_again(  # noqa: F811
+        engine, data, mode, state, code):
+    # The intake last read it as approved, up to a minute ago.
+    deliver(engine, token=None if mode == "none" else b"at-SECRET")
+    step = path(engine, data, mode=mode, rems=FakeRems(entitled=False, state=state))
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", code) and step.started == []
+    assert step.rems.states_read == [(LS_AAI, 7)]
+
+
+def test_rems_down_when_the_application_is_read_again_leaves_the_request_waiting(  # noqa: F811
+        engine, data):
+    deliver(engine)
+    step = path(engine, data, rems=FakeRems(entitled=False, state=None))
+    step.tick(NOW)
+    assert verdict(engine)[:2] == (None, None) and sealed_token_of(engine) is not None
+    step.rems.state_now = "application.state/closed"
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+
+
+def test_the_application_of_an_entitled_member_is_not_read_again(engine, data):  # noqa: F811
+    deliver(engine)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[0] == "accepted" and step.rems.states_read == []
+
+
+def test_the_token_is_looked_at_before_rems(engine, data):  # noqa: F811
+    rems_application(engine, "application.state/revoked")
+    deliver(engine, token=None)
+    step = path(engine, data)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "token_invalid")
+    assert step.rems.asked == []
+
+
+def test_a_node_without_rems_never_says_access_revoked(engine, data):  # noqa: F811
+    rems_application(engine, "application.state/revoked")
+    deliver(engine)
+    step = path(engine, data, visas=[])
+    step.rems = None
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+
+
+def test_a_passport_without_a_visa_that_counts_is_visa_missing(engine, data):  # noqa: F811
+    deliver(engine)
+    step = path(engine, data, visas=[])
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+    assert step.rems.asked != []
+
+
+def test_a_dataset_with_no_visa_value_is_visa_missing_without_asking_rems(  # noqa: F811
+        engine, data):
+    with db.writing(engine) as session:
+        repo.dataset_binding(session, "EGAD1").visa_value = None
+    deliver(engine)
+    step = path(engine, data, rems=FakeRems(entitled=False))
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "visa_missing")
+    assert step.rems.asked == []

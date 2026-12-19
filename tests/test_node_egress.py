@@ -977,3 +977,179 @@ def test_ticks_while_waiting_change_nothing(engine, tmp_path):
     assert len(released_messages(engine)) == 1
     assert len(events(tmp_path, "node.egress.held_for_attempt")) == 1
     assert run_of(engine).egress_state == "released"
+
+
+# Nothing is sealed to a key the study no longer lists (#174)
+
+
+SAME = {"kty": "EC"}
+"""The signing key add_version lists for everyone."""
+OTHER = {"kty": "EC", "crv": "P-256", "x": "other", "y": "other"}
+
+
+@pytest.fixture
+def engine_b(tmp_path, monkeypatch):
+    """As `engine`, with v1 approved, proposed by p, and the request by b."""
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    bind = fresh_database(tmp_path)[1]
+    with db.writing(bind) as session:
+        version = add_version(session, members=("p", "b"),
+                              result_key=str(RESULT.to_public()))
+        repo.approve_study_version(session, version.id, now=NOW)
+        repo.add_request(session, request_id="req_1", study_id=version.study_id,
+                         study_version=1, study_digest=version.digest,
+                         workflow_digest="sha256:w", member="b", node=NODE,
+                         datasets=[], not_after=NOW, payload_digest="sha256:p",
+                         raw=b"{}", now=NOW)
+        repo.set_verdict(session, "req_1", Verdict.ACCEPTED, run_id="run_1")
+        repo.save_run(session, "run_1", state="COMPLETE", request_id="req_1",
+                      workspace_path="/tmp/x", egress_files=FILES)
+    return bind
+
+
+def newer(engine, listed):
+    """Version 2 of the same study, proposed by p: {member: (signing key, result key)}."""
+    with db.writing(engine) as session:
+        row = repo.add_study_version(
+            session, study_id="st-01", version=2, digest="sha256:st-01-2",
+            raw=b'{"v":2}', goal="A study", proposer="p",
+            members=[{"member": name} for name in listed], nodes=[],
+            datasets=["EGAD1"], output_rules=RULES, now=NOW)
+        for name, (signing_key, result_key) in listed.items():
+            repo.add_member_key(session, study_version_id=row.id, member=name,
+                                ls_aai_id=f"{name}@example.org", signing_key=signing_key,
+                                result_key=result_key, binding_token="token")
+
+
+def withheld_for_keys(engine, tmp_path):
+    assert run_of(engine).egress_state == "withheld"
+    assert notice(engine) is not None and result_message(engine) is None
+    said = events(tmp_path, "node.egress.not_sealed")
+    assert [(e["run_id"], e["request_id"], e["reason"]) for e in said] == [
+        ("run_1", "req_1", "the member's keys are no longer in the study")]
+    assert events(tmp_path, "node.egress.not_sent") == []
+
+
+def test_a_result_for_a_member_a_newer_version_removed_is_withheld(engine_b, tmp_path):
+    review(engine_b, egress.release)
+    newer(engine_b, {"p": (SAME, "age1p")})
+    assert only_a_notice(send(engine_b).posted)
+    withheld_for_keys(engine_b, tmp_path)
+
+
+def test_a_result_key_a_newer_version_replaced_is_withheld(engine_b, tmp_path):
+    review(engine_b, egress.release)
+    newer(engine_b, {"p": (SAME, "age1p"), "b": (SAME, "age1other")})
+    assert only_a_notice(send(engine_b).posted)
+    withheld_for_keys(engine_b, tmp_path)
+
+
+def test_a_newer_version_with_another_proposer_key_seals_as_before(engine_b, tmp_path):
+    review(engine_b, egress.release)
+    newer(engine_b, {"p": (OTHER, "age1p")})
+    assert len(send(engine_b).posted) == 1
+    assert run_of(engine_b).egress_state == "sent"
+    assert events(tmp_path, "node.egress.not_sealed") == []
+
+
+def test_a_member_a_newer_version_keeps_is_sealed_as_before(engine_b, tmp_path):
+    review(engine_b, egress.release)
+    newer(engine_b, {"p": (SAME, "age1p"), "b": (SAME, str(RESULT.to_public()))})
+    assert len(send(engine_b).posted) == 1
+    assert run_of(engine_b).egress_state == "sent"
+
+
+def withdraw(engine, number):
+    with db.writing(engine) as session:
+        row = repo.study_version_named(session, "st-01", number)
+        repo.withdraw_study_version(session, row.id, now=NOW)
+
+
+def approve(engine, number, *members):
+    with db.writing(engine) as session:
+        row = repo.study_version_named(session, "st-01", number)
+        for name in members:
+            repo.mark_identity_verified(session, row.id, name,
+                                        {"sub": f"{name}@example.org"})
+        repo.approve_study_version(session, row.id, now=NOW)
+
+
+def test_withdrawing_the_approved_version_brings_no_key_back(engine_b, tmp_path):
+    newer(engine_b, {"p": (SAME, "age1p")})
+    withdraw(engine_b, 1)
+    review(engine_b, egress.release)
+    assert only_a_notice(send(engine_b).posted)
+    withheld_for_keys(engine_b, tmp_path)
+
+
+def test_withdrawing_the_version_that_took_a_member_out_brings_no_key_back(
+        engine_b, tmp_path):
+    # Signed with another proposer key, so only its approval took b out.
+    newer(engine_b, {"p": (OTHER, "age1p")})
+    approve(engine_b, 2, "p")
+    withdraw(engine_b, 2)
+    review(engine_b, egress.release)
+    assert only_a_notice(send(engine_b).posted)
+    withheld_for_keys(engine_b, tmp_path)
+
+
+def test_a_member_every_version_lists_is_sealed_after_a_withdrawal(engine_b):
+    newer(engine_b, {"p": (SAME, "age1p"), "b": (SAME, str(RESULT.to_public()))})
+    withdraw(engine_b, 1)
+    review(engine_b, egress.release)
+    assert len(send(engine_b).posted) == 1
+    assert run_of(engine_b).egress_state == "sent"
+
+
+def test_a_result_kept_for_the_next_attempt_is_checked_again(engine_b, tmp_path):
+    assert sealed_then_lost(engine_b).posted == []
+    assert run_of(engine_b).egress_state == "released"
+    newer(engine_b, {"p": (SAME, "age1p")})
+    second_attempt(engine_b)
+    assert only_a_notice(send(engine_b).posted)
+    assert run_of(engine_b).egress_state == "withheld"
+    said = events(tmp_path, "node.egress.not_sealed")
+    assert [(e["run_id"], e["request_id"], e["reason"]) for e in said] == [
+        ("run_1", "req_1", "the member's keys are no longer in the study")]
+    assert events(tmp_path, "node.egress.not_sent") == []
+
+
+def test_a_result_sealed_before_a_newer_version_is_not_posted(engine_b, tmp_path):
+    review(engine_b, egress.release)
+    send(engine_b, Refusing(503))
+    newer(engine_b, {"p": (SAME, "age1p")})
+    coordinator = egress.FakeCoordinator()
+    send(engine_b, coordinator)
+    send(engine_b, coordinator)
+    assert only_a_notice(coordinator.posted)
+    assert run_of(engine_b).egress_state == "withheld"
+    row = result_message(engine_b)
+    assert (row.abandoned_reason, row.ciphertext, row.sent_at) == ("keys_not_listed", None, None)
+    assert notice(engine_b) is not None
+    said = events(tmp_path, "node.egress.not_sealed")
+    assert [(e["run_id"], e["request_id"], e["reason"]) for e in said] == [
+        ("run_1", "req_1", "the member's keys are no longer in the study")]
+    assert events(tmp_path, "node.egress.not_sent") == []
+    assert events(tmp_path, "node.egress.sent") == []
+
+
+def test_a_result_sealed_before_a_version_that_does_not_count_is_posted(engine_b):
+    review(engine_b, egress.release)
+    send(engine_b, Refusing(503))
+    newer(engine_b, {"p": (OTHER, "age1p")})
+    coordinator = egress.FakeCoordinator()
+    send(engine_b, coordinator)
+    send(engine_b, coordinator)
+    assert [p["statement"]["predicate"]["decision"] for p in coordinator.posted] == ["released"]
+    assert run_of(engine_b).egress_state == "sent"
+
+
+def test_a_result_sealed_for_a_member_who_stays_is_posted(engine_b):
+    review(engine_b, egress.release)
+    send(engine_b, Refusing(503))
+    newer(engine_b, {"p": (SAME, "age1p"), "b": (SAME, str(RESULT.to_public()))})
+    coordinator = egress.FakeCoordinator()
+    send(engine_b, coordinator)
+    send(engine_b, coordinator)
+    assert [p["statement"]["predicate"]["decision"] for p in coordinator.posted] == ["released"]
+    assert run_of(engine_b).egress_state == "sent"
