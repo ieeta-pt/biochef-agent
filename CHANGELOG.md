@@ -23,6 +23,8 @@ to do about them is in `UPGRADING.md`.
 
 - **Check 10 says why it refused.** A request refused over the member's access said `visa_missing` in every case. It now says `token_invalid` when the request's token could not be used, so the member sends the request again, and `access_revoked` when REMS shows access that was approved and then revoked. `visa_missing` stays for everything else (migration 0017, run `python -m store migrate`).
 
+- **A decision on a workflow names its study version.** The signed document has one more field, `study_digest`, on workflows only, because the same workflow can be in several studies and its own digest does not say which one was decided.
+
 ### Added
 
 - **The audit events of a request's run name the request,** and the coordinator's task and attempt when a task brought it: every `run.state` event of that run carries `request_id`, `task_id` and `attempt`, so a run can be found from the exported trail. Runs of the plain API record the same fields as before.
