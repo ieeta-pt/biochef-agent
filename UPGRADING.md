@@ -118,3 +118,24 @@ Set `BIOCHEF_MEMBER_TOKEN` to one of:
 3. `own`, for the same archive when queues or reads last longer than the member's token. The node needs what `request` needs, and its own LS Login client, in `BIOCHEF_LS_LOGIN_CLIENT_ID` and `BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE`.
 
 A node that has one of these wrong for its mode stops at start and names the setting. See "Member tokens" in the README.
+
+## The export needs the node's certificate
+
+### What you will see
+
+`python -m node.keys export` stops with:
+
+```
+BIOCHEF_COORDINATOR_CLIENT_CERT is not set. Create the certificate with: python -m node.keys certificate --out <dir>
+```
+
+The agent and the page are not affected, and a node that already has a certificate keeps it.
+
+### Why
+
+The file is what a node sends to enter the site list, and the coordinator finds a node by the certificate in that list. A file without one would be refused.
+
+### What to do
+
+1. Run `python -m node.keys certificate --out <dir>` and point `BIOCHEF_COORDINATOR_CLIENT_CERT` and `BIOCHEF_COORDINATOR_CLIENT_KEY` at the two files.
+2. Give each dataset that should be listed a `title` in `BIOCHEF_DATASET_BINDINGS_FILE`. The others stay out of the file.

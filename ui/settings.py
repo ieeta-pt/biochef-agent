@@ -73,6 +73,8 @@ class Settings:
     rems: bool = False
     # BIOCHEF_MEMBER_TOKEN, shown on the Node page; the node itself refuses to start without it.
     member_token: str | None = None
+    # The file of the certificate the API process shows the coordinator. Its key is not read here.
+    certificate: str | None = None
 
     @property
     def secure_cookies(self):
@@ -283,6 +285,7 @@ def load():
         "egress_mode": _egress_mode(),
         "rems": _setting(os.getenv("BIOCHEF_REMS_URL")) is not None,
         "member_token": _setting(os.getenv("BIOCHEF_MEMBER_TOKEN")),
+        "certificate": _setting(os.getenv("BIOCHEF_COORDINATOR_CLIENT_CERT")),
         **_node_facts(),
         **_isolation(_setting(os.getenv("BIOCHEF_RUNNER")) or "subprocess"),
         **_bindings(),
