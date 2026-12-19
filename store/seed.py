@@ -64,12 +64,12 @@ def _mock_digest(ends, seed):
 
 
 def _decide(session, keys, subject_type, subject_id, action, user, at, *,
-            subject_hash=None, reason=None, dac_confirmed=None):
+            subject_hash=None, study_digest=None, reason=None, dac_confirmed=None):
     """Sign and store, leaving the audit trail alone: nobody decided anything."""
     document = decisions.build(
         node=mock.NODE, subject_type=subject_type, subject_id=subject_id,
-        action=action, user=user, at=at, subject_hash=subject_hash, reason=reason,
-        dac_confirmed=dac_confirmed)
+        action=action, user=user, at=at, subject_hash=subject_hash,
+        study_digest=study_digest, reason=reason, dac_confirmed=dac_confirmed)
     object_raw, signature = decisions.sign(document, keys)
     row = decisions.store(session, document, object_raw, signature)
     # History, as far as the mocks are concerned: it has left the node.
@@ -188,7 +188,8 @@ def _seed_workflows(session, keys, versions, now):
             decided = at + timedelta(hours=1)
             repo.approve_workflow_version(session, row.id, now=decided)
             _decide(session, keys, SubjectType.WORKFLOW_VERSION, row.id, Action.APPROVE,
-                    "j.silva", decided, subject_hash=digest)
+                    "j.silva", decided, subject_hash=digest,
+                    study_digest=versions[(study, number)].digest)
     return workflows
 
 

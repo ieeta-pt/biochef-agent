@@ -35,18 +35,25 @@ KEYS = generate()
 PUBLIC = KEYS.signing.public_key()
 
 
+def named(fields):
+    """With the study version that a decision on a workflow names."""
+    if fields["subject_type"] is SubjectType.WORKFLOW_VERSION:
+        fields.setdefault("study_digest", "sha256:s")
+    return fields
+
+
 def document(**overrides):
     fields = {"node": "node-a", "subject_type": SubjectType.WORKFLOW_VERSION,
               "subject_id": 7, "action": Action.REFUSE, "user": "j.silva",
               "at": NOW}
-    return decisions.build(**{**fields, **overrides})
+    return decisions.build(**named({**fields, **overrides}))
 
 
 def decide(session, **overrides):
     fields = {"node": "node-a", "subject_type": SubjectType.WORKFLOW_VERSION,
               "subject_id": 7, "action": Action.REFUSE, "user": "j.silva",
               "at": NOW}
-    return decisions.decide(session, KEYS, **{**fields, **overrides})
+    return decisions.decide(session, KEYS, **named({**fields, **overrides}))
 
 
 # Canonical bytes
@@ -89,7 +96,8 @@ def test_the_object_has_the_fields_of_the_spec():
         "schema": "biochef.node-decision.v1", "node": "node-a",
         "subject_type": "workflow_version", "subject_id": "7",
         "subject_hash": "sha256:h", "action": "refuse", "user": "j.silva",
-        "comment": "no", "at": "2026-11-05T12:00:00Z", "reason": "why"}
+        "comment": "no", "at": "2026-11-05T12:00:00Z", "reason": "why",
+        "study_digest": "sha256:s"}
 
 
 def test_the_time_is_utc_in_seconds():
@@ -128,6 +136,18 @@ def test_no_other_decision_carries_the_dac_confirmation():
     with pytest.raises(DecisionError, match="study approvals only"):
         document(dac_confirmed=True)
     assert "dac_confirmed" not in document()
+
+
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_decision_on_a_workflow_names_its_study_version(value):
+    with pytest.raises(DecisionError, match="names its study version"):
+        document(study_digest=value)
+
+
+def test_no_other_decision_names_a_study_version():
+    with pytest.raises(DecisionError, match="workflows only"):
+        study_approval(dac_confirmed=True, study_digest="sha256:s")
+    assert "study_digest" not in study_approval(dac_confirmed=True)
 
 
 # Signature

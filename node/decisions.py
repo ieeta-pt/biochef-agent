@@ -75,15 +75,24 @@ def _check(*, subject_type, action, user, dac_confirmed):
 
 
 def build(*, node, subject_type, subject_id, action, user, at, subject_hash=None,
-          comment=None, dac_confirmed=None, reason=None):
+          study_digest=None, comment=None, dac_confirmed=None, reason=None):
     """The decision object of section 7.2.
 
     Approving a study version needs the data access committee's confirmation,
     and that field means nothing on any other decision, so it is refused there
     rather than signed and left for someone to misread.
+
+    A decision on a workflow names the study version it is for, by its digest. The
+    same workflow, with the same hash, can be in several studies, and an approval in
+    one says nothing about another.
     """
     is_study_approval = _check(subject_type=subject_type, action=action,
                                user=user, dac_confirmed=dac_confirmed)
+    is_workflow = subject_type is SubjectType.WORKFLOW_VERSION
+    if is_workflow and not study_digest:
+        raise DecisionError("a decision on a workflow names its study version")
+    if not is_workflow and study_digest is not None:
+        raise DecisionError("study_digest belongs to decisions on workflows only")
     document = {
         "schema": SCHEMA,
         "node": node,
@@ -98,6 +107,8 @@ def build(*, node, subject_type, subject_id, action, user, at, subject_hash=None
     }
     if is_study_approval:
         document["dac_confirmed"] = True
+    if is_workflow:
+        document["study_digest"] = study_digest
     return document
 
 
@@ -180,15 +191,15 @@ def check_undo(*, user):
 
 
 def decide(session, keys, *, node, subject_type, subject_id, action, user,
-           at=None, subject_hash=None, comment=None, dac_confirmed=None,
-           reason=None):
+           at=None, subject_hash=None, study_digest=None, comment=None,
+           dac_confirmed=None, reason=None):
     """Build, sign, store and audit one decision."""
     require_a_trail()
     document = build(
         node=node, subject_type=subject_type, subject_id=subject_id,
         action=action, user=user, at=at or repo.utcnow(),
-        subject_hash=subject_hash, comment=comment, dac_confirmed=dac_confirmed,
-        reason=reason)
+        subject_hash=subject_hash, study_digest=study_digest, comment=comment,
+        dac_confirmed=dac_confirmed, reason=reason)
     object_raw, signature = sign(document, keys)
     row = store(session, document, object_raw, signature)
     audit.record(EVENT_DECISION, decision_id=row.id, node=node,

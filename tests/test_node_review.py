@@ -267,6 +267,24 @@ def test_withdrawing_a_workflow_is_a_signed_decision_of_its_own(engine, two_vers
     assert states(engine, v1) == ["approved"]
 
 
+def test_the_same_workflow_in_two_studies_is_decided_for_one(engine, two_versions):
+    """The two decisions have the same workflow hash: what tells them apart is the study."""
+    v1, *_ = two_versions
+    named = []
+    with db.writing(engine) as session:
+        other = add_version(session, 1, study="another-study").id
+        approve(session, other)
+        for version in (v1, other):
+            workflow = add_workflow(session, version, "sha256:shared").id
+            row = review.approve_workflow(session, KEYS, node=NODE, workflow_id=workflow,
+                                          user="j.silva", now=LATER)
+            signed = decisions.verify(row.object_raw, row.signature, PUBLIC)
+            named.append((signed["subject_hash"], signed["study_digest"]))
+        digests = [repo.get_study_version(session, row).digest for row in (v1, other)]
+    assert named == [("sha256:shared", digest) for digest in digests]
+    assert digests[0] != digests[1]
+
+
 # Undo
 
 

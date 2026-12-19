@@ -110,8 +110,9 @@ def test_a_node_that_never_polled_says_so(tmp_path, trail):
 
 def decide(session, user="j.silva", subject_id=7, action=Action.REFUSE, at=NOW,
            subject_type=SubjectType.WORKFLOW_VERSION):
+    study = "sha256:s" if subject_type is SubjectType.WORKFLOW_VERSION else None
     return decisions.decide(session, KEYS, node="n",
-                            subject_type=subject_type,
+                            subject_type=subject_type, study_digest=study,
                             subject_id=subject_id, action=action, user=user, at=at)
 
 
@@ -337,7 +338,8 @@ def test_a_version_is_named_in_the_trail_and_not_numbered(engine, trail):
         review.approve_study(session, KEYS, node="n", version_id=study.id,
                              user="j.silva", dac_confirmed=True, now=NOW)
         decisions.decide(session, KEYS, node="n", subject_type=SubjectType.WORKFLOW_VERSION,
-                         subject_id=workflow.id, action=Action.APPROVE, user="j.silva", at=NOW)
+                         subject_id=workflow.id, study_digest=study.digest,
+                         action=Action.APPROVE, user="j.silva", at=NOW)
     text = audit_text(engine)
     assert "cardio-pt · CARDIO-PT cohort · v3" in text
     assert "gwas-qc · 1.4.0" in text
