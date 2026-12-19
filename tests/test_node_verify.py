@@ -169,6 +169,136 @@ def test_1_a_signature_that_is_not_one(engine, change):
     assert tampered(engine, change).failed_check is Code.BAD_SIGNATURE
 
 
+# 1, second half: key_not_listed (#174)
+
+P, A, B = Member(), Member(), Member()
+STUDY = "st-keys"
+EVERYONE = {"p": (P, "age1p"), "a": (A, "age1a"), "b": (B, "age1b")}
+WITHOUT_B = {"p": (P, "age1p"), "a": (A, "age1a")}
+
+
+def _version(session, number, listed, state="pending", proposer="p"):
+    """A version of STUDY listing {member: (Member, result key)}, all verified."""
+    row = repo.add_study_version(
+        session, study_id=STUDY, version=number, digest=f"sha256:{STUDY}-{number}",
+        raw=f'{{"v":{number}}}'.encode(), goal="g", proposer=proposer,
+        members=[{"member": name} for name in listed], nodes=[], datasets=["EGAD1"],
+        output_rules={}, now=NOW)
+    for name, (who, result_key) in listed.items():
+        repo.add_member_key(session, study_version_id=row.id, member=name,
+                            ls_aai_id=f"{name}@ls", signing_key=who.jwk(),
+                            result_key=result_key, binding_token="t")
+    session.flush()
+    for name in listed:
+        repo.mark_identity_verified(session, row.id, name, {"sub": f"{name}@ls"})
+    if state == "approved":
+        repo.approve_study_version(session, row.id, now=NOW)
+        workflow = repo.add_workflow_version(
+            session, study_version_id=row.id, digest=workflow_digest(), raw=b"{}",
+            steps=[], now=NOW)
+        repo.approve_workflow_version(session, workflow.id, now=NOW)
+    elif state == "refused":
+        repo.refuse_study_version(session, row.id, now=NOW)
+
+
+def keyed(engine, *newer):
+    """v1 approved with P, A and B, then each (number, listed, state, proposer)."""
+    with db.writing(engine) as session:
+        _version(session, 1, EVERYONE, "approved")
+        for number, listed, state, proposer in newer:
+            _version(session, number, listed, state, proposer)
+
+
+def ask(engine, signer, member, request_id="req_k", version=1):
+    return run(engine, signer=signer, member_id=member, study_id=STUDY,
+               study_version=version, study_digest=f"sha256:{STUDY}-{version}",
+               request_id=request_id)
+
+
+def test_1_a_member_a_newer_version_removed_is_key_not_listed(engine):
+    keyed(engine, (2, WITHOUT_B, "pending", "p"))
+    assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED
+    with db.reading(engine) as session:
+        row = repo.get_request(session, "req_k")
+    assert (row.verdict, row.failed_check) == ("refused", "key_not_listed")
+
+
+def test_1_a_key_a_newer_version_replaced_is_key_not_listed(engine):
+    new_b = Member()
+    keyed(engine, (2, {**WITHOUT_B, "b": (new_b, "age1b")}, "pending", "p"))
+    assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED
+    assert ask(engine, new_b, "b", request_id="req_k2").failed_check is Code.BAD_SIGNATURE
+
+
+def test_1_a_result_key_a_newer_version_replaced_is_key_not_listed(engine):
+    # Nothing would be sealed to the old result key, so the request does not run.
+    keyed(engine, (2, {**WITHOUT_B, "b": (B, "age1other")}, "pending", "p"))
+    assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED
+    assert ask(engine, A, "a", request_id="req_k2").outcome is Outcome.ACCEPTED
+
+
+def test_1_a_newer_version_the_data_manager_refused_still_decides_who_signs(engine):
+    keyed(engine, (2, WITHOUT_B, "refused", "p"))
+    assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED
+
+
+def test_1_the_other_members_keep_running(engine):
+    keyed(engine, (2, WITHOUT_B, "pending", "p"))
+    assert ask(engine, A, "a").outcome is Outcome.ACCEPTED
+
+
+def test_1_with_no_newer_version_nothing_changes(engine):
+    keyed(engine)
+    assert ask(engine, B, "b").outcome is Outcome.ACCEPTED
+
+
+def test_1_a_signature_by_someone_else_is_still_bad_signature(engine):
+    keyed(engine, (2, WITHOUT_B, "pending", "p"))
+    assert ask(engine, Member(), "b").failed_check is Code.BAD_SIGNATURE
+
+
+def test_1_a_newer_version_with_another_proposer_key_takes_nobody_out(engine):
+    keyed(engine, (2, {"p": (Member(), "age1p"), "a": (A, "age1a")}, "pending", "p"))
+    assert ask(engine, B, "b").outcome is Outcome.ACCEPTED
+
+
+def test_1_a_newer_version_with_another_proposer_takes_nobody_out(engine):
+    keyed(engine, (2, WITHOUT_B, "pending", "a"))
+    assert ask(engine, B, "b").outcome is Outcome.ACCEPTED
+
+
+def test_1_the_highest_newer_version_that_counts_decides(engine):
+    other_p = {"p": (Member(), "age1p"), "a": (A, "age1a"), "b": (B, "age1b")}
+    keyed(engine, (2, WITHOUT_B, "pending", "p"), (3, other_p, "pending", "p"))
+    assert ask(engine, B, "b").failed_check is Code.KEY_NOT_LISTED
+
+
+def test_1_a_higher_version_that_counts_brings_a_member_back(engine):
+    other_p = {"p": (Member(), "age1p"), "a": (A, "age1a")}
+    keyed(engine, (2, other_p, "pending", "p"), (3, EVERYONE, "pending", "p"))
+    assert ask(engine, B, "b").outcome is Outcome.ACCEPTED
+
+
+def test_1_a_request_naming_a_version_not_approved_is_left_to_check_3(engine):
+    keyed(engine, (2, WITHOUT_B, "pending", "p"))
+    assert ask(engine, A, "a", version=2).failed_check is Code.STUDY_NOT_APPROVED
+
+
+@pytest.mark.parametrize("listed,proposer,counted", [
+    (WITHOUT_B, "p", True),
+    ({"p": (Member(), "age1p"), "a": (A, "age1a")}, "p", False),
+    (WITHOUT_B, "a", False),
+])
+def test_1_which_newer_version_counts(engine, listed, proposer, counted):
+    from node import membership
+    keyed(engine, (2, listed, "pending", proposer))
+    with db.reading(engine) as session:
+        approved = repo.study_version_named(session, STUDY, 1)
+        newer = repo.study_version_named(session, STUDY, 2)
+        assert membership.counts(session, newer, approved) is counted
+        assert membership.counts(session, approved, approved) is False
+
+
 # 2 wrong_node
 
 
@@ -701,6 +831,26 @@ def test_10_settings_without_a_usable_age(monkeypatch, value):
         monkeypatch.setenv("BIOCHEF_PASSPORT_VISA_MAX_AGE", value)
     with pytest.raises(ValueError, match="BIOCHEF_PASSPORT_VISA_MAX_AGE"):
         VisaCheck.from_settings()
+
+
+class Refusing:
+    """Check 10 not passing, saying why or not."""
+
+    def __init__(self, refusal=None):
+        if refusal is not None:
+            self.refusal = refusal
+
+    def allow(self, tokens, ls_aai_id, values, now):
+        return False
+
+
+@pytest.mark.parametrize("refusal,code", [
+    (None, Code.VISA_MISSING),
+    (Code.TOKEN_INVALID, Code.TOKEN_INVALID),
+    (Code.ACCESS_REVOKED, Code.ACCESS_REVOKED),
+])
+def test_10_the_code_is_the_one_check_10_gives(engine, refusal, code):
+    assert run(engine, visas=Refusing(refusal)).failed_check is code
 
 
 # 11 dataset_not_bound

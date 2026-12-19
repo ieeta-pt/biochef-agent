@@ -97,6 +97,9 @@ def _token_claims(token):
 def _seed_studies(session, keys, now):
     versions = {}
     previous = {}
+    # One signing key per member and study, the same in every version of it, as a
+    # member keeps their keys until they replace them.
+    signing = {}
     for (study, number, goal, proposer, names, dataset, nodes, rules, age,
          state) in mock.STUDY_VERSIONS:
         at = now - age
@@ -123,7 +126,8 @@ def _seed_studies(session, keys, now):
             token = _fixture_token(name, ls_aai_id)
             repo.add_member_key(
                 session, study_version_id=row.id, member=member,
-                ls_aai_id=ls_aai_id, signing_key=_public_jwk(),
+                ls_aai_id=ls_aai_id,
+                signing_key=signing.setdefault((study, member), _public_jwk()),
                 result_key=f"age1fixture{member}", binding_token=token)
             session.flush()
             error = mock.UNVERIFIED.get((study, number, name))

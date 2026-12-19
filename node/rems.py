@@ -37,6 +37,7 @@ TIMEOUT = 20
 STUDY_FIELD = "biochef-study"
 STUDY_FILE_FIELD = "biochef-study-json"
 APPROVED = "application.state/approved"
+REVOKED = "application.state/revoked"
 DRAFT = "application.state/draft"
 
 

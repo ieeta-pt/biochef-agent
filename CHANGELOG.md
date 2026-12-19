@@ -13,11 +13,15 @@ to do about them is in `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_RUN_ROOT`.** A node, which is an agent with `BIOCHEF_EGRESS_MODE` set, and its TES listener refuse to start unless `BIOCHEF_RUN_ROOT` is a directory that exists. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
-- **A node checks its database at start.** A node's API process refuses to start against a database that is not at the latest migration, as the page and the TES listener already do, and says to run `python -m store migrate`. This update brings migrations 0009 to 0015: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014) and the message of each attempt of a result, kept when the attempt is lost (0015). See `UPGRADING.md`.
+- **A node checks its database at start.** A node's API process refuses to start against a database that is not at the latest migration, as the page and the TES listener already do, and says to run `python -m store migrate`. This update brings migrations 0009 to 0017: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), the refusal code `key_not_listed` (0016), and the refusal codes `token_invalid` and `access_revoked` (0017). See `UPGRADING.md`.
 
 - **A node needs `BIOCHEF_MEMBER_TOKEN`.** A node refuses to start unless `BIOCHEF_MEMBER_TOKEN` is `none`, `request` or `own`, which says whether the node needs a member's LS Login token to read its data. It has no default. `none` needs `BIOCHEF_REMS_URL`, `request` and `own` need `BIOCHEF_LS_LOGIN_ISSUER`, and `own` needs the node's own LS Login client. An agent that is not a node starts without it, as before. See `UPGRADING.md`.
 
 - **A node refuses a `request_id` outside the rule.** A delivered request whose `request_id` is not 1 to 128 ASCII letters, digits, `_` or `-` is refused as not a signed request, as an empty id already was.
+
+- **A key a newer version no longer lists stops at once.** A newer study version signed with the proposer key the approved version lists decides who may sign, whatever its state: a request from a member whose signing key or result key it no longer lists is refused as `key_not_listed` (migration 0016, run `python -m store migrate`), and no result is sealed or posted to such a key, not even once the approved version is withdrawn. The approved version still decides what runs.
+
+- **Check 10 says why it refused.** A request refused over the member's access said `visa_missing` in every case. It now says `token_invalid` when the request's token could not be used, so the member sends the request again, and `access_revoked` when REMS shows access that was approved and then revoked. `visa_missing` stays for everything else (migration 0017, run `python -m store migrate`).
 
 ### Added
 
@@ -34,6 +38,8 @@ to do about them is in `UPGRADING.md`.
 - **A TES API,** `python -m tesapi`: a listener of its own for the TRE's workflow engines, with a token on every route, only listed images, two lists of directories (`BIOCHEF_TESAPI_READ_DIRS` and `BIOCHEF_TESAPI_WRITE_DIRS`, which may share none), only `file://`, and a queue and slots apart from the agent's. Tasks are kept in the database (migrations 0007 and 0008, run `python -m store migrate`), and one that a restart interrupted is read back as `SYSTEM_ERROR`. A second listener on the same database refuses to start, by a lease in the database, instead of ending the first one's tasks. A task goes through the same runner and guarantees as a federated step, never touches the datasets bound to studies, and is audited with `"source": "tes"`. See the README.
 
 ### Fixed
+
+- **`python -m store migrate` works on a node that has runs.** SQLite rebuilds a table to change it, and the foreign keys refused that while a run pointed at its request, or a message at its run, so migrations 0014 and 0016 stopped with `FOREIGN KEY constraint failed` and the node could not start. They are now checked as each migration ends, and one that would leave a row pointing at nothing is undone.
 
 - **An accepted request whose run did not start no longer stays queued.** If the process stopped between the verdict and the start, or the start failed, the next tick ends the request as a run with `SYSTEM_ERROR`, so the coordinator hears `failed` with `system_error` and the member can send a new request (`node.request.run_not_started`).
 

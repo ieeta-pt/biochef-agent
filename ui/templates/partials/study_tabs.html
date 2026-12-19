@@ -13,7 +13,7 @@
     <div class="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-5">
       <div class="flex flex-col gap-2">
         <h3 class="lbl">Members</h3>
-        <span class="text-sm">{% for member in detail.members %}{{ member.label }}{% if member.proposer %} (proposer){% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>
+        <span class="text-sm">{% for member in detail.members %}{{ member.label }}{% if member.proposer %} (proposer){% endif %}{% if member.stopped %} <span class="text-bad">can no longer sign, taken out by <a href="{{ member.stopped.href }}">v{{ member.stopped.version }}</a></span>{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}</span>
         {% if detail.verified %}<span class="text-[13px] text-ok">✓ identities verified</span>{% else %}<span class="text-[13px] text-bad">✗ not every identity is verified</span>{% endif %}
       </div>
       <div class="flex flex-col gap-2">
