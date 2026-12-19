@@ -419,7 +419,7 @@ Each node fetches the visas itself (biochef-infra `docs/identity.md`, Visas). Wh
 ### 7.2 Signed decisions
 
 - Canonical form: JSON Canonicalization Scheme (RFC 8785), with the `rfc8785` package 0.1.4 (Trail of Bits, pure Python, no runtime dependencies; new pin). Use no floats in signed objects.
-- Decision object fields: `schema: "biochef.node-decision.v1"`, `node`, `subject_type`, `subject_id`, `subject_hash`, `action`, `user`, `comment`, `dac_confirmed` (study approvals), `at` (UTC, seconds), `reason` (for automatic withdrawals and refusals).
+- Decision object fields: `schema: "biochef.node-decision.v1"`, `node`, `subject_type`, `subject_id`, `subject_hash`, `action`, `user`, `comment`, `dac_confirmed` (study approvals), `study_digest` (decisions on workflows: the digest of the study version, because the same workflow can be in several studies), `at` (UTC, seconds), `reason` (for automatic withdrawals and refusals).
 - Signature: Ed25519 over the canonical bytes, base64url. Store object and signature; post both.
 - `ieeta-pt/biochef-coordinator#6` defines no decision format yet. **Must be aligned with the agent API** before part 8. Treat `v1` as provisional.
 

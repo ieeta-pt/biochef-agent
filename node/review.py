@@ -38,8 +38,9 @@ def _study_decision(session, keys, node, version, action, user, now, **fields):
 def _workflow_decision(session, keys, node, workflow, action, user, now, **fields):
     return decisions.decide(
         session, keys, node=node, subject_type=SubjectType.WORKFLOW_VERSION,
-        subject_id=workflow.id, subject_hash=workflow.digest, action=action,
-        user=user, at=now, **fields)
+        subject_id=workflow.id, subject_hash=workflow.digest,
+        study_digest=repo.get_study_version(session, workflow.study_version_id).digest,
+        action=action, user=user, at=now, **fields)
 
 
 def approve_study(session, keys, *, node, version_id, user, dac_confirmed,
