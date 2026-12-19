@@ -611,7 +611,7 @@ def test_every_passport_setting_is_documented():
     source = (REPO_ROOT / "auth.py").read_text()
     for name in names:
         assert name in source, f"{name} is documented but nothing reads it"
-    for path in ("README.md", "example.env"):
+    for path in ("README.md", ".env.example"):
         text = (REPO_ROOT / path).read_text()
         for name in names:
             assert name in text, f"{name} is read by the code but absent from {path}"
@@ -1342,7 +1342,7 @@ def test_every_passport_setting_including_the_newest_is_documented():
     source = (REPO_ROOT / "auth.py").read_text()
     names = sorted(set(re.findall(r'"(BIOCHEF_PASSPORT_[A-Z_]+)"', source)))
     assert len(names) >= 7, names
-    for path in ("README.md", "example.env"):
+    for path in ("README.md", ".env.example"):
         text = (REPO_ROOT / path).read_text()
         for name in names:
             assert name in text, f"{name} is read by the code but absent from {path}"

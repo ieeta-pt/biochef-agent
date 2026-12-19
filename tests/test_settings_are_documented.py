@@ -1,7 +1,7 @@
 """Every setting the code reads is written down somewhere (#15).
 
 Not a style rule. The README says "Configuration is by environment variable, and
-example.env lists them", and that sentence was false: nine of the fourteen
+.env.example lists them", and that sentence was false: nine of the fourteen
 variables the code reads appeared in neither, including the two that decide
 whether a step runs on the host or in a container.
 
@@ -63,9 +63,9 @@ def test_every_setting_appears_in_the_readme():
 
 
 def test_every_setting_appears_in_example_env():
-    example = (REPO_ROOT / "example.env").read_text()
+    example = (REPO_ROOT / ".env.example").read_text()
     missing = sorted(v for v in _variables_the_code_reads() if v not in example)
-    assert not missing, f"read by the code, absent from example.env: {missing}"
+    assert not missing, f"read by the code, absent from .env.example: {missing}"
 
 
 def test_the_readme_says_which_runner_is_the_default():

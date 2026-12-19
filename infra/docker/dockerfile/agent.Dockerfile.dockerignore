@@ -1,0 +1,19 @@
+# Everything a build does not need, so an edit to a test or a doc does not
+# invalidate the layers, and nothing private of a checkout ends up in the image.
+.git
+.github
+.cache/
+.env
+*.pem
+venv/
+.venv/
+tool-cache/
+apptainer-cache/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.coverage
+results-*.xml
+tests/
+docs/
+infra/

@@ -539,3 +539,29 @@ jobs:
         # and the diff then states exactly which operations changed.
         run: |
           python .github/scripts/catalogue_smoke.py .recipes ci/catalogue-baseline.json
+
+  stack:
+    name: the documented stack comes up
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Bring up the registry, the agent and its page
+        # E6's acceptance (#19) is that a new developer reaches a running stack
+        # by following the document alone, so this runs the document's own
+        # command and then asks each service whether it is there.
+        #
+        # It asserts on the services rather than on docker's exit code:
+        # `compose up -d` returns once containers are CREATED, which is not the
+        # same as the agent being able to serve a request.
+        run: ./ci/stack_smoke.sh
+
+      - name: What the stack said, if it did not come up
+        if: failure()
+        run: docker compose -f infra/docker/compose.yaml logs --tail 100
+
+      - name: Stop it
+        if: always()
+        # Including the volumes, so a registry blob or a seeded page from one
+        # run cannot make the next one pass.
+        run: docker compose -f infra/docker/compose.yaml down -v

@@ -84,7 +84,7 @@ Requests are never approved one by one. The agent checks each request itself (se
 1. Follow `biochef-infra/CONTRIBUTING.md`: branch from `master` as `feat/agent-ui-<part>`, one PR per part in section 12, squash merge, one approval from someone other than the author. Never push to `master`.
 2. Stop after each part and report back to `jorgeMFS` with what changed, how it was tested, and what is next. Do not start the next part on your own.
 3. Synthetic data only. Fixtures use invented names and the dataset ids in the mocks. Never real data, never real keys.
-4. Every new setting is read with a literal `os.getenv("BIOCHEF_…")` and documented in **both** `README.md` and `example.env`. `tests/test_settings_are_documented.py` must scan every package of the repo, not only `*.py` at the root. A process that does not import `convert.py` has to call `load_dotenv()` itself, because that module is the only one that loads `.env` today.
+4. Every new setting is read with a literal `os.getenv("BIOCHEF_…")` and documented in **both** `README.md` and `.env.example`. `tests/test_settings_are_documented.py` must scan every package of the repo, not only `*.py` at the root. A process that does not import `convert.py` has to call `load_dotenv()` itself, because that module is the only one that loads `.env` today.
 5. Keep the existing API (`/convert`, `/runs…`, `/ga4gh/wes/v1/…`) and `openapi.json` unchanged unless a part says otherwise. If an interface changes, `openapi.json` and the README change in the same PR. On a node these routes go off (section 13).
 6. Match the house style of the repo: module docstrings that explain *why*, explicit failures over silent defaults, refuse to start on a half configured setting (see `auth.py` and `audit.py`).
 7. Python floor is 3.11 (`.python-version`, `run.sh`, CI matrix 3.11 to 3.14). Everything must work on 3.11.
@@ -556,7 +556,7 @@ Each screen below lists its route, what it reads, what it can do, and its states
 
 ## 10. Settings added by this work
 
-All read with `os.getenv`, all in `README.md` and `example.env` (test enforced). A setting is read and required only from the part that uses it.
+All read with `os.getenv`, all in `README.md` and `.env.example` (test enforced). A setting is read and required only from the part that uses it.
 
 | Variable | Default | From part | Meaning |
 |---|---|---|---|
