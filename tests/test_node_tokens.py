@@ -555,7 +555,7 @@ def test_a_vault_needs_the_nodes_own_client(tmp_path, monkeypatch):
     secret = tmp_path / "secret"
     secret.write_text("s3cret\n")
     secret.chmod(0o600)
-    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_ID", "node-adele")
+    monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_ID", "biochef-node")
     monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", str(secret))
     vault = tokens.Vault.from_settings(object(), keys.generate(), "own")
     assert vault.client.confidential and vault.renew_every == tokens.RENEW_EVERY

@@ -15,7 +15,7 @@ from node import identity, lslogin
 from tests.redirect_support import redirecting
 
 ISSUER = "https://login.test/oidc/"
-CLIENT = "node-adele"
+CLIENT = "biochef-node"
 SECRET = "client-SECRET"
 BASIC = "Basic " + base64.b64encode(f"{CLIENT}:{SECRET}".encode()).decode()
 DISCOVERY = {"token_endpoint": "https://login.test/oidc/token",
