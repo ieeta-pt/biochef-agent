@@ -4,7 +4,7 @@ import pytest
 
 from node import member_token
 
-CLIENT = {"client_id": "node-adele", "secret_file": "/etc/biochef/secret"}
+CLIENT = {"client_id": "biochef-node", "secret_file": "/etc/biochef/secret"}
 
 
 @pytest.mark.parametrize("value", ["none", "request", "own", " own "])
@@ -42,7 +42,7 @@ def test_an_sda_binding_cannot_be_read_in_none():
 
 
 @pytest.mark.parametrize("client", [{"client_id": "", "secret_file": ""},
-                                    {"client_id": "node-adele", "secret_file": ""},
+                                    {"client_id": "biochef-node", "secret_file": ""},
                                     {"client_id": "", "secret_file": "/etc/secret"}])
 def test_own_needs_a_client_of_its_own(client):
     with pytest.raises(ValueError, match="BIOCHEF_LS_LOGIN_CLIENT_ID"):
