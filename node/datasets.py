@@ -38,6 +38,8 @@ CONFIG_USER = "config file"
 
 DATASET_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 VISA_VALUE_LIMIT = 2048
+TITLE_LIMIT = 200
+DESCRIPTION_LIMIT = 2000
 
 
 class Entry(NamedTuple):
@@ -55,6 +57,8 @@ def check_location(root, location):
     """The folder a location means, or a refusal. Shared with LocalPathSource."""
     if not isinstance(location, str) or not location.strip():
         raise BindingError("A binding needs a folder under the data root.")
+    if not root:
+        raise BindingError("BIOCHEF_LOCAL_ROOT is not set, and it is the data root.")
     try:
         folder = resolve_under_root(root, location.strip())
     except DataSourceError:
@@ -94,8 +98,7 @@ def file_in_binding(root, location, relative):
     return os.path.relpath(target, os.path.realpath(root))
 
 
-def load_file(path, root):
-    """The bindings a config file declares: {dataset id: Entry}. Or a refusal."""
+def _document(path):
     try:
         with open(path, "r") as handle:
             document = yaml.safe_load(handle)
@@ -105,8 +108,13 @@ def load_file(path, root):
         return {}
     if not isinstance(document, dict):
         raise BindingError(f"{path} must map dataset ids to bindings")
+    return document
+
+
+def load_file(path, root):
+    """The bindings a config file declares: {dataset id: Entry}. Or a refusal."""
     entries = {}
-    for dataset_id, entry in document.items():
+    for dataset_id, entry in _document(path).items():
         if not isinstance(dataset_id, str) or not DATASET_ID.fullmatch(dataset_id):
             raise BindingError(f"{path}: {dataset_id!r} is not a dataset id")
         kind = entry.get("type") if isinstance(entry, dict) else None
@@ -124,6 +132,39 @@ def load_file(path, root):
             raise BindingError(f"{path}: {dataset_id}: {refused}") from None
         entries[dataset_id] = Entry(location.strip(), visa_value, kind)
     return entries
+
+
+def _public_text(value, name, limit):
+    if not isinstance(value, str) or not value.strip():
+        raise BindingError(f"the {name} is text")
+    value = value.strip()
+    if len(value) > limit or not value.isprintable():
+        raise BindingError(f"the {name} is one line of at most {limit} characters")
+    return value
+
+
+def published(path, root):
+    """What a config file says in public: ([{id, title, description}], [other ids]).
+
+    Only a dataset with a `title` is listed, because an id alone can already say too
+    much. The location and the visa value are never in it.
+    """
+    document, listed, untitled = _document(path), [], []
+    for dataset_id in load_file(path, root):
+        entry = document[dataset_id]
+        if entry.get("title") is None:
+            untitled.append(dataset_id)
+            continue
+        try:
+            public = {"id": dataset_id, "title": _public_text(entry["title"], "title",
+                                                              TITLE_LIMIT)}
+            if entry.get("description") is not None:
+                public["description"] = _public_text(entry["description"], "description",
+                                                     DESCRIPTION_LIMIT)
+        except BindingError as refused:
+            raise BindingError(f"{path}: {dataset_id}: {refused}") from None
+        listed.append(public)
+    return listed, untitled
 
 
 def binding_hash(location, visa_value, type):

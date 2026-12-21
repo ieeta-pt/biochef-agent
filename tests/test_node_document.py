@@ -9,12 +9,21 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from node import age, keys
 
 
-def test_export_prints_public_keys_only(tmp_path, monkeypatch, capsys):
+def _keys_in_env(tmp_path, monkeypatch):
     made = keys.init(tmp_path / "keys")
+    keys.make_certificate(tmp_path / "keys")
     monkeypatch.setenv("BIOCHEF_NODE_SIGNING_KEY", str(tmp_path / "keys" / keys.SIGNING_FILE))
     monkeypatch.setenv("BIOCHEF_NODE_ENCRYPTION_KEY",
                        str(tmp_path / "keys" / keys.ENCRYPTION_FILE))
+    monkeypatch.setenv("BIOCHEF_COORDINATOR_CLIENT_CERT",
+                       str(tmp_path / "keys" / keys.CERTIFICATE_FILE))
+    monkeypatch.delenv("BIOCHEF_DATASET_BINDINGS_FILE", raising=False)
     monkeypatch.setenv("BIOCHEF_NODE_NAME", "biodata-pt")
+    return made
+
+
+def test_export_prints_public_keys_only(tmp_path, monkeypatch, capsys):
+    made = _keys_in_env(tmp_path, monkeypatch)
     monkeypatch.setenv("BIOCHEF_MEMBER_TOKEN", "request")
     assert keys.main(["export"]) == 0
     printed = capsys.readouterr().out
@@ -22,13 +31,15 @@ def test_export_prints_public_keys_only(tmp_path, monkeypatch, capsys):
     # Exactly these: a new field could carry key material in a form the checks
     # below do not look for.
     assert set(document) == {"v", "node", "encryption_key", "encryption_key_fingerprint",
-                             "signing_key", "member_token", "member_token_scope"}
+                             "signing_key", "certificate", "member_token", "member_token_scope",
+                             "datasets"}
     assert (document["member_token"], document["member_token_scope"]) == (
         "request", "openid ga4gh_passport_v1")
     assert document["v"] == "biochef.node.v1" and document["node"] == "biodata-pt"
     assert document["encryption_key"] == age.recipient(made)
     assert document["encryption_key_fingerprint"] == age.fingerprint(document["encryption_key"])
-    for pem in (keys._pem(made.signing), keys._pem(made.encryption)):
+    for pem in (keys._pem(made.signing), keys._pem(made.encryption),
+                (tmp_path / "keys" / keys.CERTIFICATE_KEY_FILE).read_bytes()):
         body = b"".join(pem.splitlines()[1:-1]).decode()
         assert body not in printed
     raw = made.encryption.private_bytes(serialization.Encoding.Raw,
@@ -38,23 +49,11 @@ def test_export_prints_public_keys_only(tmp_path, monkeypatch, capsys):
 
 
 def test_export_needs_the_node_name(tmp_path, monkeypatch, capsys):
-    keys.init(tmp_path / "keys")
-    monkeypatch.setenv("BIOCHEF_NODE_SIGNING_KEY", str(tmp_path / "keys" / keys.SIGNING_FILE))
-    monkeypatch.setenv("BIOCHEF_NODE_ENCRYPTION_KEY",
-                       str(tmp_path / "keys" / keys.ENCRYPTION_FILE))
-    monkeypatch.delenv("BIOCHEF_NODE_NAME", raising=False)
+    _keys_in_env(tmp_path, monkeypatch)
+    monkeypatch.delenv("BIOCHEF_NODE_NAME")
     monkeypatch.setenv("BIOCHEF_MEMBER_TOKEN", "request")
     assert keys.main(["export"]) == 1
     assert "BIOCHEF_NODE_NAME" in capsys.readouterr().err
-
-
-def _keys_in_env(tmp_path, monkeypatch):
-    made = keys.init(tmp_path / "keys")
-    monkeypatch.setenv("BIOCHEF_NODE_SIGNING_KEY", str(tmp_path / "keys" / keys.SIGNING_FILE))
-    monkeypatch.setenv("BIOCHEF_NODE_ENCRYPTION_KEY",
-                       str(tmp_path / "keys" / keys.ENCRYPTION_FILE))
-    monkeypatch.setenv("BIOCHEF_NODE_NAME", "biodata-pt")
-    return made
 
 
 def test_export_needs_the_member_token_mode(tmp_path, monkeypatch, capsys):
