@@ -77,6 +77,11 @@ It runs as an unprivileged user (uid 10001) that cannot change the code in `/app
 
 | | |
 |---|---|
+| Name | `BIOCHEF_NODE_NAME`, the same for the API and the page. The page refuses to start without it |
+| Signing key | `BIOCHEF_NODE_SIGNING_KEY=/data/keys/node-signing.pem`. `python -m node.keys init --out /data/keys` makes both keys, and the API and the page refuse to start without them |
+| Encryption key | `BIOCHEF_NODE_ENCRYPTION_KEY=/data/keys/node-encryption.pem` |
+| Database | `BIOCHEF_DB_URL=sqlite:////data/agent.db`, the same for the API and the page. The default is in `/var/lib/biochef`, which this image does not have |
+| Audit trail | `BIOCHEF_AUDIT_LOG=/data/audit.jsonl`, the same for the API and the page. The page refuses to start without it |
 | Tools | `REGISTRY_URL` names the global registry, or a registry inside the silo that holds a copy of it. The signed catalogue names the registry it was published for, and the agent refuses it from any other name, so a copy has to answer to the same name inside the silo |
 | Credentials | `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` are placeholders for a registry without authentication. Leave them set: defined but empty, the registry client asks for a user name, and the first tool the agent fetches fails |
 | Data | `BIOCHEF_DATA_SOURCES` includes `localpath`, and `BIOCHEF_LOCAL_ROOT` is the directory with the datasets |
