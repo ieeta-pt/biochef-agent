@@ -1,0 +1,132 @@
+# The agent's own development stack: a registry, the agent and its page.
+#
+#   docker compose -f infra/docker/compose.yaml up --build
+#
+# docs/self-hosting.md explains it. The whole platform, with nodes in silos of
+# their own, is `make up` in biochef-infra, which builds the same image.
+#
+# Every port is published on ${BIND_HOST}, which defaults to 127.0.0.1 rather
+# than to docker's default of every interface. This stack has no authentication
+# anywhere and the agent executes tool binaries pulled from a registry, so a
+# short "8000:8000" would put that on whatever network the machine is attached
+# to. Set BIND_HOST=0.0.0.0 to reach it from another device, and mean it.
+
+name: biochef-agent
+
+services:
+  registry:
+    # The reference implementation, pinned. Anything speaking the OCI
+    # distribution API would do; this one needs no configuration to accept an
+    # anonymous push, which is what makes a local stack a five-minute exercise.
+    image: registry:2.8.3
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${REGISTRY_PORT:-5000}:5000"
+    environment:
+      REGISTRY_STORAGE_DELETE_ENABLED: "true"
+    volumes:
+      - registry-data:/var/lib/registry
+    healthcheck:
+      # Its own API, not a port check: a listening socket says the process
+      # started, not that it will answer a pull.
+      test: ["CMD", "/bin/sh", "-c",
+             "wget -q -O /dev/null http://127.0.0.1:5000/v2/ || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  agent:
+    image: biochef-agent:local
+    build: &agent-build
+      context: ../..
+      dockerfile: infra/docker/dockerfile/agent.Dockerfile
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:${AGENT_PORT:-8000}:8000"
+    environment:
+      # In-cluster name and port, not the published one. A developer editing
+      # AGENT_PORT should not have to know that this is different.
+      REGISTRY_URL: registry:5000
+      # Plain HTTP, because this registry has no certificate. It is why this
+      # file is a development stack and not a deployment.
+      REGISTRY_INSECURE: "true"
+      ORAS_AUTH_BACKEND: basic
+      # Placeholders: this registry has no authentication. Leave them set. If
+      # they are defined but empty, the registry client asks for a user name
+      # and the first tool the agent fetches fails.
+      REGISTRY_USERNAME: biochef
+      REGISTRY_PASSWORD: local
+      # This registry starts empty and has no signed catalogue, and the agent
+      # refuses every tool the catalogue does not list. Off here only: a stack
+      # whose registry holds the production catalogue keeps the default,
+      # required.
+      BIOCHEF_TOOL_CATALOG: "off"
+      # This stack runs steps with the subprocess runner, which does not keep a
+      # step off the network. The agent refuses that runner unless this is
+      # false (#122), and it audits the choice at start. For development only:
+      # never point this stack at data that may not leave.
+      BIOCHEF_REQUIRE_NETWORK_ISOLATION: "false"
+    volumes:
+      - agent-data:/data
+    # The agent logs in to the registry the first time it needs a tool, not at
+    # start (#113). This still brings the registry up first, so the first tool
+    # the agent fetches does not meet a registry that is still starting.
+    depends_on:
+      registry:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  # The page of a node's data manager, as ./run-ui.sh --dev starts it: invented
+  # data, a fixed user, and keys made for this volume. It shows the screens; it
+  # does not see what the agent above runs, because that agent is not a node.
+  agent-page:
+    image: biochef-agent:local
+    build: *agent-build
+    command: ["./run-ui.sh", "--dev"]
+    environment:
+      # The image has the dependencies, so the script makes no virtualenv.
+      BIOCHEF_SKIP_VENV: "1"
+      BIOCHEF_UI_DEV_HOME: /data/page
+    volumes:
+      - page-data:/data
+    # A network of its own: a step the agent runs must not reach a page where
+    # every visitor is the data manager.
+    networks: [page]
+    ports:
+      # Always on this machine only, whatever BIND_HOST says, for the same reason.
+      - "127.0.0.1:${PAGE_PORT:-8081}:8080"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/ui/inbox', timeout=5)"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # With a fixed user the page answers loopback addresses only, and a published
+  # port never arrives from one. This forwards to it from inside its network, so
+  # every request reaches the page from a loopback address, and the page's own
+  # check no longer tells who is asking. What keeps others out is the 127.0.0.1
+  # in the port line above and the network of its own. For this page only: a
+  # node's page goes behind the TRE's login, with BIOCHEF_UI_IDENTITY=header.
+  agent-page-port:
+    image: caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    command: ["caddy", "reverse-proxy", "--from", ":8080", "--to", "127.0.0.1:8081"]
+    network_mode: "service:agent-page"
+    depends_on:
+      agent-page:
+        condition: service_healthy
+        restart: true
+
+networks:
+  page:
+
+volumes:
+  registry-data:
+  agent-data:
+  page-data:

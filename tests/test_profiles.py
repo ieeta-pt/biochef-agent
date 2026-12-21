@@ -67,7 +67,7 @@ def test_the_setting_that_selects_a_profile_is_itself_documented():
     variable that turns the whole feature on is the one variable that scan does
     not cover, and renaming it would break nothing and be noticed by nobody.
     """
-    for path in ("README.md", "example.env"):
+    for path in ("README.md", ".env.example"):
         text = (REPO_ROOT / path).read_text()
         assert "BIOCHEF_PROFILE" in text, f"BIOCHEF_PROFILE is absent from {path}"
 

@@ -4,11 +4,14 @@
 # every page.
 set -euo pipefail
 
-if [ ! -d "venv" ]; then
-    python3 -m venv venv
-fi
+# The container image has the dependencies already, and sets this.
+if [ -z "${BIOCHEF_SKIP_VENV:-}" ]; then
+    if [ ! -d "venv" ]; then
+        python3 -m venv venv
+    fi
 
-source venv/bin/activate
+    source venv/bin/activate
+fi
 
 # The same check as run.sh, and for the same reasons.
 python -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) else 1)' || {
@@ -17,7 +20,7 @@ python -c 'import sys; sys.exit(0 if (3, 11) <= sys.version_info[:2] <= (3, 14) 
     exit 1
 }
 
-pip install -r requirements.txt
+[ -n "${BIOCHEF_SKIP_VENV:-}" ] || pip install -r requirements.txt
 
 if [ "${1:-}" = "--dev" ]; then
     # Outside the repository, because keys are refused inside it. Delete this

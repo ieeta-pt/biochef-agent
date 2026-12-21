@@ -312,7 +312,7 @@ versions CI tests, and refuses to start on any other. On 3.14, `immutables`
 0.21 has no wheel, so pip builds it from source and needs a C compiler (gcc or
 clang).
 
-Configuration is by environment variable, and `example.env` lists them:
+Configuration is by environment variable, and `.env.example` lists them:
 
 | variable | default | what it does |
 |---|---|---|
@@ -884,6 +884,15 @@ and HTTP 503 capacity refusal as `/runs`.
    whole process group is killed if it overruns.
 5. Each declared output is read back and base64-encoded into the response.
 6. The run's directory is removed, whether it succeeded or not.
+
+## Running the whole stack locally
+
+`docs/self-hosting.md` brings up a registry, this agent and its page with one
+`docker compose -f infra/docker/compose.yaml up`, and explains what to do with
+them. It is the agent's own development stack — no authentication anywhere,
+plain HTTP — and the document says so. The whole platform, with nodes in silos
+of their own, is `make up` in biochef-infra, which builds the agent from
+`infra/docker/dockerfile/agent.Dockerfile`.
 
 ## The node's store
 
