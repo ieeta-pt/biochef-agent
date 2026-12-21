@@ -3,8 +3,8 @@
 .git
 .github
 .cache/
-.env
-*.pem
+**/.env
+**/*.pem
 venv/
 .venv/
 tool-cache/
