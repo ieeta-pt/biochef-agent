@@ -915,9 +915,19 @@ It prints both public fingerprints, for registering the node, and refuses to rep
 python -m node.keys certificate --out /etc/biochef/keys
 ```
 
-This makes the certificate the node shows the coordinator (`node-certificate.pem`) and its key, prints the certificate's SHA-256, and replaces neither if they exist. No authority signs it: the site list holds its SHA-256, and the coordinator finds the node by that. Point `BIOCHEF_COORDINATOR_CLIENT_CERT` and `BIOCHEF_COORDINATOR_CLIENT_KEY` at the two files. It lasts two years, or `--days`.
+This makes the certificate the node shows the coordinator (`node-certificate.pem`) and its key, prints the certificate's SHA-256, and replaces neither if they exist. No authority signs it: the site list holds its SHA-256, and the coordinator finds the node by that. Point `BIOCHEF_COORDINATOR_CLIENT_CERT` and `BIOCHEF_COORDINATOR_CLIENT_KEY` at the two files. The key must stay readable by its owner only, as the other two. The certificate lasts two years, or `--days`, and the coordinator refuses an expired one. The Node page shows its last day, and asks for the next one from 30 days before.
 
-To replace it, make another in a new directory, send a new export, and change the two settings once a site list with it is out. Until then the coordinator knows only the old one.
+To renew it, as the user the agent runs as:
+
+```sh
+python -m node.keys renew > biochef-node.json
+```
+
+1. This makes the next certificate, which waits beside the current one with `.next` after its name, and prints the [file for the site list](#entering-the-site-list) with it. Run again, it prints the same file and makes nothing.
+2. Send the file, as when the node entered the list. The node goes on with the current certificate.
+3. Once a site list with the next certificate is out, the coordinator refuses the current one. The node then shows the next, and puts it in the place of the current one. No setting changes and nothing restarts. The audit trail has `node.coordinator.certificate_renewed`.
+
+The steps are the same for a certificate that has already expired, but the node is offline until that list is out. Jobs for it wait at the coordinator until their own time limit, and results wait at the node.
 
 ### Entering the site list
 
@@ -935,7 +945,7 @@ This prints the file a node sends to enter the site list (`biochef.node.v1`), fr
 | `member_token`, `member_token_scope` | its [member token](#member-tokens) mode, and outside `none` the scope the token needs. The editor seals a member's token to the node only where this asks for it |
 | `datasets` | each dataset of `BIOCHEF_DATASET_BINDINGS_FILE` that has a `title`: its `id`, `title` and `description` |
 
-A dataset without a `title` is left out, with a line on stderr that says so. Its location and visa value are never in the file. Export again after a key, the certificate or a title changes, and send the new file.
+A dataset without a `title` is left out, with a line on stderr that says so. Its location and visa value are never in the file. Export again after a key or a title changes, and send the new file. While a next certificate waits, print the file with `renew` instead: the export has the current one.
 
 #### Member tokens
 

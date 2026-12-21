@@ -12,7 +12,8 @@
       <span class="mono keys-show text-xs">{{ data.signing_short }}<br>{{ data.encryption_short }}{% if data.certificate.sha256 %}<br>{{ data.certificate.short }}{% endif %}</span>
       <span class="key-line mono break-all text-xs">{{ data.signing }}<br>{{ data.encryption }}{% if data.certificate.sha256 %}<br>{{ data.certificate.sha256 }}{% endif %}</span>
       <label for="show-prints" class="cursor-pointer text-brand-strong underline"><span class="keys-show">Show fingerprints</span><span class="keys-hide">Hide fingerprints</span></label>
-      <span class="{{ 'text-bad' if data.certificate.kind == 'bad' else 'text-muted' }}">{{ data.certificate.text }}</span>
+      <span class="{{ {'bad': 'text-bad', 'warn': 'text-warn', 'mute': 'text-muted'}[data.certificate.kind] }}">{{ data.certificate.text }}</span>
+      {% if data.certificate.advice %}<span class="{{ 'text-warn' if data.certificate.kind != 'mute' else 'text-muted' }}">{{ data.certificate.advice }}</span>{% endif %}
     </div>
   </section>
   <section aria-label="Federation" class="card flex flex-col gap-1.5 p-4">

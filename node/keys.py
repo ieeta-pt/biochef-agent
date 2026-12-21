@@ -17,6 +17,10 @@ silently stops matching what the federation knows about it.
 key. No authority signs it: the site list holds its SHA-256, and the coordinator
 finds the node by it. So a new certificate is a new entry in the list.
 
+`python -m node.keys renew` makes the next one, which waits beside the current one
+until a site list has it, and prints the file for that list. The coordinator then
+refuses the current one, and node/coordinator.py puts the next in its place.
+
 `python -m node.keys export` prints the file a node sends to enter the site list
 (biochef.node.v1): its public keys, the SHA-256 of its certificate, its member
 token mode, and the datasets its operator wrote a public title for.
@@ -24,6 +28,8 @@ token mode, and the datasets its operator wrote a public title for.
 
 import argparse
 import base64
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -49,11 +55,20 @@ CERTIFICATE_KEY_FILE = "node-certificate-key.pem"
 CERTIFICATE_DAYS = 730
 """How long a certificate lasts. Replacing one takes a new site list, so not short."""
 
+CERTIFICATE_NOTICE = timedelta(days=30)
+"""How long before its last day the Node page asks for the next one."""
+
+CERTIFICATE_SETTINGS = ("BIOCHEF_COORDINATOR_CLIENT_CERT", "BIOCHEF_COORDINATOR_CLIENT_KEY")
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class NodeKeyError(Exception):
     """A key could not be used. Never carries any of the key's content."""
+
+
+class NoSuchKey(NodeKeyError):
+    """There is no file where the key should be."""
 
 
 def _public_bytes(private_key):
@@ -107,8 +122,8 @@ def _read(path, what):
     try:
         descriptor = os.open(path, os.O_RDONLY)
     except OSError as failure:
-        raise NodeKeyError(f"{what} at {path} cannot be read: "
-                           f"{failure.strerror}") from None
+        kind = NoSuchKey if isinstance(failure, FileNotFoundError) else NodeKeyError
+        raise kind(f"{what} at {path} cannot be read: {failure.strerror}") from None
     try:
         details = os.fstat(descriptor)
         if not stat.S_ISREG(details.st_mode):
@@ -165,6 +180,8 @@ def _write_new(path, data):
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as handle:
         handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def _new_files(out, *names):
@@ -206,9 +223,17 @@ def make_certificate(out, days=CERTIFICATE_DAYS, now=None):
     P-256, because every TLS server takes it. The subject says nothing about the
     node: the site list is what says whose certificate this is.
     """
+    key, certificate = _new_certificate(days, now)
+    path, key_path = _new_files(out, CERTIFICATE_FILE, CERTIFICATE_KEY_FILE)
+    _write_new(key_path, key)
+    _write_new(path, certificate.public_bytes(serialization.Encoding.PEM))
+    return _about(certificate)
+
+
+def _new_certificate(days, now=None):
+    """(its key in PEM, the certificate)."""
     if days < 1:
         raise NodeKeyError("a certificate lasts at least one day")
-    path, key_path = _new_files(out, CERTIFICATE_FILE, CERTIFICATE_KEY_FILE)
     now = now or datetime.now(timezone.utc)
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "BioChef node")])
@@ -224,9 +249,7 @@ def make_certificate(out, days=CERTIFICATE_DAYS, now=None):
         .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]),
                        critical=False)
         .sign(key, hashes.SHA256()))
-    _write_new(key_path, _pem(key))
-    _write_new(path, certificate.public_bytes(serialization.Encoding.PEM))
-    return _about(certificate)
+    return _pem(key), certificate
 
 
 def read_certificate(path=None):
@@ -244,6 +267,105 @@ def read_certificate(path=None):
         raise NodeKeyError(f"{what} cannot be read: {failure.strerror}") from None
     except ValueError:
         raise NodeKeyError(f"{what} is not a PEM certificate") from None
+
+
+def check_certificate_key(path):
+    """The rule of the node's other two keys, for the certificate's."""
+    return _load(path, "BIOCHEF_COORDINATOR_CLIENT_KEY", object)
+
+
+# Renewing it. The next certificate waits in one file with its key, beside the
+# current one, so it is there whole or not at all.
+
+
+def next_path(certificate_path):
+    return f"{certificate_path}.next"
+
+
+def _next(certificate_path):
+    """(the file's bytes, the certificate in it), or None when none waits."""
+    path = next_path(certificate_path)
+    what = "the next certificate"
+    try:
+        data = _read(path, what)
+    except NoSuchKey:
+        return None
+    try:
+        return data, x509.load_pem_x509_certificate(data)
+    except ValueError:
+        raise NodeKeyError(f"{what} at {path} is not a PEM certificate") from None
+
+
+def next_certificate(certificate_path):
+    """The certificate that waits for a site list with it, or None."""
+    found = _next(certificate_path)
+    return found and _about(found[1])
+
+
+@contextlib.contextmanager
+def _renewing(certificate_path):
+    """One process at a time: the agent takes the next one, `renew` makes it."""
+    descriptor = os.open(os.path.dirname(os.path.abspath(certificate_path)), os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _put(path, data):
+    """`data` at `path` in one step: a reader finds the old file or the new one."""
+    partial = f"{path}.partial"
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(partial)
+    _write_new(partial, data)
+    os.replace(partial, path)
+
+
+def _take(certificate_path, key_path, data, certificate):
+    # The waiting file goes last: until then a start finds the key already in
+    # place and does this again.
+    _put(key_path, data[:data.index(b"-----BEGIN CERTIFICATE-----")])
+    _put(certificate_path, certificate.public_bytes(serialization.Encoding.PEM))
+    os.unlink(next_path(certificate_path))
+
+
+def take_next(certificate_path, key_path, sha256):
+    """Put the waiting certificate, if it is this one, in the current one's place."""
+    with _renewing(certificate_path):
+        found = _next(certificate_path)
+        if found and _about(found[1]).sha256 == sha256:
+            _take(certificate_path, key_path, *found)
+
+
+def finish_renewal(certificate_path, key_path):
+    """Go on with a replacement that stopped between its files, if one did."""
+    if _next(certificate_path) is None:
+        return
+    with _renewing(certificate_path):
+        found = _next(certificate_path)
+        if found and check_certificate_key(key_path).public_key() == found[1].public_key():
+            _take(certificate_path, key_path, *found)
+
+
+def renew(days=CERTIFICATE_DAYS, now=None):
+    """The next certificate: the one that waits, or a new one. Replaces neither."""
+    certificate_path, key_path = ((os.getenv(name) or "").strip()
+                                  for name in CERTIFICATE_SETTINGS)
+    read_certificate(certificate_path)
+    if not key_path or os.path.realpath(key_path) == os.path.realpath(certificate_path):
+        raise NodeKeyError("BIOCHEF_COORDINATOR_CLIENT_KEY must name the certificate's key, "
+                           "in a file of its own")
+    check_certificate_key(key_path)
+    finish_renewal(certificate_path, key_path)
+    with _renewing(certificate_path):
+        found = _next(certificate_path)
+        if found is None:
+            key, certificate = _new_certificate(days, now)
+            _put(next_path(certificate_path),
+                 key + certificate.public_bytes(serialization.Encoding.PEM))
+            return _about(certificate)
+    return _about(found[1])
 
 
 NODE_DOCUMENT = "biochef.node.v1"
@@ -275,15 +397,14 @@ def node_document(keys, node, member_token, certificate, datasets=()):
     return document
 
 
-def _export():
+def _export(certificate, again):
     """The document, from the settings. What is left out of it goes to stderr."""
     from node import datasets, member_token
 
     node = (os.getenv("BIOCHEF_NODE_NAME") or "").strip()
-    certificate = read_certificate()
     if certificate.expires_at <= datetime.now(timezone.utc):
         raise NodeKeyError(f"the certificate expired at {certificate.expires_at.isoformat()}. "
-                           f"Create another in a new directory")
+                           f"{again}")
     bindings = (os.getenv("BIOCHEF_DATASET_BINDINGS_FILE") or "").strip()
     listed, untitled = [], []
     if bindings:
@@ -306,15 +427,27 @@ def main(argv=None):
     tls = commands.add_parser("certificate",
                               help="create the certificate the coordinator knows the node by")
     tls.add_argument("--out", required=True, help="directory for the certificate and its key")
-    tls.add_argument("--days", type=int, default=CERTIFICATE_DAYS,
-                     help="how long it lasts (default: %(default)s)")
     commands.add_parser("export",
                         help="print the file to enter the site list with (biochef.node.v1)")
+    following = commands.add_parser(
+        "renew", help="make the next certificate, and print the same file with it")
+    for command in (tls, following):
+        command.add_argument("--days", type=int, default=CERTIFICATE_DAYS,
+                             help="how long it lasts (default: %(default)s)")
     args = parser.parse_args(argv)
 
     try:
-        if args.command == "export":
-            print(json.dumps(_export(), indent=2, sort_keys=True, ensure_ascii=False))
+        if args.command in ("export", "renew"):
+            if args.command == "export":
+                document = _export(read_certificate(),
+                                   "Make the next one with: python -m node.keys renew")
+            else:
+                made = renew(args.days)
+                waiting = next_path(os.environ[CERTIFICATE_SETTINGS[0]].strip())
+                document = _export(made, f"Delete {waiting} and run this again")
+                print(f"{waiting} waits until a site list has it. The node goes on with the "
+                      f"current certificate until then.", file=sys.stderr)
+            print(json.dumps(document, indent=2, sort_keys=True, ensure_ascii=False))
             return 0
         if args.command == "certificate":
             print(make_certificate(args.out, args.days).sha256)

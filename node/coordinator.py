@@ -34,7 +34,7 @@ import urllib.parse
 import urllib.request
 
 import audit
-from node import decisions, federation, intake, requests
+from node import decisions, federation, intake, keys as node_keys, requests
 from node.decisions import canonical
 from store import db, repo
 from store.errors import Conflict, StaleList, StoreError
@@ -60,6 +60,7 @@ MAX_ATTEMPT = 1_000
 
 EVENT_DECISION_REFUSED = "node.coordinator.decision_refused"
 EVENT_TASK_LOST = "node.coordinator.task_lost"
+EVENT_CERTIFICATE_RENEWED = "node.coordinator.certificate_renewed"
 
 
 class CoordinatorError(Exception):
@@ -80,14 +81,34 @@ def _lower(headers):
     return {str(name).lower(): value for name, value in (headers or {}).items()}
 
 
-class Client:
-    """One coordinator, with the node's client certificate."""
+def _tls(ca, certificate, key=None):
+    # Without a file of its own, the public authorities this machine trusts.
+    context = ssl.create_default_context(cafile=ca)
+    context.load_cert_chain(certificate, key)
+    return context
 
-    def __init__(self, url, *, context=None, send=None):
+
+class Client:
+    """One coordinator, with the node's client certificate.
+
+    A coordinator that answers 403 is asked again with the next certificate, if one
+    waits (`python -m node.keys renew`). Once it takes that one, a site list has it,
+    and it replaces the current one, with no restart.
+    """
+
+    def __init__(self, url, *, files=None, send=None):
+        """`files`: the certificate, its key, and the coordinator's authority or None."""
         if not url.startswith("https://"):
             raise ValueError(f"BIOCHEF_COORDINATOR_URL must be https: {url}")
         self.url = url.rstrip("/")
-        self._context = context
+        self._files = files
+        self._context = self._shown = None
+        if files:
+            certificate, key, ca = files
+            node_keys.finish_renewal(certificate, key)
+            node_keys.check_certificate_key(key)
+            self._context = _tls(ca, certificate, key)
+            self._shown = node_keys.read_certificate(certificate).sha256
         self._send = send or self._urlopen
 
     @classmethod
@@ -96,27 +117,57 @@ class Client:
         url = (os.getenv("BIOCHEF_COORDINATOR_URL") or "").strip()
         if not url:
             return None
-        names = ("BIOCHEF_COORDINATOR_CLIENT_CERT", "BIOCHEF_COORDINATOR_CLIENT_KEY")
+        names = node_keys.CERTIFICATE_SETTINGS
         cert, key = ((os.getenv(name) or "").strip() for name in names)
         if not (cert and key):
             raise ValueError(f"{' and '.join(names)} are required with BIOCHEF_COORDINATOR_URL")
-        # Without a file of its own, the public authorities this machine trusts.
         ca = (os.getenv("BIOCHEF_COORDINATOR_CA") or "").strip() or None
-        context = ssl.create_default_context(cafile=ca)
-        context.load_cert_chain(cert, key)
-        return cls(url, context=context)
+        return cls(url, files=(cert, key, ca))
 
-    def _opener(self):
+    def _opener(self, context=None):
         return urllib.request.build_opener(
-            _NoRedirect(), urllib.request.HTTPSHandler(context=self._context))
+            _NoRedirect(), urllib.request.HTTPSHandler(context=context or self._context))
 
-    def _urlopen(self, method, url, headers, data):
+    def _urlopen(self, method, url, headers, data, context=None):
         request = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with self._opener().open(request, timeout=TIMEOUT) as response:
+            with self._opener(context).open(request, timeout=TIMEOUT) as response:
                 return response.status, response.headers, response.read(MAX_ANSWER_BYTES + 1)
         except urllib.error.HTTPError as error:
             return error.code, error.headers, error.read(MAX_ANSWER_BYTES + 1)
+
+    def _with_another(self, *request):
+        """The answer once the coordinator refuses the certificate in use, to another of
+        this node's that it takes: the one on disk, when another process replaced it, or
+        the next one. None when it takes neither, and then nothing changes."""
+        certificate, key, ca = self._files
+        following = node_keys.next_path(certificate)
+        try:
+            for found, files in ((node_keys.read_certificate(certificate), (certificate, key)),
+                                 (node_keys.next_certificate(certificate), (following,))):
+                if found is None or found.sha256 == self._shown:
+                    continue
+                context = _tls(ca, *files)
+                answer = self._urlopen(*request, context=context)
+                if 200 <= answer[0] < 300:
+                    break
+            else:
+                return None
+            if files == (following,):
+                audit.record(EVENT_CERTIFICATE_RENEWED, certificate=found.sha256,
+                             previous=self._shown)
+        except (node_keys.NodeKeyError, audit.AuditError, OSError) as failure:
+            logger.error("the coordinator refuses this node's certificate, and no other "
+                         "could be tried: %s", failure)
+            return None
+        self._context, self._shown = context, found.sha256
+        try:
+            node_keys.take_next(certificate, key, found.sha256)
+        except (node_keys.NodeKeyError, OSError) as failure:
+            # In use all the same. A restart finds it again the same way.
+            logger.error("the next certificate is in use, but could not leave %s: %s",
+                         following, failure)
+        return answer
 
     def call(self, method, path, body=None, *, raw=None, headers=None, ok=(200, 204)):
         """(status, headers, bytes). CoordinatorError unless the status is in `ok`.
@@ -128,9 +179,12 @@ class Client:
         if body is not None:
             data = json.dumps(body).encode()
             sent["content-type"] = "application/json"
+        request = (method, self.url + API + path, sent, data)
         try:
-            status, answer_headers, payload = self._send(method, self.url + API + path,
-                                                         sent, data)
+            answer = self._send(*request)
+            if answer[0] == 403 and self._files:
+                answer = self._with_another(*request) or answer
+            status, answer_headers, payload = answer
         except OSError as failure:
             # urllib wraps what went wrong, such as a certificate nobody here trusts.
             cause = getattr(failure, "reason", None)

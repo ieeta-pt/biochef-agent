@@ -139,3 +139,23 @@ The file is what a node sends to enter the site list, and the coordinator finds 
 
 1. Run `python -m node.keys certificate --out <dir>` and point `BIOCHEF_COORDINATOR_CLIENT_CERT` and `BIOCHEF_COORDINATOR_CLIENT_KEY` at the two files.
 2. Give each dataset that should be listed a `title` in `BIOCHEF_DATASET_BINDINGS_FILE`. The others stay out of the file.
+
+## The certificate's key is its owner's only
+
+### What you will see
+
+A node with `BIOCHEF_COORDINATOR_URL` stops at start with:
+
+```
+the key in BIOCHEF_COORDINATOR_CLIENT_KEY at /etc/biochef/keys/node-certificate-key.pem has mode 0644; it must be readable by its owner only (chmod 600)
+```
+
+A key that `python -m node.keys certificate` made already has the right mode.
+
+### Why
+
+Whoever reads this key can fetch the node's tasks and answer for it at the coordinator.
+
+### What to do
+
+Give the file to the user the agent runs as, and run `chmod 600` on it.

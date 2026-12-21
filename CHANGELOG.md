@@ -19,6 +19,8 @@ to do about them is in `UPGRADING.md`.
 
 - **`python -m node.keys export` writes the file for the site list.** It now also holds the SHA-256 of the node's certificate and the datasets that have a public `title`, so it needs `BIOCHEF_COORDINATOR_CLIENT_CERT` and refuses without it. See `UPGRADING.md`.
 
+- **The key of the node's certificate must be readable by its owner only,** and outside this repository, as the node's other two keys. With `BIOCHEF_COORDINATOR_URL`, a node whose `BIOCHEF_COORDINATOR_CLIENT_KEY` others can read refuses to start. See `UPGRADING.md`.
+
 - **`BIOCHEF_COORDINATOR_CA` is optional.** Without it the coordinator's certificate must come from a public authority this machine trusts. A node that sets it is not affected.
 
 - **A node refuses a `request_id` outside the rule.** A delivered request whose `request_id` is not 1 to 128 ASCII letters, digits, `_` or `-` is refused as not a signed request, as an empty id already was.
@@ -32,6 +34,8 @@ to do about them is in `UPGRADING.md`.
 - **The audit events of a request's run name the request,** and the coordinator's task and attempt when a task brought it: every `run.state` event of that run carries `request_id`, `task_id` and `attempt`, so a run can be found from the exported trail. Runs of the plain API record the same fields as before.
 
 - **`python -m node.keys certificate --out <dir>`** makes the node's certificate for the coordinator and its key. No authority signs it: the site list holds its SHA-256. The Node screen shows the fingerprint and the last day it is valid.
+
+- **`python -m node.keys renew`** makes the next certificate and prints the file for the site list with it. The node goes on with the current one, and changes to the next by itself once the coordinator takes it, with no setting changed and no restart. The Node screen asks for it from 30 days before the last day. See the README.
 
 - **`title` and `description` in `BIOCHEF_DATASET_BINDINGS_FILE`,** optional: what the export says in public about a dataset. One without a title is left out of the export.
 

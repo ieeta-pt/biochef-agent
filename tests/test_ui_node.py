@@ -398,6 +398,8 @@ def test_every_event_is_in_words(engine, trail, name, words):
      "Task tk_1 attempt 2 let go (canceled)"),
     ("node.coordinator.decision_refused", {"decision_id": 7, "status": 409},
      "Decision 7 refused by the coordinator (409), not sent again"),
+    ("node.coordinator.certificate_renewed", {"certificate": "sha256:b", "previous": "sha256:a"},
+     "The coordinator took the next certificate, which replaced the old one"),
 ])
 def test_the_coordinators_events_are_in_words(engine, trail, name, fields, words):
     audit.record(name, **fields)

@@ -57,6 +57,8 @@ def check_location(root, location):
     """The folder a location means, or a refusal. Shared with LocalPathSource."""
     if not isinstance(location, str) or not location.strip():
         raise BindingError("A binding needs a folder under the data root.")
+    if not root:
+        raise BindingError("BIOCHEF_LOCAL_ROOT is not set, and it is the data root.")
     try:
         folder = resolve_under_root(root, location.strip())
     except DataSourceError:

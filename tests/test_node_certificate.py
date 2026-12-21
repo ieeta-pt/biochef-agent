@@ -9,6 +9,7 @@ import re
 import ssl
 import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from cryptography import x509
@@ -144,6 +145,13 @@ def test_a_title_that_is_not_one_line_of_text_is_refused(node, capsys, title):
     assert code == 1 and out == "" and "EGAD1: the title is" in err
 
 
+def test_a_folder_needs_the_data_root(node, capsys, monkeypatch):
+    monkeypatch.delenv("BIOCHEF_LOCAL_ROOT")
+    code, out, err = export(capsys)
+    assert code == 1 and out == "" and err.count("\n") == 1
+    assert "BIOCHEF_LOCAL_ROOT is not set" in err
+
+
 def test_no_certificate_says_how_to_make_one(node, capsys, monkeypatch):
     monkeypatch.delenv("BIOCHEF_COORDINATOR_CLIENT_CERT")
     code, out, err = export(capsys)
@@ -164,6 +172,64 @@ def test_an_expired_certificate_is_not_exported(node, capsys, monkeypatch):
                        str(node / "old" / node_keys.CERTIFICATE_FILE))
     code, out, err = export(capsys)
     assert code == 1 and out == "" and "expired" in err
+
+
+# Renewing it
+
+
+CERT, KEY = node_keys.CERTIFICATE_SETTINGS
+
+
+def renew(capsys):
+    code = node_keys.main(["renew"])
+    said = capsys.readouterr()
+    return code, said.out, said.err
+
+
+def on_disk():
+    """What a start would load: the certificate's fingerprint, if its key is the one there."""
+    ssl.create_default_context().load_cert_chain(os.environ[CERT], os.environ[KEY])
+    return node_keys.read_certificate().sha256
+
+
+def waits():
+    found = node_keys.next_certificate(os.environ[CERT])
+    return found and found.sha256
+
+
+def test_the_next_one_waits_beside_the_current_one(node, capsys):
+    before = on_disk()
+    code, out, err = renew(capsys)
+    document = json.loads(out)
+    assert code == 0 and document["certificate"] == waits() != before
+    assert "PRIVATE" not in out + err and "waits until a site list has it" in err
+    assert os.stat(node_keys.next_path(os.environ[CERT])).st_mode & 0o777 == 0o600
+    assert on_disk() == before
+    # The rest is what the export says, and the same file comes out again.
+    assert document | {"certificate": before} == json.loads(export(capsys)[1])
+    assert renew(capsys)[1] == out
+
+
+def test_one_that_waited_until_it_expired_is_not_replaced(node, capsys):
+    long_ago = datetime.now(timezone.utc) - timedelta(days=3)
+    made = node_keys.renew(days=1, now=long_ago)
+    code, out, err = renew(capsys)
+    assert code == 1 and out == "" and "Delete" in err and waits() == made.sha256
+
+
+@pytest.mark.parametrize("same_file", [True, False])
+def test_renewing_needs_the_key_in_a_file_of_its_own(node, capsys, monkeypatch, same_file):
+    monkeypatch.setenv(KEY, os.environ[CERT] if same_file else "")
+    code, out, err = renew(capsys)
+    assert code == 1 and out == "" and KEY in err and waits() is None
+
+
+def test_a_key_others_can_read_is_refused(node, capsys, monkeypatch):
+    monkeypatch.setenv("BIOCHEF_COORDINATOR_URL", "https://127.0.0.1:1")
+    os.chmod(os.environ[KEY], 0o640)
+    with pytest.raises(NodeKeyError, match=f"{KEY} .*mode 0640"):
+        coordinator.Client.from_settings()
+    assert renew(capsys)[0] == 1 and waits() is None
 
 
 # The Node screen
@@ -187,7 +253,26 @@ def test_the_node_screen_says_when_there_is_none_or_it_is_over(tmp_path):
     node_keys.make_certificate(tmp_path, days=1,
                                now=datetime.now(timezone.utc) - timedelta(days=2))
     over = client_for(dev_settings(certificate=str(tmp_path / node_keys.CERTIFICATE_FILE)))
-    assert "Certificate expired" in over.get("/ui/node").text
+    text = over.get("/ui/node").text
+    assert "Certificate expired" in text and "the coordinator refuses this node" in text
+
+
+@pytest.mark.parametrize("days, asked", [(31, False), (29, True)])
+def test_the_node_screen_asks_for_the_next_one_in_time(node, days, asked):
+    node_keys.make_certificate(node / "short", days=days)
+    path = str(node / "short" / node_keys.CERTIFICATE_FILE)
+    text = client_for(dev_settings(certificate=path)).get("/ui/node").text
+    assert ("python -m node.keys renew" in text) == asked
+    assert "Certificate valid until" in text
+
+
+def test_the_node_screen_says_that_the_next_one_waits(node, capsys):
+    renew(capsys)
+    page = client_for(dev_settings(certificate=os.environ[CERT]))
+    text = page.get("/ui/node").text
+    assert f"The next one, {node_keys.short_fingerprint(waits())}, waits" in text
+    os.chmod(node_keys.next_path(os.environ[CERT]), 0o644)
+    assert "the next certificate at" in page.get("/ui/node").text
 
 
 # Over real mTLS
@@ -226,16 +311,20 @@ def _authority_and_server(directory):
 
 
 @pytest.fixture
-def mtls(tmp_path, node, monkeypatch):
-    """A coordinator that wants a client certificate, and notes whose it got."""
+def server(tmp_path, node, monkeypatch):
+    """A coordinator that wants a client certificate, and notes whose it got. It answers
+    `others` to one that is not in `listed`."""
     ca, server_file = _authority_and_server(tmp_path)
     seen = []
+    state = SimpleNamespace(ca=ca, seen=seen, listed={on_disk()}, others=403)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             der = self.connection.getpeercert(binary_form=True)
             seen.append("sha256:" + hashlib.sha256(der).hexdigest())
-            self.send_response(200)
+            self.send_response(200 if seen[-1] in state.listed else
+                               state.others.pop(0) if isinstance(state.others, list)
+                               else state.others)
             self.end_headers()
             self.wfile.write(b"{}")
 
@@ -245,6 +334,8 @@ def mtls(tmp_path, node, monkeypatch):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(server_file)
     context.verify_mode = ssl.CERT_REQUIRED
+    # Each certificate it is given is trusted as it is, whatever its name.
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
     context.load_verify_locations(os.environ["BIOCHEF_COORDINATOR_CLIENT_CERT"])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.handle_error = lambda *args: None
@@ -254,9 +345,15 @@ def mtls(tmp_path, node, monkeypatch):
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     monkeypatch.delenv("BIOCHEF_COORDINATOR_CA", raising=False)
     monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    yield ca, seen
+    state.takes = context.load_verify_locations
+    yield state
     server.shutdown()
     server.server_close()
+
+
+@pytest.fixture
+def mtls(server):
+    return server.ca, server.seen
 
 
 def test_the_coordinator_sees_the_certificate_the_export_names(mtls, capsys, monkeypatch):
@@ -291,3 +388,119 @@ def test_a_ca_file_is_trusted_in_place_of_the_public_ones(mtls, node, monkeypatc
     with pytest.raises(coordinator.CoordinatorError, match="SSLCertVerificationError"):
         coordinator.Client.from_settings().json("GET", "/poll")
     assert seen == []
+
+
+@pytest.fixture
+def renewed(server, capsys, monkeypatch, tmp_path):
+    """A node in contact, whose next certificate waits: (server, client, old, new)."""
+    monkeypatch.setenv("BIOCHEF_COORDINATOR_CA", str(server.ca))
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path / "audit.jsonl"))
+    client, old = coordinator.Client.from_settings(), on_disk()
+    renew(capsys)
+    server.takes(node_keys.next_path(os.environ[CERT]))
+    client.json("GET", "/poll")
+    assert server.seen == [old]
+    server.seen.clear()
+    return server, client, old, waits()
+
+
+def switches(tmp_path):
+    trail = tmp_path / "audit.jsonl"
+    events = map(json.loads, trail.read_text().splitlines()) if trail.exists() else ()
+    return [(event["previous"], event["certificate"]) for event in events
+            if event["event"] == coordinator.EVENT_CERTIFICATE_RENEWED]
+
+
+def test_the_next_one_takes_over_once_the_coordinator_wants_it(renewed, tmp_path):
+    server, client, old, new = renewed
+    server.listed = {new}
+    assert client.json("GET", "/poll") == {}
+    assert server.seen == [old, new] and switches(tmp_path) == [(old, new)]
+    assert on_disk() == new and waits() is None
+    for name in (CERT, KEY):
+        assert os.stat(os.environ[name]).st_mode & 0o777 == 0o600
+    client.json("GET", "/poll")
+    coordinator.Client.from_settings().json("GET", "/poll")
+    assert server.seen == [old, new, new, new] and len(switches(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("second", [403, 503, 404])
+def test_the_first_refusal_stands_when_the_next_one_is_not_taken(renewed, tmp_path, second):
+    server, client, old, new = renewed
+    server.listed, server.others = set(), [403, second]
+    with pytest.raises(coordinator.CoordinatorError, match="403"):
+        client.json("GET", "/poll")
+    assert server.seen == [old, new] and switches(tmp_path) == []
+    assert on_disk() == old and waits() == new
+
+
+@pytest.mark.parametrize("status", [401, 404, 409, 503])
+def test_only_a_403_is_asked_again(renewed, status):
+    server, client, old, new = renewed
+    server.listed, server.others = {new}, status
+    with pytest.raises(coordinator.CoordinatorError, match=str(status)):
+        client.json("GET", "/poll")
+    assert server.seen == [old] and on_disk() == old
+
+
+@pytest.mark.parametrize("stopped_at, seen", [(KEY, "old new"), (CERT, "new"), (None, "new")])
+def test_a_replacement_that_stopped_half_way_is_finished_at_the_next_start(
+        renewed, monkeypatch, stopped_at, seen):
+    """Stopped before the key, before the certificate, or with the waiting file still there."""
+    server, client, old, new = renewed
+    server.listed = {new}
+    path = os.environ[stopped_at] if stopped_at else node_keys.next_path(os.environ[CERT])
+    real = {name: getattr(os, name) for name in ("replace", "unlink")}
+
+    def stops(name):
+        def call(*args):
+            if args[-1] == path:
+                raise KeyboardInterrupt
+            real[name](*args)
+        return call
+
+    with monkeypatch.context() as patched:
+        for name in real:
+            patched.setattr(node_keys.os, name, stops(name))
+        with pytest.raises(KeyboardInterrupt):
+            client.json("GET", "/poll")
+    assert waits() == new
+    server.seen.clear()
+    coordinator.Client.from_settings().json("GET", "/poll")
+    assert server.seen == [{"old": old, "new": new}[name] for name in seen.split()]
+    assert on_disk() == new and waits() is None
+    assert not list(node_keys.Path(os.environ[CERT]).parent.glob("*.partial"))
+
+
+def test_another_process_may_have_replaced_it(renewed, tmp_path):
+    server, client, old, new = renewed
+    server.listed = {new}
+    coordinator.Client.from_settings().json("GET", "/poll")
+    server.seen.clear()
+    client.json("GET", "/poll")
+    client.json("GET", "/poll")
+    assert server.seen == [old, new, new] and switches(tmp_path) == [(old, new)]
+
+
+def test_files_that_cannot_be_replaced_do_not_stop_the_node(renewed, monkeypatch, caplog):
+    server, client, old, new = renewed
+    server.listed = {new}
+
+    def refused(*args):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(node_keys, "_put", refused)
+    client.json("GET", "/poll")
+    client.json("GET", "/poll")
+    assert server.seen == [old, new, new] and "is in use" in caplog.text
+    assert on_disk() == old and waits() == new
+    coordinator.Client.from_settings().json("GET", "/poll")
+
+
+def test_no_switch_without_its_record(renewed, monkeypatch, tmp_path):
+    server, client, old, new = renewed
+    server.listed = {new}
+    monkeypatch.setenv("BIOCHEF_AUDIT_LOG", str(tmp_path))
+    with pytest.raises(coordinator.CoordinatorError, match="403"):
+        client.json("GET", "/poll")
+    assert on_disk() == old and waits() == new

@@ -11,7 +11,8 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from node import egress, membership, review
-from node.keys import NodeKeyError, read_certificate, short_fingerprint
+from node.keys import (CERTIFICATE_NOTICE, NodeKeyError, next_certificate, read_certificate,
+                       short_fingerprint)
 from store import repo
 from store.errors import NotFound
 from store.models import Decision
@@ -926,6 +927,8 @@ EVENT_LABELS = {
     "node.coordinator.decision_refused": lambda event: (
         f'Decision {event.get("decision_id") or "?"} refused by the coordinator '
         f'({event.get("status") or "?"}), not sent again'),
+    "node.coordinator.certificate_renewed":
+        "The coordinator took the next certificate, which replaced the old one",
     "node.workspace.orphan_found": lambda event: (
         f"{_whose_directory(event)} left by a restart found, kept for now"),
     "node.workspace.orphan_removed": lambda event: (
@@ -990,19 +993,34 @@ def _coordinator_card(session, settings, now):
 
 
 def _certificate(settings, now):
-    """The certificate the coordinator knows the node by, and until when."""
+    """The certificate the coordinator knows the node by, until when, and what to do
+    in its last days."""
     if not settings.certificate:
-        return {"kind": "mute", "sha256": None,
+        return {"kind": "mute", "sha256": None, "advice": None,
                 "text": "No certificate for the coordinator yet"}
     try:
         found = read_certificate(settings.certificate)
     except NodeKeyError as refused:
-        return {"kind": "bad", "sha256": None, "text": str(refused)}
+        return {"kind": "bad", "sha256": None, "advice": None, "text": str(refused)}
     over = found.expires_at <= now
-    return {"kind": "bad" if over else "mute", "sha256": found.sha256,
-            "short": short_fingerprint(found.sha256),
-            "text": f"Certificate {'expired' if over else 'valid until'} "
-                    f"{fmt.day(found.expires_at)} {found.expires_at.year}"}
+    ending = found.expires_at - now <= CERTIFICATE_NOTICE
+    text = (f"Certificate {'expired' if over else 'valid until'} "
+            f"{fmt.day(found.expires_at)} {found.expires_at.year}")
+    if over:
+        text += ", so the coordinator refuses this node"
+    advice = None
+    try:
+        following = next_certificate(settings.certificate)
+        if following is not None and following.sha256 != found.sha256:
+            advice = (f"The next one, {short_fingerprint(following.sha256)}, waits for a "
+                      f"site list with it")
+        elif ending:
+            advice = ("Run python -m node.keys renew, and send the file it prints for the "
+                      "site list")
+    except NodeKeyError as refused:
+        ending, advice = True, str(refused)
+    return {"kind": "bad" if over else "warn" if ending else "mute", "sha256": found.sha256,
+            "short": short_fingerprint(found.sha256), "text": text, "advice": advice}
 
 
 GUARANTEE_WORDS = {"enforced": "enforced by the agent",
