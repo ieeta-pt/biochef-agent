@@ -9,6 +9,10 @@ venv/
 .venv/
 tool-cache/
 apptainer-cache/
+tmp/
+.snakemake/
+Snakefile
+intermediate.json
 **/__pycache__/
 **/*.pyc
 .pytest_cache/
