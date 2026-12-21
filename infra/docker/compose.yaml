@@ -109,7 +109,11 @@ services:
       start_period: 15s
 
   # With a fixed user the page answers loopback addresses only, and a published
-  # port never arrives from one. This forwards to it from inside its network.
+  # port never arrives from one. This forwards to it from inside its network, so
+  # every request reaches the page from a loopback address, and the page's own
+  # check no longer tells who is asking. What keeps others out is the 127.0.0.1
+  # in the port line above and the network of its own. For this page only: a
+  # node's page goes behind the TRE's login, with BIOCHEF_UI_IDENTITY=header.
   agent-page-port:
     image: caddy:2-alpine
     command: ["caddy", "reverse-proxy", "--from", ":8080", "--to", "127.0.0.1:8081"]

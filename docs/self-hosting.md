@@ -31,7 +31,7 @@ docker compose -f infra/docker/compose.yaml up --build
 
 **The agent** here is not a node: it has no coordinator and no members, and you call it directly.
 
-**The page** is what `./run-ui.sh --dev` starts: invented studies and runs, and a fixed user, marked in red on every page. It shows the screens, not what the agent beside it runs. To approve a study, tick that the data access committee granted access.
+**The page** is what `./run-ui.sh --dev` starts: invented studies and runs, and a fixed user, marked in red on every page. It shows the screens, not what the agent beside it runs. To approve a study, tick that the data access committee granted access. A forwarder in front of it makes every visitor look local to the page, so what keeps others out is its port, open on this machine only, and a network of its own; a node's page goes behind the TRE's login instead, with `BIOCHEF_UI_IDENTITY=header`.
 
 **The registry** starts empty, so a workflow that names a tool fails at the pull until the tool is published there. Publish with [biochef-hub](https://github.com/ieeta-pt/biochef-hub), pointed at `REGISTRY_URL=localhost:5000` and `REGISTRY_INSECURE=true`. Because this registry has no signed catalogue, the compose file sets `BIOCHEF_TOOL_CATALOG=off`.
 
