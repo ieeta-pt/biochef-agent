@@ -52,7 +52,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from runner import (CONTAINER_IMAGE, ApptainerRunner, PodmanRunner, SubprocessRunner,
-                    check_network)
+                    check_limits, check_network)
 
 IMAGE = os.getenv("BIOCHEF_PARITY_IMAGE") or CONTAINER_IMAGE
 """The image the service would actually use, not a copy of it.
@@ -409,6 +409,20 @@ def main():
                             f"{result.ok}: {result.detail}")
         print(f"    network check, {label}: {result.ok}: {result.detail}", flush=True)
 
+    # And the limits check at start, through each podman mode here: a step must
+    # have the limits the runner asks for. A runner that sets none runs no step.
+    for label, runner in runners:
+        result = check_limits(runner, root=root, timeout_s=TIMEOUT_S)
+        if not label.startswith("podman"):
+            if result is not None:
+                failures.append(f"{label}: sets no limits, and the limits check ran")
+            continue
+        if result is None or not result.ok:
+            failures.append(f"{label}: the limits check at start said "
+                            f"{result and result.detail}")
+        else:
+            print(f"    limits check, {label}: {result.detail}", flush=True)
+
     if failures:
         for f in failures:
             print(f"FAIL: {f}", file=sys.stderr)
@@ -423,7 +437,7 @@ def main():
           f"reach the network on the host but only loopback inside; and podman "
           f"kept every one of those promises too, with SELinux labels disabled "
           f"and kept, and with a read-only root filesystem, the limits applied and a memory "
-          f"overrun killed")
+          f"overrun killed, and the limits check at start passed")
     return 0
 
 
