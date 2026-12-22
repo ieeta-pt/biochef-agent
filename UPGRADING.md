@@ -91,7 +91,27 @@ Before this change the API process started against an older database and failed 
 
 ### What to do
 
-Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0017: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), the refusal code `key_not_listed` (0016), and the refusal codes `token_invalid` and `access_revoked` (0017).
+Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0017: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), the refusal code `key_not_listed` (0016), the refusal codes `token_invalid` and `access_revoked` (0017), and the limits check at start (0018).
+
+## A podman agent checks at start that its steps have their limits
+
+### What you will see
+
+After the update, an agent with `BIOCHEF_RUNNER=podman` whose steps run without the limits it asks for stops at start, and so does its TES listener, with:
+
+```
+BIOCHEF_RUNNER=podman limits every step, and the check at start found a step without those limits: ...
+```
+
+The rest of the message says what was asked for, what a step saw in its cgroup, and the likely cause. An agent with another runner, or whose steps have their limits, starts as before, and the Node screen shows the check beside the network check.
+
+### Why
+
+Where the cgroups cannot be written, podman accepts `--pids-limit` and `--memory` and runs the step with no limit at all, and the agent did not notice. A step could then use all of the node's memory. **A node that runs today without its limits stops starting after this update.** It was never running with the limits it was configured for.
+
+### What to do
+
+Make the limits apply, then start the agent again. See "The limits check at start" in the README: under rootless podman, delegate the `pids` and `memory` controllers to the agent's user on a host with cgroup v2; under rootful podman, let root's podman write `/sys/fs/cgroup`. On a node, run `python -m store migrate` first, for migration 0018, which keeps the result for the Node screen.
 
 ## A node needs `BIOCHEF_MEMBER_TOKEN`
 
