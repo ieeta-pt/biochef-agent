@@ -5,7 +5,11 @@ with the binary named by BIOCHEF_APPTAINER_BINARY. The same promises as apptaine
 the same result, the step not on the host, another run's data hidden, the agent's
 environment not inherited, a file in the workspace executed, and no network. Then
 the network check the agent runs at start: it must pass through singularity and
-fail on the host.
+fail on the host. Last, a lost run: the agent's process is killed while a step
+runs in the container, and lost_steps.end_processes, what the next start runs,
+must leave nothing of it running (SPEC.md, 6.5). It finds processes by their
+working directory, and a process in the container may not show the run's
+directory as its own, so only this run says whether it holds for singularity.
 
 CI runs it twice, with the setuid starter the package installs and with
 `allow setuid = no`, where SingularityCE uses unprivileged user namespaces.
@@ -13,13 +17,16 @@ Neither run is as root.
 """
 
 import os
+import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
+import lost_steps  # noqa: E402
 from runner import SingularityRunner, SubprocessRunner, check_network  # noqa: E402
 from runner_parity import IMAGE, TIMEOUT_S, _prepare, _read  # noqa: E402
 
@@ -87,6 +94,8 @@ def main():
         if result.ok is not wanted:
             failures.append(f"the network check through {label} said {result.ok}")
 
+    failures += _lost_run(root)
+
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}", file=sys.stderr)
@@ -95,8 +104,68 @@ def main():
           "host, hid another run's data and the agent's environment, executed a file "
           "from the workspace, ran in the tool locale and had no network; the network "
           "check passed through it "
-          "and failed on the host")
+          "and failed on the host, and nothing of a lost run was left running")
     return 0
+
+
+MARKER = "601"
+"""How long the lost run's step sleeps: what tells it apart from any other sleep."""
+
+
+def _sleeping():
+    """The pids on this host running the lost run's step, wherever their cwd is."""
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/cmdline", "rb") as handle:
+                argv = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if argv[:2] == [b"sleep", MARKER.encode()]:
+            pids.append(int(name))
+    return pids
+
+
+def _lost_run(root):
+    """Kill the process running a singularity step, then end what it left."""
+    ws_path = tempfile.mkdtemp(dir=root, prefix="biochef-run-")
+    with open(os.path.join(ws_path, "Snakefile"), "w") as f:
+        f.write(SingularityRunner(image=IMAGE).snakefile_preamble()
+                + f'rule all:\n    output: "done.txt"\n'
+                  f'    shell: "sleep {MARKER} && touch done.txt"\n')
+    agent = subprocess.Popen([sys.executable, "-c", (
+        "import os, sys, types; sys.path.insert(0, %r); "
+        "from runner import SingularityRunner; "
+        "SingularityRunner(image=%r, cache_dir=%r).run("
+        "types.SimpleNamespace(path=%r), timeout_s=3600)") % (
+            os.path.dirname(HERE), IMAGE, os.path.join(root, "cache"), ws_path)],
+        start_new_session=True)
+    deadline = time.monotonic() + TIMEOUT_S
+    while time.monotonic() < deadline and not _sleeping():
+        time.sleep(0.5)
+    if not _sleeping():
+        agent.kill()
+        return ["the lost run's step never started in singularity"]
+    agent.kill()                                     # the agent's process dies
+    agent.wait()
+    time.sleep(1)
+    found = lost_steps.find(ws_path)
+    counted = lost_steps.end_processes(ws_path)
+    survivors = _sleeping()
+    print(f"    lost run, singularity: {len(found)} found by working directory, "
+          f"ended and left {counted}, its step still running: {survivors}",
+          flush=True)
+    for pid in survivors:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    if survivors:
+        return [f"a lost singularity run's step was still running after the start "
+                f"ended what it left ({len(survivors)} processes)"]
+    return []
 
 
 if __name__ == "__main__":
