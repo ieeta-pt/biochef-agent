@@ -59,6 +59,7 @@ EVENT_REMOVED = "node.workspace.orphan_removed"
 EVENT_KEPT = "node.workspace.orphan_kept"
 EVENT_NOT_REMOVED = "node.workspace.orphan_not_removed"
 EVENT_NOT_FINISHED = "node.workspace.orphan_not_finished"
+EVENT_PROCESSES_ENDED = "node.workspace.orphan_processes_ended"
 EVENT_CHECKED = "node.workspace.orphans_checked"
 
 STILL_THERE = ("still on disk after it was removed: something in it is not the "
@@ -264,22 +265,43 @@ def look_for_left_behind(bind, root, *, started_at, keep_seconds, kinds, source=
     return found
 
 
-def finish_left_behind(paths, runner, root, *, source=None, ids=None):
+def finish_left_behind(paths, runner, root, *, source=None, ids=None,
+                       end_processes=None):
     """At start, outside any transaction: end what each run left with its runner.
 
-    As at the end of a run (Runner.after_run): its containers go, and the
-    directory is given back to the agent's user. Only for a path that is still
-    a run directory directly in the root, because under rootful podman this
-    hands the path to root's helper. A failure is audited and the start goes on.
+    First, with `end_processes` (lost_steps.end_processes, given by the caller so
+    this module opens nothing more), the processes still running in the
+    directory are ended: the snakemake and steps of the subprocess, apptainer and
+    singularity runners, which nothing else ends once the agent's process has
+    died. How many is audited, without their command lines, which can name files.
+    Then, as at the end of a run (Runner.after_run): its containers go, and the
+    directory is given back to the agent's user, whatever ending the processes
+    came to. Only for a path that is still a run directory directly in the root,
+    because under rootful podman this hands the path to root's helper. A failure
+    is audited and the start goes on.
     """
     for path in paths:
         if unsafe(path, root) is not None:
             continue
+        name, run_id = os.path.basename(path), (ids or {}).get(path)
+        if end_processes is not None:
+            try:
+                counted = end_processes(path)
+            except Exception as failure:             # noqa: BLE001
+                _record(EVENT_NOT_FINISHED, source, run_id, directory=name,
+                        reason=str(failure)[:200] or type(failure).__name__)
+            else:
+                ended, left = counted or (0, 0)
+                if ended:
+                    _record(EVENT_PROCESSES_ENDED, source, run_id, directory=name,
+                            processes=ended)
+                if left:
+                    _record(EVENT_NOT_FINISHED, source, run_id, directory=name,
+                            reason=f"{left} processes still running in it")
         try:
             runner.finish(types.SimpleNamespace(path=path))
         except Exception as failure:                 # noqa: BLE001
-            _record(EVENT_NOT_FINISHED, source, (ids or {}).get(path),
-                    directory=os.path.basename(path),
+            _record(EVENT_NOT_FINISHED, source, run_id, directory=name,
                     reason=str(failure)[:200] or type(failure).__name__)
 
 

@@ -593,6 +593,16 @@ def test_the_start_event_is_in_words(engine, trail, tes, words):
     assert words in audit_text(engine)
 
 
+@pytest.mark.parametrize("tes,words", [
+    (False, "3 processes a lost run left running ended"),
+    (True, "3 processes a lost task left running ended"),
+])
+def test_ending_a_lost_runs_processes_is_in_words(engine, trail, tes, words):
+    audit.record("node.workspace.orphan_processes_ended", directory="biochef-run-x",
+                 processes=3, **(TES if tes else {}))
+    assert words in audit_text(engine)
+
+
 @pytest.mark.parametrize("name,words", [
     ("node.workspace.orphan_found", "Task directory left by a restart found, kept for now"),
     ("node.workspace.orphan_removed", "Task directory left by a restart removed"),

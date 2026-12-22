@@ -934,6 +934,9 @@ EVENT_LABELS = {
         f"{_whose_directory(event)} left by a restart not removed"),
     "node.workspace.orphan_not_removed": lambda event: (
         f"{_whose_directory(event)} left by a restart still on disk"),
+    "node.workspace.orphan_processes_ended": lambda event: (
+        f"{event.get('processes', 0)} processes a lost "
+        f"{'task' if _from_tes(event) else 'run'} left running ended"),
     "node.workspace.orphan_not_finished": lambda event: (
         f"What a lost {'task' if _from_tes(event) else 'run'} left could not be ended"),
     "node.workspace.orphans_checked": lambda event: (

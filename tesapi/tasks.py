@@ -40,6 +40,7 @@ from typing import List, NamedTuple, Optional
 from starlette.concurrency import run_in_threadpool
 
 import audit
+import lost_steps
 import retention
 import workspace_records
 from tesapi import records
@@ -478,7 +479,8 @@ class Engine:
             kinds=workspace_records.TES_KINDS, source=SOURCE, ids=self._left_ids)
 
     def finish_left_behind(self):
-        """End what each lost task left, with this listener's runner: its containers go.
+        """End what each lost task left: its processes, then with this listener's
+        runner, its containers.
 
         Called once the heartbeat has begun, because under podman this can take
         longer than the lease, and outside any transaction.
@@ -486,7 +488,8 @@ class Engine:
         paths, self.left_behind = self.left_behind, []
         if paths:
             workspace_records.finish_left_behind(paths, self.runner, self.config.run_root,
-                                               source=SOURCE, ids=self._left_ids)
+                                               source=SOURCE, ids=self._left_ids,
+                                               end_processes=lost_steps.end_processes)
 
     def remove_due(self, now=None):
         """Remove the left-behind directories whose time has run out.
