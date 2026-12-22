@@ -30,7 +30,9 @@ signing key or result key that version no longer lists is refused as
 Check 3 has a second half too. A request under an approved version whose
 `ends_at` has passed is refused as `study_ended`, whenever it arrived. A run
 already accepted is not touched: it finishes, and its result leaves when the
-node's manager releases it.
+node's manager releases it. In `own`, a run still fetching files from the
+archive at that moment fails, because the member's token is given back at
+`ends_at` (node/tokens.py).
 """
 
 import base64

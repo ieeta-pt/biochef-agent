@@ -121,7 +121,7 @@ A request under an approved study version whose `ends_at` has passed is refused 
 
 ### Why
 
-At a study's end the node already gives back the member tokens it keeps. A request that came after the end, or was still waiting at the end, could still run. A run accepted before the end is not touched: it finishes, and its result leaves when the node's manager releases it.
+At a study's end the node already gives back the member tokens it keeps. A request that came after the end, or was still waiting at the end, could still run. A run accepted before the end is not touched: it finishes, and its result leaves when the node's manager releases it. On a node in `own` there is one exception: a run still fetching files from the archive at the end fails, because the node gives the member's token back at `ends_at`.
 
 ### What to do
 
