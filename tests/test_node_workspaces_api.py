@@ -371,3 +371,27 @@ def test_the_upgrade_note_quotes_the_message_a_node_with_an_older_database_gives
         with TestClient(main.app):
             pass
     assert str(refused.value).startswith(quoted)
+
+
+def test_at_start_the_api_process_ends_a_lost_runs_processes_before_its_runner(
+        tmp_path, monkeypatch):
+    root = str(tmp_path / "runs")
+    bind, finished = _start_a_node(tmp_path, monkeypatch, root)
+    lost = make_workspace(root)
+    lost.close()
+    with db.writing(bind) as session:
+        workspace_records.record_workspace_dir(session, lost.path, kind="run",
+                                               now=workspaces.now() - timedelta(hours=1))
+    ended = []
+
+    def end_processes(path):
+        ended.append((path, list(finished)))
+        return (1, 0)
+    monkeypatch.setattr(main.lost_steps, "end_processes", end_processes)
+    assert main.prepare_node_workspaces() is not None
+    loop = main.start_node_worker()
+    try:
+        assert ended == [(lost.path, [])], "its processes first, then the runner"
+        assert finished == [lost.path]
+    finally:
+        loop.stop()

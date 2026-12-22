@@ -23,6 +23,7 @@ import base64
 import logging
 
 import audit
+import lost_steps
 import profiles
 from workspace import UnsafeName, Workspace, check_name, make_workspace
 from auth import AuthenticationMiddleware, NoAuth, get_auth
@@ -1120,7 +1121,9 @@ def start_node_worker():
             # What the Node screen says this start found, until the next one.
             node_workspaces.checked(left_behind)
     # Outside the transaction: under rootful podman this waits on root's helper.
-    node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT)
+    # The steps a lost run left running are ended first (lost_steps.py).
+    node_workspaces.finish_left_behind(left_behind, RUNNER, RUN_ROOT,
+                                       end_processes=lost_steps.end_processes)
     keys = node_keys.load()
     node = os.getenv("BIOCHEF_NODE_NAME") or ""
     mode = node_member_token.from_settings(binding_types=_binding_types(bind))

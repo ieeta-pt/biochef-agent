@@ -577,3 +577,21 @@ def test_the_runner_ends_a_lost_task_only_once_the_heartbeat_has_begun(world, mo
     with TestClient(listener(world, runner_)):
         pass
     assert runner_.finished == [(path, True)]
+
+
+def test_the_listener_ends_a_lost_tasks_processes_before_its_runner(world, monkeypatch):
+    Clock(monkeypatch, STARTS)
+    path = left_by_a_listener(world)
+    runner_ = Ending()
+    ended = []
+
+    def end_processes(seen):
+        ended.append((seen, list(runner_.finished)))
+        return (2, 0)
+    monkeypatch.setattr(tasks.lost_steps, "end_processes", end_processes)
+    with TestClient(listener(world, runner_)):
+        pass
+    assert ended == [(path, [])], "its processes first, then the runner"
+    assert runner_.finished == [(path, True)]
+    done, = events(world, workspace_records.EVENT_PROCESSES_ENDED)
+    assert (done["processes"], done["source"], done["task_id"]) == (2, "tes", "task-k7pq")
