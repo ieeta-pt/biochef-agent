@@ -2,7 +2,8 @@
 
 The listener refuses to start unless everything that decides what a task may touch
 is set, the runner is one that can run the images listed, and, for a runner that
-claims to keep steps off the network, one step has shown it does.
+claims to keep steps off the network, one step has shown it does, and for a runner
+that limits its steps, one step has shown it has those limits.
 """
 
 import os
@@ -18,8 +19,8 @@ load_dotenv()
 
 import audit  # noqa: E402
 import workspace_records  # noqa: E402
-from runner import (ENFORCED, check_network, get_runner,  # noqa: E402
-                    require_network_isolation)
+from runner import (ENFORCED, check_limits, check_network, get_runner,  # noqa: E402
+                    limits_refusal, require_network_isolation)
 from store import db  # noqa: E402
 from store.errors import StoreError  # noqa: E402
 from tesapi import config as settings  # noqa: E402
@@ -56,12 +57,15 @@ def prepare(config, provider):
 
 
 def start_checks(config, provider, bind=None):
-    """`bind`, when given, is where the network check's directory is recorded."""
-    made = removed = None
+    """`bind`, when given, is where the directories of the checks are recorded."""
+    made = removed = limits_made = limits_removed = None
     if bind is not None:
         registry = workspace_records.Registry(bind, noun="network check")
         made = lambda path: registry.made(path, kind="tes_check")    # noqa: E731
         removed = registry.forget
+        limits = workspace_records.Registry(bind, noun="limits check")
+        limits_made = lambda path: limits.made(path, kind="tes_check")  # noqa: E731
+        limits_removed = limits.forget
 
     def run():
         if not require_network_isolation():
@@ -74,6 +78,14 @@ def start_checks(config, provider, bind=None):
                          runner=provider.name, ok=result.ok, detail=result.detail)
             if not result.ok:
                 raise RuntimeError(f"the network check failed: {result.detail}")
+        limited = check_limits(provider, root=config.run_root or None,
+                               timeout_s=config.timeout_s, made=limits_made,
+                               removed=limits_removed)
+        if limited is not None:
+            audit.record("node.runner.limits_check", source=SOURCE,
+                         runner=provider.name, ok=limited.ok, detail=limited.detail)
+            if not limited.ok:
+                raise RuntimeError(limits_refusal(provider.name, limited.detail))
         audit.record("tes.start", source=SOURCE, runner=provider.name,
                      guarantees=provider.guarantees, images=list(config.images),
                      read_dirs=list(config.read_dirs),

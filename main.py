@@ -50,8 +50,8 @@ from steplogs import (LiveLog, Progress, clamp, failing_steps,
                       make_step_log_names, read_node_logs)
 from bodylimit import BodySizeLimitMiddleware, MAX_UPLOAD_BYTES
 from evidence_verification import EvidenceVerificationError
-from runner import (SubprocessRunner, check_network, get_runner,
-                    require_network_isolation)
+from runner import (SubprocessRunner, check_limits, check_network, get_runner,
+                    limits_refusal, require_network_isolation)
 from signing import SignatureError
 from starlette.middleware.cors import CORSMiddleware
 from cors import get_cors_origins, middleware_options
@@ -63,7 +63,8 @@ async def _node_lifespan(_app):
     """On a node, the API process also serves the database channel (section 3.1).
 
     Before anything, a runner that says it keeps steps off the network shows it
-    does, with one step, and the agent does not start if it does not.
+    does, with one step, and a runner that limits its steps shows a step has those
+    limits, with another. The agent does not start if either does not.
     """
     global API_LOOP
     require_run_root()
@@ -71,6 +72,7 @@ async def _node_lifespan(_app):
     record_isolation_choice()
     prepare_node_workspaces()
     await asyncio.to_thread(check_runner_network)
+    await asyncio.to_thread(check_runner_limits)
     API_LOOP = asyncio.get_running_loop()
     worker = start_node_worker()
     yield
@@ -949,6 +951,7 @@ def retention_keep_seconds():
 
 
 EVENT_NETWORK_CHECK = "node.runner.network_check"
+EVENT_LIMITS_CHECK = "node.runner.limits_check"
 EVENT_ISOLATION_NOT_REQUIRED = "node.runner.isolation_not_required"
 
 
@@ -1040,6 +1043,36 @@ def check_runner_network():
             f"check at start found otherwise: {result.detail}. The agent does not "
             f"start.")
     logger.info("network check: %s", result.detail)
+    return result
+
+
+class LimitsCheckFailed(RuntimeError):
+    """The runner says it limits every step, and a step showed it does not."""
+
+
+def check_runner_limits():
+    """Run the runner's limits check, record it, and refuse to start on a failure.
+
+    Recorded as the network check is, in the audit trail and on a node in
+    node_status for the Node screen, before the refusal.
+    """
+    made = removed = None
+    if WORKSPACES is not None:
+        made = lambda path: WORKSPACES.made(path, kind="check")       # noqa: E731
+        removed = WORKSPACES.forget
+    result = check_limits(RUNNER, root=RUN_ROOT, timeout_s=RUN_TIMEOUT_S,
+                          made=made, removed=removed)
+    if result is None:
+        return None
+    audit.record(EVENT_LIMITS_CHECK, runner=RUNNER.name, ok=result.ok,
+                 detail=result.detail)
+    if node_runtime.mode() is not None:
+        from store import repo
+        with db.writing(db.engine()) as session:
+            repo.record_limits_check(session, ok=result.ok, detail=result.detail)
+    if not result.ok:
+        raise LimitsCheckFailed(limits_refusal(RUNNER.name, result.detail))
+    logger.info("limits check: %s", result.detail)
     return result
 
 

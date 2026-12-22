@@ -311,6 +311,33 @@ def test_a_failed_check_is_shown_in_bad_colours(engine):
     assert "a step saw 1 routes or addresses besides loopback" in text
 
 
+def test_no_limits_check_is_shown_for_a_runner_without_limits(engine):
+    assert "Limits" not in web(engine, network_isolated=True,
+                               guarantees=ALL_ENFORCED).get("/ui/node").text
+
+
+def test_a_limiting_runner_not_checked_yet_says_so(engine):
+    text = web(engine, step_limits=True).get("/ui/node").text
+    assert ('<span class="text-[13px] text-muted">Limits not checked at start yet'
+            '</span>') in text
+
+
+def test_a_passed_limits_check_is_shown(engine):
+    with db.writing(engine) as session:
+        repo.record_limits_check(session, ok=True, detail="a step had them", now=NOW)
+    text = web(engine, step_limits=True).get("/ui/node").text
+    assert 'text-ok">Limits checked at start' in text and "a step had them" in text
+
+
+def test_a_failed_limits_check_is_shown_in_bad_colours(engine):
+    with db.writing(engine) as session:
+        repo.record_limits_check(session, ok=False, detail="a step saw memory.max max",
+                                 now=NOW)
+    text = web(engine, step_limits=True).get("/ui/node").text
+    assert 'font-medium text-bad">Limits check at start failed' in text
+    assert "a step saw memory.max max" in text
+
+
 @pytest.mark.parametrize("required,words", [
     (True, "Required: a runner the agent does not isolate is refused"),
     (False, "Not required")])
@@ -463,6 +490,15 @@ def test_the_runners_events_are_in_words_and_name_the_runner(engine, trail):
     assert '<td class="mono">subprocess</td>' in text
     assert text.count('<td class="mono">podman</td>') == 2
     assert "node.runner" not in text
+
+
+def test_the_limits_check_events_are_in_words(engine, trail):
+    audit.record("node.runner.limits_check", runner="podman", ok=True, detail="had them")
+    audit.record("node.runner.limits_check", runner="podman", ok=False, detail="max")
+    audit.record("node.runner.limits_check")
+    text = audit_text(engine)
+    assert "podman limits check passed" in text and "podman limits check failed" in text
+    assert "Runner limits check failed" in text and "node.runner" not in text
 
 
 def test_a_runner_event_without_its_fields_still_reads(engine, trail):
