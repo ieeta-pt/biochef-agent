@@ -34,6 +34,7 @@
       {% endfor %}
     </ul>
     {% if data.network_check %}<span class="text-[13px] {{ {'ok': 'text-ok', 'bad': 'font-medium text-bad', 'mute': 'text-muted'}[data.network_check.kind] }}">{{ data.network_check.text }}</span>{% endif %}
+    {% if data.limits_check %}<span class="text-[13px] {{ {'ok': 'text-ok', 'bad': 'font-medium text-bad', 'mute': 'text-muted'}[data.limits_check.kind] }}">{{ data.limits_check.text }}</span>{% endif %}
   </section>
 </div>
 <section aria-label="Settings" class="card flex flex-col gap-2 px-6 py-5 text-sm">

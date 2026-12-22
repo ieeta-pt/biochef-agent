@@ -637,7 +637,7 @@ not, and base-image security updates never arrive. A digest —
 which is the only way that cache invalidates. Deleting `apptainer-cache/` forces
 a re-pull in the meantime.
 
-`BIOCHEF_RUNNER=podman` runs each step with podman instead, through the `podman-step` script, which Snakemake uses as the shell for its rules. It needs a `docker://` image. Its steps have `--network=none`, a fixed choice with no setting, no capabilities, `no-new-privileges`, a read-only root filesystem with a fresh `/tmp`, limits on processes and memory with no swap past the memory limit, and only the run's workspace mounted. A container that a killed run leaves behind is removed afterwards. The agent refuses to start as root with this runner.
+`BIOCHEF_RUNNER=podman` runs each step with podman instead, through the `podman-step` script, which Snakemake uses as the shell for its rules. It needs a `docker://` image. Its steps have `--network=none`, a fixed choice with no setting, no capabilities, `no-new-privileges`, a read-only root filesystem with a fresh `/tmp`, limits on processes and memory with no swap past the memory limit, and only the run's workspace mounted. At start, one step shows it has those limits, or the agent does not start (see "The limits check at start"). A container that a killed run leaves behind is removed afterwards. The agent refuses to start as root with this runner.
 
 `BIOCHEF_PODMAN_MODE` must be set, with no default:
 
@@ -713,6 +713,14 @@ At start, the API process runs one step through a runner whose network guarantee
 With `--net --network none`, SingularityCE makes the network namespace and sets nothing up in it. A user who is not root may always ask for that network, and no other one unless `singularity.conf` allows it. The `.deb` installs a setuid starter. With `allow setuid = no` in `singularity.conf`, SingularityCE uses unprivileged user namespaces instead, which on Ubuntu 24.04 its AppArmor profile allows. CI runs the parity workflow and the network check through it both ways, as a user that is not root.
 
 `BIOCHEF_APPTAINER_ARGS` defaults to `--contain --cleanenv --net --network none`. The last two give each step a network namespace with only loopback in it, so a tool cannot send data anywhere. On a host where apptainer refuses them the run fails, because carrying on with the network would be the worse outcome. Without `--contain`, apptainer binds the host's `/tmp` into the container, and that is where a run's directory lives unless `BIOCHEF_RUN_ROOT` says otherwise. Without it, a containerised tool is walled off from `/usr` and `/etc` while still able to read **every other run's data**. Without `--cleanenv`, the tool process also inherits the Agent's environment. Emptying this variable turns both protections off deliberately.
+
+### The limits check at start
+
+A runner that limits every step, which is `podman`, also runs one step at start that reads the limits of its own cgroup: `pids.max`, `memory.max` and, where it exists, `memory.swap.max` under `/sys/fs/cgroup`. `pids.max` must be the process limit asked for, `memory.max` the memory limit asked for rounded down to the page, as the kernel keeps it, and `memory.swap.max` must be `0`, for no swap past the memory limit. Under rootless podman the limits asked for are `BIOCHEF_STEP_PIDS` and `BIOCHEF_STEP_MEMORY`; under rootful podman they are `PIDS` and `MEMORY` of `podman-step.conf`. `max`, any other value, or a file the step cannot read fails. The result goes to the audit trail as `node.runner.limits_check` and, on a node, to the Node screen beside the network check, and the TES listener runs the same check. If a step does not have the limits, the agent does not start, and says what was asked for and what the step saw.
+
+This catches a host where podman accepts the limits and cannot apply them, and runs every step with no limit at all. The usual causes are cgroups that cannot be written, such as a container without a cgroup of its own, and, under rootless podman, the `pids` and `memory` controllers not being delegated to the agent's user. On a systemd host with cgroup v2, `cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/cgroup.controllers` lists what is delegated; it must name `memory` and `pids`. A drop-in for `user@.service` with `Delegate=memory pids` adds them. Under rootful podman, root's podman must be able to write `/sys/fs/cgroup`.
+
+The `podman` runner needs cgroup v2, because the check reads the cgroup v2 files. `stat -fc %T /sys/fs/cgroup` answers `cgroup2fs` on a host that has it. On a host with cgroup v1 the files are not there and the agent does not start, even where rootful podman applies the limits.
 
 ### The TES runner
 

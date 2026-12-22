@@ -236,3 +236,21 @@ def test_importing_the_store_opens_nothing(tmp_path):
     subprocess.run([sys.executable, "-c", code], cwd=REPO_ROOT, check=True,
                    env={**os.environ, "BIOCHEF_DB_URL": f"sqlite:///{target}"})
     assert not target.exists()
+
+
+def test_the_limits_check_comes_with_0018_and_goes_with_it(tmp_path):
+    """0018: node_status keeps the limits check at start, and going down drops it."""
+    url, engine = fresh_database(tmp_path)
+    with db.writing(engine) as session:
+        repo.record_limits_check(session, ok=False, detail="memory.max max", now=NOW)
+    migrate.downgrade(url, "0017")
+    columns = {column["name"] for column in inspect(engine).get_columns("node_status")}
+    assert not {"limits_checked_at", "limits_check_ok", "limits_check_detail"} & columns
+    assert "network_check_ok" in columns, "only the limits check's columns go"
+    migrate.upgrade(url)
+    assert migrate.is_current(engine)
+    with db.writing(engine) as session:
+        repo.record_limits_check(session, ok=True, detail="had them", now=NOW)
+    with db.reading(engine) as session:
+        status = repo.node_status(session)
+        assert (status.limits_check_ok, status.limits_check_detail) == (True, "had them")

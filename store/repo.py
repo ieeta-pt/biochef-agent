@@ -1013,6 +1013,19 @@ def record_network_check(session, *, ok, detail, now=None):
     return row
 
 
+def record_limits_check(session, *, ok, detail, now=None):
+    """The API process's check of the limits the runner puts on a step, at start."""
+    row = session.get(NodeStatus, 1)
+    if row is None:
+        row = NodeStatus(id=1)
+        session.add(row)
+    row.limits_checked_at = now or utcnow()
+    row.limits_check_ok = ok
+    row.limits_check_detail = detail
+    session.flush()
+    return row
+
+
 def record_lslogin_client(session, *, refused, now=None):
     """Whether LS Login refused the node's own client at its last answer: the code
     of the refusal, or None when it took it."""

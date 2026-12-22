@@ -98,6 +98,11 @@ class Runner:
         """
         return self.guarantees["network"] == ENFORCED
 
+    @property
+    def step_limits(self) -> "StepLimits":
+        """The limits this runner puts on every step, or None when it puts none."""
+        return None
+
     def command(self, ws) -> List[str]:
         raise NotImplementedError
 
@@ -637,6 +642,20 @@ _STEP_CONF_KEYS = ("RUN_ROOT", "STEP_UID", "STEP_GID", "IMAGE", "PIDS", "MEMORY"
                    "SELINUX")
 
 
+class StepLimits(NamedTuple):
+    """What a runner asks of each step's cgroup, and where the values come from."""
+
+    pids: int
+    memory_bytes: int
+    asked: str
+    """The settings, as an operator would look for them, such as BIOCHEF_STEP_PIDS=256."""
+
+
+def _size_bytes(size):
+    """A size such as 4g in bytes, with podman's units: k, m and g are powers of 1024."""
+    return int(size[:-1]) * {"k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[size[-1]]
+
+
 def _owned_by(path, owner):
     """Owned by `owner` and writable by nobody else, the path and its directory."""
     for each in (path, os.path.dirname(path)):
@@ -768,6 +787,7 @@ class PodmanRunner(Runner):
                                 "the most memory a step may use, such as 4g")
         self.helper = None
         self.step_uid = self.step_gid = None
+        self.step_conf = None
 
     def _rootful(self, selinux, pids, memory, helper, step_conf, run_root,
                  trusted_owner):
@@ -825,6 +845,7 @@ class PodmanRunner(Runner):
         self.selinux = conf["SELINUX"]
         self.pids = conf["PIDS"]
         self.memory = conf["MEMORY"]
+        self.step_conf = step_conf
         try:
             allowed = subprocess.run(["sudo", "-n", "-l", self.helper],
                                      capture_output=True, timeout=30, check=False)
@@ -854,6 +875,15 @@ class PodmanRunner(Runner):
     def guarantees(self) -> dict:
         """All three, fixed in podman-step and podman-step-root with no setting."""
         return {aspect: ENFORCED for aspect in GUARANTEES}
+
+    @property
+    def step_limits(self) -> StepLimits:
+        """The processes and memory every step gets, from where this mode reads them."""
+        if self.mode == "rootful":
+            asked = f"PIDS={self.pids} and MEMORY={self.memory} of {self.step_conf}"
+        else:
+            asked = f"BIOCHEF_STEP_PIDS={self.pids} and BIOCHEF_STEP_MEMORY={self.memory}"
+        return StepLimits(int(self.pids), _size_bytes(self.memory), asked)
 
     def describe(self) -> str:
         if self.mode == "rootful":
@@ -1314,3 +1344,103 @@ def check_network(provider: Runner, root: str = None, timeout_s: int = 600,
                                   f"{probe[0]}:{probe[1]} unreachable from a step")
     return NetworkCheck(True, "no route or address but loopback (no "
                               "BIOCHEF_NETWORK_PROBE to try a connection)")
+
+
+class LimitsCheck(NamedTuple):
+    ok: bool
+    detail: str
+
+
+CGROUP = "/sys/fs/cgroup"
+"""Where a step reads its own limits: with cgroup v2 and a cgroup namespace, the
+step's own cgroup. A constant so that the tests can run the real rule against
+files of their own."""
+
+PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+"""The kernel stores memory.max in pages, rounded down, and a container shares the
+host's kernel, so this is the page a step's limit is rounded to."""
+
+LIMIT_FILES = ("pids.max", "memory.max", "memory.swap.max")
+
+_LIMITS_RULE = r'''
+rule limits_check:
+    output: "limits-check.txt"
+    shell:
+        "for name in pids.max memory.max memory.swap.max; do "
+        "path=__CGROUP__/$name; value=unreadable; "
+        "if [ ! -e $path ]; then value=absent; "
+        "elif seen=$(cat $path 2>/dev/null) && [ -n \"$seen\" ]; then value=$seen; fi; "
+        "echo \"$name $value\"; done > {output}"
+'''
+
+
+def limits_refusal(runner_name: str, detail: str) -> str:
+    """Why the agent does not start when a step does not have its limits."""
+    return (f"BIOCHEF_RUNNER={runner_name} limits every step, and the check at start "
+            f"found a step without those limits: {detail}. The likely cause is that "
+            f"this host's cgroups cannot be written, or that the pids and memory "
+            f"controllers are not delegated to the user podman runs as, or that this "
+            f"host is on cgroup v1, where the check cannot read the limits; see \"The "
+            f"limits check at start\" in the README. The agent does not start.")
+
+
+def check_limits(provider: Runner, root: str = None, timeout_s: int = 600,
+                 made=None, removed=None):
+    """One step that reads its own limits, run the way every step is run.
+
+    For a runner that limits its steps, at start, so that a host where podman
+    accepts the limits and cannot apply them, because the cgroups cannot be
+    written, is found before any step runs unbounded. The step reads pids.max,
+    memory.max and, where it exists, memory.swap.max of its own cgroup. pids.max
+    must be the limit asked for, memory.max the limit asked for rounded down to
+    the page as the kernel stores it, and memory.swap.max 0, as no swap past the
+    memory limit. `max`, any other value, or a file the step cannot read fails.
+    Returns None for a runner that sets no limits, and runs nothing. `made` and
+    `removed` are as for check_network.
+    """
+    limits = provider.step_limits
+    if limits is None:
+        return None
+    memory = limits.memory_bytes // PAGE_SIZE * PAGE_SIZE
+    asked = (f"asked for pids.max {limits.pids} and memory.max {memory} "
+             f"({limits.asked}) with no swap")
+    path = tempfile.mkdtemp(prefix="biochef-run-", dir=root or None)
+    if made is not None:
+        try:
+            made(path)
+        except BaseException:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+
+    class _Workspace:
+        pass
+
+    ws = _Workspace()
+    ws.path = path
+    try:
+        with open(os.path.join(path, "Snakefile"), "w") as stream:
+            stream.write(provider.snakefile_preamble()
+                         + _LIMITS_RULE.replace("__CGROUP__", CGROUP))
+        result = provider.run(ws, timeout_s=timeout_s)
+        if result.returncode != 0:
+            return LimitsCheck(False, f"{asked}, and the check step did not run (exit "
+                                      f"{result.returncode}): {result.stderr[-500:]}")
+        with open(os.path.join(path, "limits-check.txt")) as stream:
+            lines = stream.read().splitlines()
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
+        if removed is not None:
+            removed(path)
+    seen = {}
+    for line in lines:
+        name, _, value = line.partition(" ")
+        seen[name] = value.strip()
+    got = {name: seen.get(name) or "unreadable" for name in LIMIT_FILES}
+    wanted = {"pids.max": str(limits.pids), "memory.max": str(memory)}
+    wrong = [name for name, value in wanted.items() if got[name] != value]
+    if got["memory.swap.max"] not in ("0", "absent"):
+        wrong.append("memory.swap.max")
+    saw = ", ".join(f"{name} {got[name]}" for name in LIMIT_FILES)
+    if wrong:
+        return LimitsCheck(False, f"{asked}, and a step saw {saw}")
+    return LimitsCheck(True, f"{asked}, and a step had them ({saw})")

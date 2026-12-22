@@ -11,6 +11,7 @@ promises the mode makes:
   the processes and memory limits are the ones in the configuration, and a step
   that allocates past the memory limit is killed
   no interface but loopback is up, and nothing outside can be reached
+  the network check and the limits check the agent runs at start both pass
   another run's directory, beside this one, cannot be read
   the agent's environment does not reach the step
   a file placed in the workspace can be executed, as the emitter's ./<bin> needs
@@ -26,7 +27,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from runner import (PodmanRunner, _read_step_conf, PODMAN_STEP_CONF,  # noqa: E402
-                    check_network)
+                    check_limits, check_network)
 
 SNAKEFILE = r'''
 rule all:
@@ -183,6 +184,12 @@ def main():
     print(f"    network check: {result.ok}: {result.detail}", flush=True)
     if not result.ok:
         failures.append(f"the network check at start failed: {result.detail}")
+
+    # The limits check the agent runs at start, through rootful podman.
+    result = check_limits(runner, root=root, timeout_s=600)
+    print(f"    limits check: {result.ok}: {result.detail}", flush=True)
+    if not result.ok:
+        failures.append(f"the limits check at start failed: {result.detail}")
 
     if failures:
         for failure in failures:

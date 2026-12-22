@@ -69,6 +69,8 @@ class Settings:
     guarantees: tuple = (("network", "none"), ("filesystem", "none"),
                          ("environment", "none"))
     require_network_isolation: bool = False
+    # Whether the runner limits each step, so the Node screen shows the check at start.
+    step_limits: bool = False
     # With REMS, the DAC's decision is read from the proposer's application.
     rems: bool = False
     # BIOCHEF_MEMBER_TOKEN, shown on the Node page; the node itself refuses to start without it.
@@ -232,7 +234,8 @@ def _isolation(name):
         raise SettingsError(str(refused)) from None
     return {"network_isolated": chosen.isolates_network,
             "guarantees": tuple(chosen.guarantees.items()),
-            "require_network_isolation": required}
+            "require_network_isolation": required,
+            "step_limits": chosen.step_limits is not None}
 
 
 def _egress_mode():

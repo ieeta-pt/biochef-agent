@@ -944,6 +944,9 @@ EVENT_LABELS = {
     "node.runner.network_check": lambda event: (
         f'{event.get("runner") or "Runner"} network check '
         f'{"passed" if event.get("ok") else "failed"}'),
+    "node.runner.limits_check": lambda event: (
+        f'{event.get("runner") or "Runner"} limits check '
+        f'{"passed" if event.get("ok") else "failed"}'),
     "node.rems.applied": "REMS application filed in the member's name",
     "node.lslogin.client_refused": lambda event: (
         f'LS Login refused the node\'s own client ({event.get("code") or "?"})'),
@@ -1007,6 +1010,21 @@ def _network_check(session, settings):
                                       f"{status.network_check_detail}"}
     return {"kind": "bad", "text": f"Check at start failed {when}: "
                                    f"{status.network_check_detail}"}
+
+
+def _limits_check(session, settings):
+    """The API process's check at start of the limits on a step, or why there is none."""
+    if not settings.step_limits:
+        return None
+    status = repo.node_status(session)
+    if status is None or status.limits_checked_at is None:
+        return {"kind": "mute", "text": "Limits not checked at start yet"}
+    when = fmt.minute(status.limits_checked_at)
+    if status.limits_check_ok:
+        return {"kind": "ok", "text": f"Limits checked at start {when}: "
+                                      f"{status.limits_check_detail}"}
+    return {"kind": "bad", "text": f"Limits check at start failed {when}: "
+                                   f"{status.limits_check_detail}"}
 
 
 def _lslogin_client(session, settings):
@@ -1301,6 +1319,7 @@ def node_page(session, settings, keys, events, now):
         "guarantees": [(aspect.capitalize(), GUARANTEE_WORDS[value], value)
                        for aspect, value in settings.guarantees],
         "network_check": _network_check(session, settings),
+        "limits_check": _limits_check(session, settings),
         "require_isolation": settings.require_network_isolation,
         "member_token": MEMBER_TOKEN_TEXT.get(settings.member_token, MEMBER_TOKEN_UNSET),
         "lslogin_client": _lslogin_client(session, settings),
