@@ -1,6 +1,7 @@
 """node/request_path.py: check 10 with what the node fetched, then a run with the inputs."""
 
 import hashlib
+from datetime import timedelta
 
 import pytest
 
@@ -644,6 +645,47 @@ def test_a_request_refused_at_checks_1_to_9_never_opens_its_token(  # noqa: F811
     assert opened == [] and step.client.asked == [] and step.started == []
     assert step.vault is None or step.vault.asked == step.vault.exchanged == []
     assert sealed_token_of(engine) is None
+
+
+def ends(engine, at):  # noqa: F811
+    with db.writing(engine) as session:
+        repo.study_version_named(session, "st", 1).ends_at = at
+
+
+@pytest.mark.parametrize("mode", ["request", "own"])
+def test_a_request_under_an_ended_study_never_opens_its_token(  # noqa: F811
+        engine, data, monkeypatch, mode):
+    opened = []
+    monkeypatch.setattr(request_path, "open_request_token",
+                        lambda keys, request: opened.append(request.request_id))
+    ends(engine, NOW)
+    deliver(engine)
+    step = path(engine, data, mode=mode)
+    step.tick(NOW)
+    assert verdict(engine)[:2] == ("refused", "study_ended")
+    assert opened == [] and step.client.asked == [] and step.started == []
+    assert step.vault is None or step.vault.asked == step.vault.exchanged == []
+    assert step.rems.asked == [] and step.rems.states_read == []
+    assert sealed_token_of(engine) is None
+
+
+def test_a_request_left_waiting_when_the_study_ends_is_refused(engine, data):  # noqa: F811
+    ends(engine, NOW + timedelta(minutes=5))
+    deliver(engine)
+
+    class Down(FakeLsLogin):
+        def member(self, token):
+            raise request_path.lslogin.Unavailable("down")
+
+    step = path(engine, data)
+    up = step.client
+    step.client = Down([])
+    step.tick(NOW)
+    assert verdict(engine) == (None, None, None)
+    step.client = up
+    step.tick(NOW + timedelta(minutes=10))
+    assert verdict(engine)[:2] == ("refused", "study_ended")
+    assert up.asked == [] and step.started == []
 
 
 def test_a_request_that_passes_checks_1_to_9_on_the_second_pass_waits(  # noqa: F811

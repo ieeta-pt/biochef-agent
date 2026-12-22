@@ -254,3 +254,28 @@ def test_the_limits_check_comes_with_0018_and_goes_with_it(tmp_path):
     with db.reading(engine) as session:
         status = repo.node_status(session)
         assert (status.limits_check_ok, status.limits_check_detail) == (True, "had them")
+
+
+def test_study_ended_comes_with_0019_and_turns_back_into_study_not_approved(tmp_path):
+    """0019: study_ended; going down, it is study_not_approved again, check 3's code."""
+    url, engine = fresh_database(tmp_path)
+    codes = {"req_1": "study_ended", "req_2": "study_not_approved", "req_3": "expired"}
+    with db.writing(engine) as session:
+        for request_id, code in codes.items():
+            add_request(session, request_id)
+            repo.set_verdict(session, request_id, Verdict.REFUSED, failed_check=code)
+    migrate.downgrade(url, "0018")
+    with engine.connect() as connection:
+        rows = dict(connection.exec_driver_sql(
+            "SELECT request_id, failed_check FROM request").all())
+    assert rows == {"req_1": "study_not_approved", "req_2": "study_not_approved",
+                    "req_3": "expired"}
+    with pytest.raises(Exception, match="CHECK"):
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "UPDATE request SET failed_check = 'study_ended' WHERE request_id = 'req_1'")
+    migrate.upgrade(url)
+    with engine.begin() as connection:
+        connection.exec_driver_sql(
+            "UPDATE request SET failed_check = 'study_ended' WHERE request_id = 'req_1'")
+    assert migrate.is_current(engine)

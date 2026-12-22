@@ -34,7 +34,7 @@ STATE_PILLS = {"pending": "warn", "approved": "ok", "refused": "bad",
 CHECK_LABELS = {
     "bad_signature": "bad signature", "key_not_listed": "key not listed",
     "wrong_node": "wrong node",
-    "study_not_approved": "study not approved",
+    "study_not_approved": "study not approved", "study_ended": "study ended",
     "workflow_not_approved": "workflow not approved",
     "dataset_not_in_study": "dataset not in study", "expired": "expired",
     "replay": "replay", "cannot_decrypt": "cannot decrypt",
@@ -631,7 +631,7 @@ def request_rows(session, study_id, offset=0):
 REQUEST_CHECKS = (
     ("bad_signature", "Request signed by a member the study still lists"),
     ("wrong_node", "Addressed to this node"),
-    ("study_not_approved", "Study version approved here"),
+    ("study_not_approved", "Study version approved here, and the study not ended yet"),
     ("workflow_not_approved", "Workflow hash approved for this study"),
     ("dataset_not_in_study", "Datasets named by the study"),
     ("expired", "Not expired"),
@@ -650,9 +650,11 @@ def _check_marks(request):
     stop = None
     if request.verdict == Verdict.REFUSED.value:
         stop = request.failed_check
-        # The other ways checks 1 and 10 refuse mark the same lines.
+        # The other ways checks 1, 3 and 10 refuse mark the same lines.
         if stop == "key_not_listed":
             stop = "bad_signature"
+        elif stop == "study_ended":
+            stop = "study_not_approved"
         elif stop in ("token_invalid", "access_revoked"):
             stop = "visa_missing"
     marks, reached = [], True

@@ -26,6 +26,13 @@ sign is decided by the newest version the node holds that its approved proposer
 key signed (node/membership.py), whatever its state. A request of a member whose
 signing key or result key that version no longer lists is refused as
 `key_not_listed`.
+
+Check 3 has a second half too. A request under an approved version whose
+`ends_at` has passed is refused as `study_ended`, whenever it arrived. A run
+already accepted is not touched: it finishes, and its result leaves when the
+node's manager releases it. In `own`, a run still fetching files from the
+archive at that moment fails, because the member's token is given back at
+`ends_at` (node/tokens.py).
 """
 
 import base64
@@ -156,6 +163,16 @@ def _study_approved(request, session):
             and version.digest == request.study_digest)
 
 
+def _study_not_ended(request, session, now):
+    """Check 3, second half. An approved version whose `ends_at` has passed takes no
+    more requests: from that moment the node refuses them, also one that arrived
+    before and was not checked yet. A version with no `ends_at` never ends.
+    """
+    version = repo.study_version_named(session, request.study_id,
+                                       request.study_version)
+    return version.ends_at is None or now < version.ends_at
+
+
 def _workflow_approved(request, session):
     version = repo.study_version_named(session, request.study_id,
                                        request.study_version)
@@ -266,6 +283,8 @@ def before_check_10(request, store, keys, now, *, node):
         return _refused(RefusalCode.WRONG_NODE), None
     if not _study_approved(request, session):
         return _refused(RefusalCode.STUDY_NOT_APPROVED), None
+    if not _study_not_ended(request, session, now):
+        return _refused(RefusalCode.STUDY_ENDED), None
     if not _workflow_approved(request, session):
         return _refused(RefusalCode.WORKFLOW_NOT_APPROVED), None
     if not _datasets_in_study(request, session):

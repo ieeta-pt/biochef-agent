@@ -141,6 +141,25 @@ def test_a_request_refused_as_key_not_listed_marks_the_first_check(client):
     assert text.count("✗") == 1
 
 
+def test_a_request_refused_as_study_ended_marks_the_third_check(client):
+    bind = client.app.state.bind
+    from store import db
+    from store.states import Verdict
+    with db.writing(bind) as session:
+        repo.add_request(
+            session, request_id="req_se", study_id=mock.CARDIO, study_version=2,
+            study_digest="s", workflow_digest="sha256:w", member="m-01", node=mock.NODE,
+            datasets=[], not_after=repo.utcnow(), payload_digest="sha256:e", raw=b"{}")
+        repo.set_verdict(session, "req_se", Verdict.REFUSED, failed_check="study_ended")
+    page = client.get("/ui/requests?selected=req_se").text
+    assert "Refused · study ended" in page
+    text = panel(page)
+    assert text.count("· not reached") == 8
+    line = text.index("Study version approved here, and the study not ended yet")
+    assert "✗" in text[max(0, line - 200):line]
+    assert text.count("✗") == 1
+
+
 @pytest.mark.parametrize("code,label", [("token_invalid", "token invalid"),
                                         ("access_revoked", "access revoked")])
 def test_a_check_10_refusal_marks_the_visa_line(client, code, label):

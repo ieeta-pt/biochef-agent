@@ -284,7 +284,7 @@ A request is checked in this exact order. The first failure stops the checks, re
 |---|---|---|
 | 1 | ES256 signature by a member of the named study version, with the `signing_key` listed for that member, whose identity is verified. A request naming a version this node does not hold fails here, and so does one from a member whose identity is not verified. A request under the approved version also fails here when a newer version the node holds, whatever its state, has the same proposer listing the same signing key, and no longer lists the member with the same signing key and result key: the newest such version decides who may sign, and a newer version signed with any other key takes nobody out until it is approved | `bad_signature`, or `key_not_listed` for the second half |
 | 2 | `node` is this node | `wrong_node` |
-| 3 | The named study version is `approved` on this node and its digest equals `study_digest` | `study_not_approved` |
+| 3 | The named study version is `approved` on this node and its digest equals `study_digest`. An approved version whose `ends_at` is not later than now also fails here: from that moment the node refuses every request under it, one that arrived before and was not checked yet included. A version with no `ends_at` does not end. A run accepted before keeps going, and its result leaves when the node's manager releases it, except in `own` a run still fetching from the archive, which fails when the token is revoked at `ends_at` (6.8.7) | `study_not_approved`, or `study_ended` for the second half |
 | 4 | `workflow_digest` is `approved` for that study version | `workflow_not_approved` |
 | 5 | Every dataset the request names is in the named study version's `datasets`. A member of two studies holds visas for the datasets of both, so check 10 alone would let a request under one study read the other study's data under the first one's approval and output rules. The request names at least one dataset: an empty list is refused here, as `dataset_not_in_study` | `dataset_not_in_study` |
 | 6 | Not expired (`not_after` later than now) | `expired` |
@@ -298,7 +298,7 @@ Write this as a pure function `verify(request, store, keys, now) -> Verdict` wit
 
 Repeats, in detail:
 
-- Checks 1 to 6 run on every delivery, so a repeat after `not_after` is refused as `expired`, and `not_after` is how long the node holds a `request_id` to check 7. A refused request is sent again under a new `request_id`.
+- Checks 1 to 6 run on every delivery, so a repeat after `not_after` is refused as `expired`, a repeat after the study's `ends_at` as `study_ended`, and `not_after` is how long the node holds a `request_id` to check 7. A refused request is sent again under a new `request_id`; one refused as `study_ended` needs a new version of the study with another end date first.
 - Only the same signed `job_request` is a repeat. The rows are not changed by anything else delivered under the id: a `replay` is refused with a signed decision, since the member signed it, and a delivery that fails checks 1 to 6 is only audited.
 - A repeat writes the audit event of check 7 and no new decision.
 
