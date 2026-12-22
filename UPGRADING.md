@@ -91,7 +91,7 @@ Before this change the API process started against an older database and failed 
 
 ### What to do
 
-Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0017: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), the refusal code `key_not_listed` (0016), the refusal codes `token_invalid` and `access_revoked` (0017), and the limits check at start (0018).
+Run `python -m store migrate` after updating, before starting the agent. This update brings migrations 0009 to 0019: the record of the directories a node makes (0009), member tokens (0010), acceptances and REMS applications (0011), whether LS Login refused the node's own client (0012), the tasks the coordinator delivers (0013), results waiting to be posted (0014), the message of each attempt of a result, kept when the attempt is lost (0015), the refusal code `key_not_listed` (0016), the refusal codes `token_invalid` and `access_revoked` (0017), the limits check at start (0018), and the refusal code `study_ended` (0019).
 
 ## A podman agent checks at start that its steps have their limits
 
@@ -112,6 +112,21 @@ Where the cgroups cannot be written, podman accepts `--pids-limit` and `--memory
 ### What to do
 
 Make the limits apply, then start the agent again. See "The limits check at start" in the README: under rootless podman, delegate the `pids` and `memory` controllers to the agent's user on a host with cgroup v2; under rootful podman, let root's podman write `/sys/fs/cgroup`. On a host with cgroup v1, move the host to cgroup v2 (`stat -fc %T /sys/fs/cgroup` answers `cgroup2fs` when it is). On a node, run `python -m store migrate` first, for migration 0018, which keeps the result for the Node screen.
+
+## A node refuses requests once their study has ended
+
+### What you will see
+
+A request under an approved study version whose `ends_at` has passed is refused as `study_ended`, and the Requests screen marks check 3 as the one that failed. Before this, such a request ran, as long as its own `not_after` had not passed.
+
+### Why
+
+At a study's end the node already gives back the member tokens it keeps. A request that came after the end, or was still waiting at the end, could still run. A run accepted before the end is not touched: it finishes, and its result leaves when the node's manager releases it.
+
+### What to do
+
+1. **Update the coordinator first.** It has to accept `study_ended` as a refusal code. A coordinator that does not answers the node's verdict on that task, with its signed refusal, with a 422. The node then sends it again at every poll, and the member never hears why the request was refused.
+2. On a node, run `python -m store migrate` after updating, for migration 0019. Going back down turns `study_ended` into `study_not_approved`, the code of the same check.
 
 ## A node needs `BIOCHEF_MEMBER_TOKEN`
 
