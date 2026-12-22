@@ -1379,7 +1379,8 @@ def limits_refusal(runner_name: str, detail: str) -> str:
     return (f"BIOCHEF_RUNNER={runner_name} limits every step, and the check at start "
             f"found a step without those limits: {detail}. The likely cause is that "
             f"this host's cgroups cannot be written, or that the pids and memory "
-            f"controllers are not delegated to the user podman runs as; see \"The "
+            f"controllers are not delegated to the user podman runs as, or that this "
+            f"host is on cgroup v1, where the check cannot read the limits; see \"The "
             f"limits check at start\" in the README. The agent does not start.")
 
 

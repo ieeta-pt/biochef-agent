@@ -103,15 +103,15 @@ After the update, an agent with `BIOCHEF_RUNNER=podman` whose steps run without 
 BIOCHEF_RUNNER=podman limits every step, and the check at start found a step without those limits: ...
 ```
 
-The rest of the message says what was asked for, what a step saw in its cgroup, and the likely cause. An agent with another runner, or whose steps have their limits, starts as before, and the Node screen shows the check beside the network check.
+The rest of the message says what was asked for, what a step saw in its cgroup, and the likely cause. An agent on a host with cgroup v1 stops at start too, because the check reads the cgroup v2 files, which are not there, even where rootful podman applies the limits. An agent with another runner, or whose steps have their limits, starts as before, and the Node screen shows the check beside the network check.
 
 ### Why
 
-Where the cgroups cannot be written, podman accepts `--pids-limit` and `--memory` and runs the step with no limit at all, and the agent did not notice. A step could then use all of the node's memory. **A node that runs today without its limits stops starting after this update.** It was never running with the limits it was configured for.
+Where the cgroups cannot be written, podman accepts `--pids-limit` and `--memory` and runs the step with no limit at all, and the agent did not notice. A step could then use all of the node's memory. **A node that runs today without its limits stops starting after this update.** On a host with cgroup v2, it was never running with the limits it was configured for. On a host with cgroup v1 it may have been, under rootful podman, but the check cannot read them there, and the `podman` runner now needs cgroup v2.
 
 ### What to do
 
-Make the limits apply, then start the agent again. See "The limits check at start" in the README: under rootless podman, delegate the `pids` and `memory` controllers to the agent's user on a host with cgroup v2; under rootful podman, let root's podman write `/sys/fs/cgroup`. On a node, run `python -m store migrate` first, for migration 0018, which keeps the result for the Node screen.
+Make the limits apply, then start the agent again. See "The limits check at start" in the README: under rootless podman, delegate the `pids` and `memory` controllers to the agent's user on a host with cgroup v2; under rootful podman, let root's podman write `/sys/fs/cgroup`. On a host with cgroup v1, move the host to cgroup v2 (`stat -fc %T /sys/fs/cgroup` answers `cgroup2fs` when it is). On a node, run `python -m store migrate` first, for migration 0018, which keeps the result for the Node screen.
 
 ## A node needs `BIOCHEF_MEMBER_TOKEN`
 

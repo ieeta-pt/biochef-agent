@@ -300,6 +300,12 @@ def test_the_refusal_names_a_section_the_readme_has():
     assert re.search(rf"^#+ {re.escape(section)}$", readme, re.MULTILINE)
 
 
+def test_the_refusal_says_the_host_may_be_on_cgroup_v1():
+    """The check reads cgroup v2 files, so on cgroup v1 it fails even where rootful podman applies the limits."""
+    message = runner.limits_refusal("podman", "detail")
+    assert "cgroup v1" in message
+
+
 # --------------------------------------------------------------------------
 # the TES listener at start
 
