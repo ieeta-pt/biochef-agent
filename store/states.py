@@ -80,7 +80,8 @@ class RefusalCode(str, Enum):
 
     `key_not_listed` is the second way check 1 refuses: the signature is valid,
     and a newer version the node holds no longer lists the member's signing key or
-    result key. Check 10 refuses in three ways: `token_invalid` when the request's
+    result key. `study_ended` is the second way check 3 refuses: the version is
+    approved here and its `ends_at` has passed. Check 10 refuses in three ways: `token_invalid` when the request's
     token could not be used, `access_revoked` when REMS shows access approved and then
     revoked, and `visa_missing` for everything else.
     """
@@ -89,6 +90,7 @@ class RefusalCode(str, Enum):
     KEY_NOT_LISTED = "key_not_listed"
     WRONG_NODE = "wrong_node"
     STUDY_NOT_APPROVED = "study_not_approved"
+    STUDY_ENDED = "study_ended"
     WORKFLOW_NOT_APPROVED = "workflow_not_approved"
     DATASET_NOT_IN_STUDY = "dataset_not_in_study"
     EXPIRED = "expired"

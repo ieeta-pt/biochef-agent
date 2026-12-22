@@ -320,6 +320,71 @@ def test_3_a_digest_that_is_not_this_versions(engine):
     assert run(engine, study_digest="sha256:other").failed_check is Code.STUDY_NOT_APPROVED
 
 
+# 3, second half: study_ended
+
+
+def ends(engine, at):
+    with db.writing(engine) as session:
+        repo.study_version_named(session, "st", 1).ends_at = at
+
+
+def run_at(engine, at, visas=NO_VISA, **fields):
+    """A request received and checked at `at`, held long enough for check 6 to pass."""
+    raw = signed_request(MEMBER, RECIPIENT, now=NOW,
+                         not_after=at + timedelta(hours=1), **fields)
+    with db.writing(engine) as session:
+        row = requests.receive(session, raw, now=at)
+        return requests.check(session, KEYS, row.request_id, node=NODE, visas=visas,
+                              now=at)
+
+
+def test_3_before_the_study_ends_a_request_runs(engine):
+    ends(engine, NOW + timedelta(seconds=1))
+    assert run(engine).outcome is Outcome.ACCEPTED
+
+
+def test_3_ending_this_very_moment_is_ended(engine):
+    ends(engine, NOW)
+    assert run(engine).failed_check is Code.STUDY_ENDED
+
+
+def test_3_after_the_study_ended(engine):
+    ends(engine, NOW)
+    result = run_at(engine, NOW + timedelta(days=2))
+    assert result.failed_check is Code.STUDY_ENDED
+    assert stored(engine).failed_check == "study_ended"
+    assert [row.reason for row in refusals(engine)] == ["study_ended"]
+
+
+def test_3_a_version_with_no_end_never_ends(engine):
+    with db.reading(engine) as session:
+        assert repo.study_version_named(session, "st", 1).ends_at is None
+    assert run_at(engine, NOW + timedelta(days=3650)).outcome is Outcome.ACCEPTED
+
+
+def test_3_a_version_not_approved_and_ended_is_not_approved(engine):
+    ends(engine, NOW - timedelta(days=1))
+    with db.writing(engine) as session:
+        version = repo.study_version_named(session, "st", 1)
+        repo.withdraw_study_version(session, version.id, now=NOW)
+    assert run(engine).failed_check is Code.STUDY_NOT_APPROVED
+
+
+def test_3_an_ended_study_comes_before_a_workflow_not_approved(engine):
+    ends(engine, NOW - timedelta(days=1))
+    assert run(engine, digest="sha256:other").failed_check is Code.STUDY_ENDED
+
+
+def test_3_a_request_received_before_the_end_and_checked_after_it_is_refused(engine):
+    ends(engine, NOW + timedelta(minutes=1))
+    raw = signed_request(MEMBER, RECIPIENT, now=NOW)
+    with db.writing(engine) as session:
+        requests.receive(session, raw, now=NOW)
+        result = requests.check(session, KEYS, "req_1", node=NODE, visas=NO_VISA,
+                                now=NOW + timedelta(minutes=2))
+    assert result.failed_check is Code.STUDY_ENDED
+
+
 # 4 workflow_not_approved
 
 
@@ -501,6 +566,22 @@ def test_7_after_not_after_a_repeat_is_expired_not_joined(engine):
     row = stored(engine)
     assert (row.verdict, row.repeats) == ("accepted", 0)
     assert refusals(engine) == []
+
+
+def test_7_after_the_study_ended_a_repeat_is_only_audited(engine, tmp_path):
+    ends(engine, NOW + timedelta(minutes=30))
+    deliver(engine)
+    with db.writing(engine) as session:
+        repo.get_request(session, "req_1").run_id = "run_1"
+    late = deliver(engine, at=NOW + timedelta(minutes=40))
+    assert (late.failed_check, late.repeat_of) == (Code.STUDY_ENDED, None)
+    row = stored(engine)
+    assert (row.verdict, row.failed_check, row.run_id, row.repeats) == (
+        "accepted", None, "run_1", 0)
+    assert refusals(engine) == []
+    events = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
+    last = [e for e in events if e.get("request_id") == "req_1"][-1]
+    assert (last.get("repeat"), last.get("failed_check")) == (True, "study_ended")
 
 
 def test_7_a_request_received_and_never_checked_is_checked_first(engine):

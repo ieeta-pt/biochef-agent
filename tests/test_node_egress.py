@@ -251,6 +251,17 @@ def test_a_release_is_sent_and_the_clock_starts(engine):
     assert run.retain_until == NOW + timedelta(seconds=KEEP)
 
 
+def test_a_run_accepted_before_the_study_ended_still_has_its_result_released(engine):
+    with db.writing(engine) as session:
+        version = repo.study_version_named(session, "st-01", 1)
+        version.ends_at = NOW - timedelta(hours=1)
+    document = released(engine)
+    assert run_of(engine).egress_state == "sent"
+    box = base64.b64decode(document["ciphertext"])
+    archive = tarfile.open(fileobj=io.BytesIO(pyrage.decrypt(box, [RESULT])))
+    assert archive.getnames() == ["summary.tsv"]
+
+
 def test_only_passing_files_are_in_the_result(engine):
     document = released(engine)
     box = base64.b64decode(document["ciphertext"])
