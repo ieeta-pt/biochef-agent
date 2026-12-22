@@ -520,6 +520,16 @@ def test_the_guarantees_follow_the_runner(dev):
     assert set(dict(settings.load().guarantees).values()) == {"enforced"}
 
 
+def test_the_limits_check_is_shown_for_a_runner_that_limits_its_steps(dev):
+    assert settings.load().step_limits is False
+    dev.setenv("BIOCHEF_RUNNER", "podman")
+    dev.setenv("BIOCHEF_PODMAN_MODE", "rootless")
+    dev.setenv("BIOCHEF_PODMAN_SELINUX", "disable")
+    dev.setenv("BIOCHEF_STEP_PIDS", "256")
+    dev.setenv("BIOCHEF_STEP_MEMORY", "4g")
+    assert settings.load().step_limits is True
+
+
 def test_the_rule_stops_the_page_as_it_stops_the_agent(dev):
     dev.setenv("BIOCHEF_REQUIRE_NETWORK_ISOLATION", "true")
     with pytest.raises(SettingsError, match="refuses BIOCHEF_RUNNER=subprocess"):
