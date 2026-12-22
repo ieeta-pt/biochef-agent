@@ -430,7 +430,7 @@ For each member listed in a study version the agent checks `binding_token`, the 
 1. Signed by LS Login (issuer `BIOCHEF_LS_LOGIN_ISSUER`, keys from its JWKS; reuse the fetching and retry pattern of `passports.py`).
 2. Audience is the editor's LS Login client (`BIOCHEF_EDITOR_CLIENT_ID`).
 3. The token names the member.
-4. The token's `nonce` ties it to the member's keys. The agent builds this object from the member's keys as the study version lists them, which are the keys the editor sends to `PUT /me/keys`:
+4. The token's `nonce` ties it to the member's keys. The agent builds this object from the member's keys as the study version lists them, which are the keys the member signs in the study's draft or in their join request:
 
    ```json
    {"v": "biochef.member-keys.v1", "result_key": "age1…", "signing_key": {"crv": "P-256", "kty": "EC", "x": "…", "y": "…"}}
