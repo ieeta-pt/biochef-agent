@@ -308,6 +308,8 @@ Repeats, in detail:
 
 Keep the eight WES states the agent already has (`QUEUED`, `INITIALIZING`, `RUNNING`, `COMPLETE`, `EXECUTOR_ERROR`, `SYSTEM_ERROR`, `CANCELING`, `CANCELED`) and the four step states (`PENDING`, `RUNNING`, `COMPLETE`, `FAILED`). Do not add egress states to the WES state; egress is a separate field (6.5). Do not hard code a retry limit: it depends on the job and the TRE and is set later. `BIOCHEF_RUN_TIMEOUT` defaults to 900 s, which ends any longer run, so a node sets it to fit its jobs.
 
+**The step a run is on**, as the coordinator is told it (`node/steps.py`). Each poll lists a running task with `step`, `{"number", "of", "since"}`. `of` is the number of `workflowNode`s in the workflow. They are counted as the editor counts them: a step comes after every step that feeds it, and among those that could come next, the one with the lowest `id` first. The order of `nodes` in the document is not that order. `number` is the first step that has not finished, and the last once all have and the run has not. `since` is when the run came to that step: the start of the run for the first, and for the others the time the last of the steps before it ended, from `run_summary.steps`. Snakemake runs up to four steps at once, so a later step may already be running or done; the number and the time only go up. A change of step waits for the next poll. A run that ends `EXECUTOR_ERROR` says, in its `failed` event, the first step in that order that failed, from when it started. When the node did not see a time it needs (a step seen already done after a restart, a run it did not see start), or the run does not report every step, no step is said: the field is left out, never guessed. Only numbers and a time leave, never a step's id, a file name or a line of a log.
+
 ### 6.5 Egress
 
 `BIOCHEF_EGRESS_MODE=airlock|manual`. No default: refuse to start without it.
@@ -342,6 +344,8 @@ COMPLETE run
 withheld: at the moment of withholding, a signed notice with no files is kept in
           `outgoing_message`; part 8 sends it and sets `sent_at`
 ```
+
+- **Why a result was withheld**: the notice's predicate carries `withheld_because`, one code, which the signature covers: `output_rules` when no file passed (step 1), `airlock` when the airlock withheld it (2a), `manager` when the data manager did (2b), `keys_not_listed` when the member's keys are no longer listed (3 or 4), and `unreadable` when a released file changed or could not be read (3). The Run screen shows the code the notice gives. What the data manager writes never leaves. A coordinator without `withheld_because` (`biochef-coordinator#28` alone) refuses the notice, so it needs the change that adds it first (`UPGRADING.md`).
 
 - `egress_state` values: `not_ready`, `rules_pending`, `awaiting_airlock`, `awaiting_review`, `released`, `withheld`, `sent`.
 - Files held back by the output rules never leave, in either mode.

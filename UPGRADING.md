@@ -3,6 +3,20 @@
 What an agent that is already installed has to change when it is updated, and
 why. The changes themselves are in `CHANGELOG.md`.
 
+## The coordinator needs to know why a result was withheld
+
+### What you will see
+
+A coordinator that does not know `withheld_because`, the field a withheld notice's predicate now carries, refuses the notice as not valid (422). The node does not send it again: the Run screen says the notice was not delivered, and the requester is not told the result was withheld.
+
+### Why
+
+The predicate is signed, so the node cannot leave the field out for an older coordinator without signing something else, and it does not ask the coordinator which fields it knows.
+
+### What to do
+
+Update the coordinator first, to the version that lists a study's runs and the step each is on (`ieeta-pt/biochef-coordinator`, the change after #28). The `step` a poll lists is ignored by an older coordinator, so only the notice needs it.
+
 ## Network isolation is now required unless it is turned off
 
 ### What you will see
