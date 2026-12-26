@@ -128,6 +128,20 @@ At a study's end the node already gives back the member tokens it keeps. A reque
 1. **Update the coordinator first.** It has to accept `study_ended` as a refusal code. A coordinator that does not answers the node's verdict on that task, with its signed refusal, with a 422. The node then sends it again at every poll, and the member never hears why the request was refused.
 2. On a node, run `python -m store migrate` after updating, for migration 0019. Going back down turns `study_ended` into `study_not_approved`, the code of the same check.
 
+## A study can end before the date its version gives
+
+### What you will see
+
+A study whose proposer ended it early shows `Ended early by who proposed it, on` and the day, on the Studies screen. From that moment its requests are refused as `study_ended`, as at the date in the version, and a version of it still waiting in the Inbox can no longer be approved.
+
+### Why
+
+Whoever proposed a study can end it before its date, and the coordinator passes the signed end to every node on the poll. The node checks the signature with the proposer key of the version it holds, so the coordinator cannot end a study on its own.
+
+### What to do
+
+On a node, run `python -m store migrate` after updating, for migration 0020. The node reads `study_ends` from a coordinator that sends it, and a coordinator that does not changes nothing.
+
 ## A node needs `BIOCHEF_MEMBER_TOKEN`
 
 ### What you will see
