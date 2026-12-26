@@ -436,7 +436,8 @@ def test_no_trail_no_notice(engine, monkeypatch):
     monkeypatch.delenv("BIOCHEF_AUDIT_LOG")
     with pytest.raises(decisions.DecisionError):
         with db.writing(engine) as session:
-            egress.keep_withheld_notice(session, KEYS, "run_1", node=NODE, now=NOW)
+            egress.keep_withheld_notice(session, KEYS, "run_1", egress.MANAGER,
+                                         node=NODE, now=NOW)
     assert notice(engine) is None
 
 

@@ -19,6 +19,7 @@ from node import egress
 from node import workspaces as node_workspaces
 from node.leaving import leaving
 from node.policy import LocalRules
+from node.steps import workflow_of
 from store import db, repo
 from store.states import EGRESS_FINISHED, FAILED_RUN_STATES, EgressState
 from workspace import UnsafeName
@@ -117,20 +118,12 @@ def _json_bytes(document):
 
 
 def _workflow_of(session, run_id):
-    """The workflow a request's run ran, or None for any other run.
-
-    By its digest, whatever its state now: it was approved when the request was
-    accepted, and an approval withdrawn or a newer study version while the run goes
-    must not put more on the list. One the store does not have lets nothing leave.
-    """
+    """The workflow a request's run ran, or None for any other run. One the store does
+    not have is empty, and lets nothing leave."""
     run = repo.get_run(session, run_id)
-    request = run and run.request_id and repo.get_request(session, run.request_id)
-    if not request:
+    if not (run and run.request_id):
         return None
-    version = repo.study_version_named(session, request.study_id, request.study_version)
-    row = version and next((row for row in repo.workflow_versions(session, version.id)
-                            if row.digest == request.workflow_digest), None)
-    return json.loads(row.raw) if row else {}
+    return workflow_of(session, run) or {}
 
 
 def _listing(ws, outputs, workflow=None, types=None):

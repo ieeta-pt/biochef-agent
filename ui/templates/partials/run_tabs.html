@@ -35,7 +35,7 @@
     {% endif %}
     <div class="card flex flex-col gap-1 p-4 text-[13px]">
       <span class="lbl">3 · Encrypt and sign</span>
-      <span>{% if detail.egress_state in ('sent', 'undelivered') %}For {{ detail.member }}, signed with the node key{% elif detail.egress_state == 'released' and detail.sealed %}For {{ detail.member }}, signed with the node key, waiting to be sent{% elif detail.egress_state == 'released' %}Waiting to be encrypted for {{ detail.member }}{% elif detail.notice %}Nothing to encrypt. A notice that the result was withheld is signed with the node key{% else %}Not yet{% endif %}</span>
+      <span>{% if detail.egress_state in ('sent', 'undelivered') %}For {{ detail.member }}, signed with the node key{% elif detail.egress_state == 'released' and detail.sealed %}For {{ detail.member }}, signed with the node key, waiting to be sent{% elif detail.egress_state == 'released' %}Waiting to be encrypted for {{ detail.member }}{% elif detail.notice %}Nothing to encrypt. A notice that the result was withheld is signed with the node key{% if detail.notice.because %}, giving the reason {{ detail.notice.because }}{% endif %}{% else %}Not yet{% endif %}</span>
       {% if detail.not_sealed %}<span class="text-warn">Withheld: the member's keys are no longer in the study.</span>{% endif %}
     </div>
     <div class="card flex flex-col gap-1 p-4 text-[13px]">

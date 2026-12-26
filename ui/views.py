@@ -787,6 +787,12 @@ GIVEN_UP = {
 """Why a message was given up (node/egress.py), in words. Anything else is shown as it is."""
 
 
+def _withheld_because(notice):
+    """The code the signed notice gives the coordinator for why nothing left."""
+    predicate = json.loads(notice.document).get("statement", {}).get("predicate", {})
+    return predicate.get("withheld_because")
+
+
 def _given_up(message):
     if message is None or message.abandoned_at is None:
         return None
@@ -877,7 +883,8 @@ def run_page(session, run, tab, settings, log="run", events=()):
         "unverified": egress.unverified(run),
         "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
-                              else None, "given_up": _given_up(notice)},
+                              else None, "given_up": _given_up(notice),
+                              "because": _withheld_because(notice)},
         "given_up": _given_up(result), "sealed": result is not None,
         "not_sealed": not_sealed, "keys_gone": keys_gone,
         "review_open": (run.egress_state == "awaiting_review"

@@ -400,6 +400,15 @@ def test_a_notice_given_up_says_so(engine):
     assert "Notice not delivered: the coordinator holds other bytes for this result" in text
 
 
+def test_the_page_shows_why_the_notice_says_a_result_was_withheld(engine):
+    with db.writing(engine) as session:
+        repo.get_run(session, "run_8e90").egress_state = EgressState.WITHHELD.value
+        repo.add_message(session, "run_8e90", MessageKind.WITHHELD_RESULT,
+                         b'{"statement":{"predicate":{"withheld_because":"manager"}}}', NOW)
+    text = web(engine, "manual").get("/ui/runs/run_8e90").text
+    assert "giving the reason manager" in text
+
+
 # A member a newer version took out (#174)
 
 
