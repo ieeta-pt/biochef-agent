@@ -196,8 +196,8 @@ def test_an_archive_dataset_of_one_file_gives_it(engine, data):  # noqa: F811
     assert (slot, kind, item.name) == ("reads-out", "sda", "urn-neuro-0001.bam")
 
 
-# The editor's request in editor_v1/vectores: synthetic keys, made and checked with the
-# hub's code. It opens with the node's key there, and its inputs choose the file.
+# A request as the editor makes it, with synthetic keys. It opens with the node's key
+# beside it, and its inputs choose the file.
 VECTOR = json.loads((Path(__file__).parent / "fixtures" / "editor_request.json").read_text())
 
 

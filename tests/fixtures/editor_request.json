@@ -1,5 +1,5 @@
 {
-  "note": "From editor_v1/vectores/vectores.json: synthetic keys, for tests only.",
+  "note": "A request as the editor makes it, with synthetic keys, for tests only.",
   "node_encryption_identity": "AGE-SECRET-KEY-188GMY8FCKN8VHA0T6HS4DGLGLLVE9N4AGZNNT9PJNHAZQFXCFJXQS8L0GS",
   "task": {
     "job_request": {
