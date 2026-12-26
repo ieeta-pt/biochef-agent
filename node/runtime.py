@@ -99,8 +99,12 @@ class RunMirror:
             logger.exception("could not write the manifest of %s", run_id)
             path = None
         try:
+            with db.reading(self.bind) as session:
+                workflow = _workflow_of(session, run_id)
+            # Read outside any transaction: a large file takes long, and a write left
+            # open meanwhile would keep every other one waiting.
+            files = _listing(ws, outputs, workflow, types)
             with db.writing(self.bind) as session:
-                files = _listing(ws, outputs, _approved_workflow(session, run_id), types)
                 repo.save_run(session, run_id, state=repo.get_run(session, run_id).state,
                               workspace_path=ws.path, manifest_path=path,
                               egress_files=files)
@@ -112,21 +116,27 @@ def _json_bytes(document):
     return json.dumps(document, indent=2, sort_keys=True).encode()
 
 
-def _approved_workflow(session, run_id):
-    """The workflow a request's run was approved to run, or None for any other run."""
+def _workflow_of(session, run_id):
+    """The workflow a request's run ran, or None for any other run.
+
+    By its digest, whatever its state now: it was approved when the request was
+    accepted, and an approval withdrawn or a newer study version while the run goes
+    must not put more on the list. One the store does not have lets nothing leave.
+    """
     run = repo.get_run(session, run_id)
     request = run and run.request_id and repo.get_request(session, run.request_id)
     if not request:
         return None
     version = repo.study_version_named(session, request.study_id, request.study_version)
-    row = version and repo.approved_workflow(session, version.id, request.workflow_digest)
-    return json.loads(row.raw) if row else None
+    row = version and next((row for row in repo.workflow_versions(session, version.id)
+                            if row.digest == request.workflow_digest), None)
+    return json.loads(row.raw) if row else {}
 
 
 def _listing(ws, outputs, workflow=None, types=None):
     """The output files of a run, with their sizes and sha256.
 
-    For a request's run, only what its approved workflow wires to an output block
+    For a request's run, only what its workflow wires to an output block
     (node/leaving.py), each with the types its recipe declares. The rest stays in
     the workspace. A plain run lists every output, as before.
 
@@ -260,7 +270,8 @@ class NodeWorker:
                 if needs_airlock and self.airlock is None:
                     continue    # Nothing skips a stage: the run waits.
                 egress.start(session, row.run_id, self.policy, self.airlock,
-                             mode=mode(), now=now, keep_seconds=self.keep_seconds)
+                             mode=mode(), now=now, keep_seconds=self.keep_seconds,
+                             keys=self.keys, node=self.node)
         if self.airlock is not None:
             with db.writing(self.bind) as session:
                 egress.poll_airlock(session, self.airlock, self.keys, node=self.node,

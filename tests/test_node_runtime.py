@@ -584,9 +584,13 @@ def test_a_run_lost_in_a_restart_with_a_workspace_gets_a_clock(engine, tmp_path)
 def test_a_complete_run_still_waits_for_egress(engine, tmp_path):
     ws = workspace(tmp_path, "complete")
     ended_run(engine, "run_1", "COMPLETE", ws.path)
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_1", state="COMPLETE", egress_files=[
+            {"file": "summary.tsv", "size": 10, "sha256": "ab", "verdict": None, "reason": None}])
     chosen = worker(engine, keep_seconds=3600)
     chosen.retained.keep("run_1", ws, now=0, hold=True)
     chosen.tick(now=NOW)
+    assert row_of(engine, "run_1").egress_state == "awaiting_review"
     assert row_of(engine, "run_1").retain_until is None
     far = (NOW + timedelta(days=30)).timestamp()
     assert chosen.retained.workspace("run_1", now=far) is ws

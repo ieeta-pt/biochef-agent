@@ -118,7 +118,8 @@ class EgressState(str, Enum):
 EGRESS_ALLOWED = {
     EgressState.NOT_READY: {EgressState.RULES_PENDING},
     EgressState.RULES_PENDING: {EgressState.AWAITING_AIRLOCK,
-                                EgressState.AWAITING_REVIEW},
+                                EgressState.AWAITING_REVIEW,
+                                EgressState.WITHHELD},
     EgressState.AWAITING_AIRLOCK: {EgressState.RELEASED, EgressState.WITHHELD},
     EgressState.AWAITING_REVIEW: {EgressState.RELEASED, EgressState.WITHHELD},
     # Withheld after a release when the files are no longer what was released.

@@ -48,8 +48,11 @@ def engine(tmp_path, monkeypatch):
     return fresh_database(tmp_path)[1]
 
 
-def approved(engine, workflow, digest="sha256:chain"):
-    """A request's run under an approved version and an approved `workflow`."""
+def approved(engine, workflow, digest="sha256:chain", asked=None):
+    """A request's run under an approved version and an approved `workflow`.
+
+    `asked` is the workflow the request names, when it is another one.
+    """
     with db.writing(engine) as session:
         version = add_version(session)
         repo.approve_study_version(session, version.id, now=NOW)
@@ -59,7 +62,7 @@ def approved(engine, workflow, digest="sha256:chain"):
         repo.approve_workflow_version(session, row.id, now=NOW)
         repo.add_request(session, request_id="req_1", study_id=version.study_id,
                          study_version=1, study_digest=version.digest,
-                         workflow_digest=digest, member="m-01", node="node-a",
+                         workflow_digest=asked or digest, member="m-01", node="node-a",
                          datasets=["EGAD1"], not_after=NOW, payload_digest="sha256:p",
                          raw=b"{}", now=NOW)
         repo.set_verdict(session, "req_1", Verdict.ACCEPTED, run_id="run_1")
@@ -86,6 +89,11 @@ def test_only_what_is_wired_to_an_output_block_is_listed(engine, tmp_path):
 def test_an_output_wired_to_a_block_and_to_a_step_is_listed(engine, tmp_path):
     approved(engine, chain(view_also_leaves=True))
     assert [row["file"] for row in kept(engine, tmp_path)] == [f"{QUERY}-out", f"{VIEW}-out"]
+
+
+def test_a_request_whose_workflow_is_not_stored_lists_nothing(engine, tmp_path):
+    approved(engine, chain(), asked="sha256:another")
+    assert kept(engine, tmp_path) == []
 
 
 def test_each_listed_file_carries_the_types_its_recipe_declares(engine, tmp_path):
@@ -223,3 +231,23 @@ def test_with_no_passing_file_the_page_offers_no_release(engine):
     text = client_for(dev_settings(egress_mode="manual"), bind=engine).get(
         "/ui/runs/run_1").text
     assert "Withhold and sign" in text and "Release 0 files" not in text
+
+
+@pytest.mark.parametrize("mode", ["manual", "airlock"])
+@pytest.mark.parametrize("files", [[], [
+    {"file": f"{QUERY}-out", "size": 3, "sha256": "ab", "verdict": "held_back",
+     "reason": "it can be TEXT, which the study does not allow", "types": ["TEXT"]}]],
+    ids=["no output block", "nothing passes"])
+def test_a_result_withheld_when_judged_says_nobody_was_asked(engine, mode, files):
+    from store.states import EgressState
+    from tests.ui_support import client_for, dev_settings
+    approved(engine, chain())
+    with db.writing(engine) as session:
+        repo.save_run(session, "run_1", state="COMPLETE", egress_files=files)
+        for state in (EgressState.RULES_PENDING, EgressState.WITHHELD):
+            repo.set_egress_state(session, "run_1", state, NOW, retain_seconds=60)
+    text = client_for(dev_settings(egress_mode=mode), bind=engine).get("/ui/runs/run_1").text
+    assert "Not asked: no file passed the output rules" in text
+    assert "Withheld by the airlock" not in text and "Not reached yet" not in text
+    assert "Not judged yet" not in text
+    assert ("sends no file out of this node" in text) == (not files)

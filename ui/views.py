@@ -848,6 +848,10 @@ def run_page(session, run, tab, settings, log="run", events=()):
                      and event.get("run_id") == run.run_id for event in events)
     keys_gone = (request is not None and result is None
                  and not membership.keys_still_listed(session, request))
+    # Withheld when it was judged: no file passed, so neither a person nor the
+    # airlock was asked.
+    nothing_passed = (run.egress_state == "withheld" and not good
+                      and decision is None and run.airlock_at is None)
     return {
         "id": run.run_id, "tab": tab, "log": log,
         "request_id": run.request_id, "study": study, "workflow": workflow,
@@ -869,7 +873,7 @@ def run_page(session, run, tab, settings, log="run", events=()):
                    "judged": row.get("verdict") is not None,
                    "reason": row.get("reason"),
                    "unverified": row.get("unverified", [])} for row in files],
-        "good": good, "held": held,
+        "good": good, "held": held, "nothing_passed": nothing_passed,
         "unverified": egress.unverified(run),
         "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at

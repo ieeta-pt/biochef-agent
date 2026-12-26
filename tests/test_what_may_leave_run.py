@@ -1,5 +1,5 @@
-"""The editor's workflows of editor_v1/vectores, run on a node: what is listed, and
-what the study's output rules let through (SPEC.md 6.5)."""
+"""Workflows as the editor makes them, run on a node: what is listed, and what the study's
+output rules let through (SPEC.md 6.5)."""
 
 import asyncio
 import json
@@ -9,17 +9,18 @@ import pytest
 
 import convert
 import main
-from node import request_path
+from node import request_path, runtime
 from node.policy import LocalRules
 from node.runtime import RunMirror
 from runs import RunState, RunStore
 from store import db, migrate, repo
-from store.states import Verdict
-from tests.store_support import NOW
+from store.states import MessageKind, Verdict
+from tests.store_support import NOW, add_version
 from tests.test_async_runs import _Registry
+from tests.test_node_runtime import worker
 
 TYPES = ["TEXT", "NUM", "LIST", "JSON"]
-"""The output rules of the study version in editor_v1/vectores."""
+"""The types the study allows out."""
 
 FASTQ_INFO = {
     "nodes": [{"id": "fastq.info-1766432100000", "type": "workflowNode",
@@ -31,7 +32,7 @@ FASTQ_INFO = {
                "target": "output-fastq.info-1766432100000-out"},
               {"source": "input-1766432000000", "sourceHandle": "out",
                "target": "fastq.info-1766432100000", "targetHandle": "in"}]}
-"""The `workflow` of vectores.json."""
+"""One step, its input and its output block."""
 
 VIEW, QUERY = "bcftools.view-1766432100000", "bcftools.query-1766432150000"
 CANVAS = {
@@ -47,7 +48,12 @@ CANVAS = {
                "targetHandle": "in"},
               {"source": VIEW, "sourceHandle": "out", "target": QUERY, "targetHandle": "in"},
               {"source": QUERY, "sourceHandle": "out", "target": f"output-{QUERY}-out"}]}
-"""The shape of `canvas_workflow` in vectores.json: input, view, query, output."""
+"""Two steps in a chain, and only the last wired to an output block."""
+
+WRITTEN = {f"{VIEW}-out": b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+                          b"\tS1\n1\t100\t.\tA\tG\t50\tPASS\tAF=0.5\t0/1\n",
+           f"{QUERY}-out": b"1\t100\t0.5\n"}
+"""What the two steps of CANVAS write."""
 
 BUNDLES = {
     "fastq.info": {"io": {"inputs": [{"name": "in", "types": ["FASTQ"], "mode": "file"}],
@@ -96,7 +102,6 @@ def node(tmp_path, monkeypatch):
 def run_on_the_node(bind, tmp_path, monkeypatch, workflow, written):
     """The request's run of `workflow`, approved under a study allowing TYPES, with
     each step writing `written[step]`. Returns its row once it is listed."""
-    from tests.store_support import add_version
     with db.writing(bind) as session:
         version = add_version(session)
         version.output_rules = {**version.output_rules, "types": TYPES}
@@ -132,8 +137,7 @@ def run_on_the_node(bind, tmp_path, monkeypatch, workflow, written):
         return repo.get_run(session, run.run_id)
 
 
-def test_the_vectores_workflow_gives_its_file_which_passes_as_text(node, tmp_path,
-                                                                    monkeypatch):
+def test_the_one_file_of_a_single_step_passes_as_text(node, tmp_path, monkeypatch):
     row = run_on_the_node(node, tmp_path, monkeypatch, FASTQ_INFO,
                           {"fastq.info-1766432100000-out": b"reads 1\n"})
     assert [(entry["file"], entry["types"]) for entry in row.egress_files] == [
@@ -147,10 +151,57 @@ def test_the_vectores_workflow_gives_its_file_which_passes_as_text(node, tmp_pat
 
 def test_the_canvas_workflow_lists_only_what_bcftools_query_gives(node, tmp_path,
                                                                    monkeypatch):
-    vcf = (b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tS1\n"
-           b"1\t100\t.\tA\tG\t50\tPASS\tAF=0.5\t0/1\n")
-    row = run_on_the_node(node, tmp_path, monkeypatch, CANVAS,
-                          {f"{VIEW}-out": vcf, f"{QUERY}-out": b"1\t100\t0.5\n"})
+    row = run_on_the_node(node, tmp_path, monkeypatch, CANVAS, WRITTEN)
     assert [entry["file"] for entry in row.egress_files] == [f"{QUERY}-out"]
     assert os.path.exists(os.path.join(row.workspace_path, f"{VIEW}-out"))
 
+
+def withdraw_the_workflow(session, version):
+    [row] = repo.workflow_versions(session, version.id)
+    repo.withdraw_workflow_version(session, row.id, now=NOW)
+
+
+def approve_a_newer_version(session, version):
+    newer = add_version(session, version=2)
+    repo.approve_study_version(session, newer.id, now=NOW)
+
+
+@pytest.mark.parametrize("change", [withdraw_the_workflow, approve_a_newer_version])
+def test_what_changes_while_it_runs_puts_nothing_more_on_the_list(node, tmp_path, monkeypatch,
+                                                                  change):
+    kept = RunMirror.workspace_kept
+
+    def changed_first(self, *args, **kwargs):
+        with db.writing(node) as session:
+            change(session, repo.study_version_named(session, "st-01", 1))
+        return kept(self, *args, **kwargs)
+
+    monkeypatch.setattr(RunMirror, "workspace_kept", changed_first)
+    row = run_on_the_node(node, tmp_path, monkeypatch, CANVAS, WRITTEN)
+    assert [(entry["file"], entry["types"]) for entry in row.egress_files] == [
+        (f"{QUERY}-out", ["TEXT"])]
+
+
+def test_the_files_are_read_with_no_write_open(node, tmp_path, monkeypatch):
+    """A large one takes long, and every other write waits five seconds at most."""
+    listed, writing = runtime._listed, []
+
+    def listing(ws, name):
+        writing.append(db.open_write(node) is not None)
+        return listed(ws, name)
+
+    monkeypatch.setattr(runtime, "_listed", listing)
+    run_on_the_node(node, tmp_path, monkeypatch, CANVAS, WRITTEN)
+    assert writing == [False]
+
+
+def test_a_workflow_with_no_output_block_is_withheld_on_the_next_tick(node, tmp_path, monkeypatch):
+    nothing_out = {"nodes": [entry for entry in CANVAS["nodes"]
+                             if entry["type"] != "outputWorkflowNode"],
+                   "edges": CANVAS["edges"][:2]}
+    row = run_on_the_node(node, tmp_path, monkeypatch, nothing_out, WRITTEN)
+    assert row.egress_files == []
+    worker(node).tick(now=NOW)
+    with db.reading(node) as session:
+        assert repo.get_run(session, row.run_id).egress_state == "withheld"
+        assert repo.last_message_of(session, row.run_id, MessageKind.WITHHELD_RESULT)
