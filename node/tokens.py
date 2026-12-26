@@ -22,9 +22,10 @@ A token LS Login refuses was revoked, or a copy was renewed somewhere else. It i
 marked rejected and audited, and the member's next request is exchanged again: a
 member never has to send anything else for it.
 
-Tokens are given back to LS Login (revoked) at the study's `ends_at`, when a newer
-token of the same member replaces them, and when their version can no longer run
-here: refused, withdrawn or superseded by a decision that has left the node.
+Tokens are given back to LS Login (revoked) at the study's `ends_at`, or at an
+earlier end signed by whoever proposed the study, when a newer token of the same
+member replaces them, and when their version can no longer run here: refused,
+withdrawn or superseded by a decision that has left the node.
 """
 
 import os
@@ -49,6 +50,10 @@ CLAIM_SECONDS = 120
 
 ACCESS_MARGIN = 60
 """By default an access token is reused until this many seconds before it expires."""
+
+
+def _earlier(first, second):
+    return first if second is None or first <= second else second
 
 
 class NoToken(Exception):
@@ -263,7 +268,10 @@ class Vault:
         """
         now = now or repo.utcnow()
         with db.reading(self.bind) as session:
-            rows = [(r.id, r.study_version_id, r.member, r.state, r.ends_at, r.renewed_at)
+            rows = [(r.id, r.study_version_id, r.member, r.state,
+                     _earlier(r.ends_at, repo.study_ends_at(
+                         session, repo.get_study_version(session, r.study_version_id))),
+                     r.renewed_at)
                     for r in repo.live_tokens(session)]
             ended = repo.ended_for_good(session, {version for _, version, *_ in rows})
         newest = {}

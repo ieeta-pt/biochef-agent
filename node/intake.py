@@ -21,10 +21,12 @@ from node import age, identity, rems as rems_client
 from node.decisions import canonical
 from node.verify import es256_valid, parse_time
 from store import db, repo
+from store.models import StudyEnd
 
 logger = logging.getLogger(__name__)
 
 EVENT_APPLIED = "node.rems.applied"
+EVENT_ENDED_EARLY = "node.study.ended_early"
 
 REMS_POLL_SECONDS = 60
 """How often a filed application's state is read again: the tick runs every few seconds."""
@@ -163,6 +165,55 @@ def receive_acceptance(session, raw, *, now=None):
         raise IntakeError("the member's signature on the acceptance does not verify")
     return repo.put_acceptance(session, study_version_id=version.id, member=key.member,
                                at=_time(document.get("at"), "at"), raw=raw, now=now)
+
+
+STUDY_END = "biochef.study-end.v1"
+
+
+def _signer(session, study_id, number):
+    """The version whose proposer key signs an end: the approved one, else the newest
+    held that the end reaches."""
+    approved = repo.approved_version(session, study_id)
+    if approved is not None:
+        return approved
+    return next((row for row in repo.study_versions(session, study_id)
+                 if row.version <= number), None)
+
+
+def receive_end(session, raw, *, now=None):
+    """An end signed by whoever proposed the study. None if it changes nothing.
+
+    It ends the version it names and every older one, from its `ends_at`: a newer
+    version brings its own date, and approving it opens the study again.
+    """
+    document = _object(raw, "study end")
+    study_id, number = document.get("study_id"), document.get("version")
+    if document.get("schema") != STUDY_END:
+        raise IntakeError("the study end is not a biochef.study-end.v1")
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+        raise IntakeError("the study end names no version")
+    ends_at = _time(document.get("ends_at"), "ends_at")
+    at = _time(document.get("at"), "at")
+    version = _signer(session, study_id, number)
+    if version is None:
+        raise IntakeError("the study end is of a study this node does not hold")
+    key = next((row for row in repo.member_keys(session, version.id)
+                if row.member == version.proposer), None)
+    if key is None or not es256_valid(key.signing_key, document.get("signature"),
+                                      _unsigned(document)):
+        raise IntakeError("the proposer's signature on the study end does not verify")
+    named = repo.study_version_named(session, study_id, number)
+    if named is not None and named.ends_at is not None and ends_at > named.ends_at:
+        raise IntakeError("the study end is later than the version it names")
+    held = session.get(StudyEnd, (study_id, number))
+    if held is not None and held.ends_at < ends_at:
+        raise IntakeError("a later end than the one held for this version is ignored")
+    row = repo.put_study_end(session, study_id=study_id, version=number, ends_at=ends_at,
+                             at=at, raw=raw, now=now)
+    if row is not None:
+        audit.record(EVENT_ENDED_EARLY, study_id=study_id, version=number,
+                     ends_at=document["ends_at"])
+    return row
 
 
 def receive_workflow(session, raw, *, study_id, version, now=None):

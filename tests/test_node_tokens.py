@@ -559,3 +559,16 @@ def test_a_vault_needs_the_nodes_own_client(tmp_path, monkeypatch):
     monkeypatch.setenv("BIOCHEF_LS_LOGIN_CLIENT_SECRET_FILE", str(secret))
     vault = tokens.Vault.from_settings(object(), keys.generate(), "own")
     assert vault.client.confidential and vault.renew_every == tokens.RENEW_EVERY
+
+
+def test_the_sweep_revokes_at_an_earlier_end_its_proposer_signed(node):
+    engine, made, fake, version, vault = node
+    token_id = exchange(vault, version, ends_at=NOW + timedelta(days=90))
+    with db.writing(engine) as session:
+        repo.put_study_end(session, study_id="st-01", version=1,
+                           ends_at=NOW + timedelta(days=2), at=NOW, raw=b"{}")
+    vault.sweep(NOW + timedelta(days=1))
+    assert row(engine, token_id).state != "revoked"
+    vault.sweep(NOW + timedelta(days=2))
+    ended = row(engine, token_id)
+    assert (ended.state, ended.error, ended.token) == ("revoked", "ends_at", None)

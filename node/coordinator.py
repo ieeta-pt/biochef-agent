@@ -213,6 +213,7 @@ class Poller:
         self.cancel = cancel or _cancel_run
         self.interval = _poll_seconds()
         self._due = 0.0
+        self._refused_ends = set()
 
     def tick(self, now=None):
         if time.monotonic() < self._due:
@@ -239,6 +240,8 @@ class Poller:
             self._step("pending approval", self._fetch_pending, item, now)
         for item in _items(answer, "acceptances"):
             self._step("acceptances", self._fetch_acceptances, item, now)
+        for end in _items(answer, "study_ends"):
+            self._step("study end", self._receive_end, end, now)
         for task in _items(answer, "tasks"):
             self._step("task", self._receive_task, task, now)
         self._step("decisions", self._post_decisions, now)
@@ -349,6 +352,19 @@ class Poller:
                            item.get("version"), refused)
         except (CoordinatorError, KeyError, TypeError, ValueError) as failure:
             logger.warning("pending %s not fetched: %s", item.get("kind"), failure)
+
+    def _receive_end(self, item, now):
+        raw = canonical(item)
+        try:
+            with db.writing(self.bind) as session:
+                intake.receive_end(session, raw, now=now)
+        except intake.IntakeError as refused:
+            # The coordinator sends the same ends on every poll: each refusal is said once.
+            seen = hashlib.sha256(raw).hexdigest()
+            if seen not in self._refused_ends:
+                self._refused_ends.add(seen)
+                logger.warning("study end of %s v%s refused: %s", item.get("study_id"),
+                               item.get("version"), refused)
 
     def _fetch_acceptances(self, item, now):
         try:

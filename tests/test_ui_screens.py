@@ -958,3 +958,24 @@ def test_the_seed_keeps_one_signing_key_per_member_through_a_study(client, engin
                  "stopped signing", "now decides which keys may sign",
                  "has not approved for the proposer"):
         assert line not in text
+
+
+def test_a_study_its_proposer_ended_early_says_so(client, engine):
+    with db.writing(engine) as session:
+        approved = repo.approved_version(session, mock.CARDIO)
+        when = repo.utcnow() - timedelta(hours=1)
+        repo.put_study_end(session, study_id=mock.CARDIO, version=approved.version,
+                           ends_at=when, at=when, raw=b"{}")
+    text = client.get(f"/ui/studies/{mock.CARDIO}").text
+    assert f"Ended early by who proposed it, on {when.day} {when:%b}" in text
+    assert not re.search(r"Approved \d+ \w{3} by j\.silva", text)
+
+
+def test_an_early_end_still_to_come_leaves_the_header_as_it_was(client, engine):
+    with db.writing(engine) as session:
+        approved = repo.approved_version(session, mock.CARDIO)
+        when = repo.utcnow() + timedelta(days=1)
+        repo.put_study_end(session, study_id=mock.CARDIO, version=approved.version,
+                           ends_at=when, at=when, raw=b"{}")
+    text = client.get(f"/ui/studies/{mock.CARDIO}").text
+    assert re.search(r"Approved \d+ \w{3} by j\.silva", text)

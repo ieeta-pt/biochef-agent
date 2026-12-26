@@ -516,6 +516,10 @@ def study_page(session, study_id, settings, tab):
         subtitle = f"Approved {fmt.day(approval.at)} by {approval.user}"
     elif main.state != VersionState.PENDING.value:
         subtitle = f"{subtitle} {fmt.day(main.state_changed_at)}"
+    early = repo.early_end(session, study_id, main.version)
+    if (early is not None and early <= repo.utcnow()
+            and repo.study_ends_at(session, main) == early):
+        subtitle = f"Ended early by who proposed it, on {fmt.day(early)}"
     listed = [entry["member"] for entry in main.members]
     verified = all(keys.get(member) is not None and keys[member].identity_verified
                    for member in listed)
@@ -950,6 +954,9 @@ EVENT_LABELS = {
         f'{event.get("runner") or "Runner"} limits check '
         f'{"passed" if event.get("ok") else "failed"}'),
     "node.rems.applied": "REMS application filed in the member's name",
+    "node.study.ended_early": lambda event: (
+        f'Study {event.get("study_id") or "?"} v{event.get("version") or "?"} ended early '
+        f'by who proposed it, at {event.get("ends_at") or "?"}'),
     "node.lslogin.client_refused": lambda event: (
         f'LS Login refused the node\'s own client ({event.get("code") or "?"})'),
     "node.lslogin.client_accepted": "LS Login took the node's own client again",

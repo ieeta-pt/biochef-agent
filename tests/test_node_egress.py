@@ -1164,3 +1164,12 @@ def test_a_result_sealed_for_a_member_who_stays_is_posted(engine_b):
     send(engine_b, coordinator)
     assert [p["statement"]["predicate"]["decision"] for p in coordinator.posted] == ["released"]
     assert run_of(engine_b).egress_state == "sent"
+
+
+def test_a_run_accepted_before_its_proposer_ended_the_study_still_has_its_result_released(
+        engine):
+    with db.writing(engine) as session:
+        repo.put_study_end(session, study_id="st-01", version=1,
+                           ends_at=NOW - timedelta(hours=1), at=NOW, raw=b"{}")
+    released(engine)
+    assert run_of(engine).egress_state == "sent"
