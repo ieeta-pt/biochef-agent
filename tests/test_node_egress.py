@@ -83,8 +83,10 @@ def test_a_file_the_engine_says_nothing_about_stays(engine):
         def check(self, run, rules):
             return super().check(run, rules)[1:]
     with db.writing(engine) as session:
-        egress.start(session, "run_1", Partial(), None, mode=egress.MANUAL, now=NOW)
+        egress.start(session, "run_1", Partial(), None, mode=egress.MANUAL, now=NOW,
+                     keep_seconds=KEEP, keys=KEYS, node=NODE)
     assert verdicts(engine)["summary.tsv"] == "held_back"
+    assert run_of(engine).egress_state == "withheld"
 
 
 def test_manual_mode_waits_for_a_person(engine):

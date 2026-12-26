@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from node import egress, membership, review
+from node.leaving import leaving
 from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
@@ -847,6 +848,10 @@ def run_page(session, run, tab, settings, log="run", events=()):
                      and event.get("run_id") == run.run_id for event in events)
     keys_gone = (request is not None and result is None
                  and not membership.keys_still_listed(session, request))
+    # Withheld when it was judged: no file passed, so neither a person nor the
+    # airlock was asked.
+    nothing_passed = (run.egress_state == "withheld" and not good
+                      and decision is None and run.airlock_at is None)
     return {
         "id": run.run_id, "tab": tab, "log": log,
         "request_id": run.request_id, "study": study, "workflow": workflow,
@@ -863,11 +868,12 @@ def run_page(session, run, tab, settings, log="run", events=()):
                    "pill": STEP_PILLS.get(row["state"], "mute"),
                    "time": _duration(row)} for row in run.steps],
         "files": [{"file": row["file"], "size": _size(row["size"]),
+                   "types": row.get("types") or [],
                    "pass": row.get("verdict") == "pass",
                    "judged": row.get("verdict") is not None,
                    "reason": row.get("reason"),
                    "unverified": row.get("unverified", [])} for row in files],
-        "good": good, "held": held,
+        "good": good, "held": held, "nothing_passed": nothing_passed,
         "unverified": egress.unverified(run),
         "airlock_at": fmt.minute(run.airlock_at) if run.airlock_at else None,
         "notice": notice and {"sent": fmt.minute(notice.sent_at) if notice.sent_at
@@ -1398,9 +1404,18 @@ def _step_view(step, tag, index):
             "params": sorted((step.get("paramValues") or {}).items())}
 
 
+def leaves(workflow):
+    """What a stored workflow lets leave the node, as the run will list it."""
+    try:
+        return leaving(json.loads(workflow.raw))
+    except ValueError:
+        return []
+
+
 def workflow_page(session, workflow, step_index=None):
     version = repo.get_study_version(session, workflow.study_version_id)
     base = baseline(session, workflow)
+    leaving_now = leaves(workflow)
     tags = compare.step_tags(base.steps, workflow.steps) if base else {}
     steps = [_step_view(step, tags.get(step["id"]), index)
              for index, step in enumerate(workflow.steps)]
@@ -1428,7 +1443,9 @@ def workflow_page(session, workflow, step_index=None):
         "base_title": base_title, "base_version": base_version,
         "steps": steps, "selected": steps[step_index] if steps else None,
         "datasets": version.datasets,
-        "changes": compare.step_diff(base.steps, workflow.steps) if base else None,
+        "leaves": leaving_now,
+        "changes": (compare.step_diff(base.steps, workflow.steps)
+                    + compare.leaving_diff(leaves(base), leaving_now)) if base else None,
         "blocker": blocker, "approve_label": f"Approve {workflow.version or title} and sign",
         "approve_note": (
             f"{base_version} stays approved. Requests name the hash they want, so "

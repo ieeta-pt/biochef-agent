@@ -11,9 +11,12 @@ there yet, so all three are protocols with fakes for development and tests. With
 none of them a run waits rather than leaves: a missing piece stops egress, and
 nothing skips a stage to keep things moving.
 
+A result with no file that passes the rules is withheld when it is judged: there is
+nothing to review, so nobody is asked.
+
 A withheld result still gets an answer. The signed notice is made when the result
-is withheld, by a person or by the airlock, and kept as a message waiting to be
-sent: what goes out is what was decided then.
+is withheld, and kept as a message waiting to be sent: what goes out is what was
+decided then.
 
 Messages are sent outside any transaction, and retried on the next tick while the
 coordinator cannot be reached. A released result's ciphertext is kept only until
@@ -122,8 +125,14 @@ def _retain_until(session, run_id, state, now, keep_seconds):
     repo.set_egress_state(session, run_id, state, now, retain_seconds=keep_seconds)
 
 
-def start(session, run_id, policy, airlock, *, mode, now=None, keep_seconds=None):
-    """Judge a finished run's files, and send it to whoever reviews it next."""
+def start(session, run_id, policy, airlock, *, mode, now=None, keep_seconds=None,
+          keys=None, node=None):
+    """Judge a finished run's files, and send it to whoever reviews it next.
+
+    When no file passes, the result is withheld now, in either mode, with the notice
+    that `keys` and `node` sign. A workflow with no output block lists no file, and
+    ends the same way.
+    """
     now = now or repo.utcnow()
     run = repo.get_run(session, run_id)
     request = repo.get_request(session, run.request_id)
@@ -145,6 +154,14 @@ def start(session, run_id, policy, airlock, *, mode, now=None, keep_seconds=None
                        "the output rules did not cover this file",
                        "unverified": list(verdict.unverified) if verdict else []})
     repo.save_run(session, run_id, state=run.state, egress_files=judged)
+    if not passing(run):
+        if keys is None:
+            raise ValueError("a result with no passing file is withheld at once, and "
+                             "its notice needs the node's keys")
+        repo.set_egress_state(session, run_id, EgressState.WITHHELD, now,
+                              retain_seconds=keep_seconds)
+        keep_withheld_notice(session, keys, run_id, node=node, now=now)
+        return
     if mode == AIRLOCK:
         ticket = airlock.submit([entry["file"] for entry in passing(run)],
                                 unverified=unverified(run))
@@ -227,6 +244,11 @@ def release(session, keys, *, node, run_id, user, now=None, confirm_unverified=F
         raise Conflict(f"{' and '.join(open_rules)} have not been verified. Confirm "
                        f"that you checked them before releasing.")
     files = passing(run)
+    if not files and run.egress_state in (EgressState.AWAITING_REVIEW.value,
+                                          EgressState.AWAITING_AIRLOCK.value):
+        # A release of nothing would sign an empty bundle as released.
+        raise Conflict("No file passed the output rules, so there is nothing to "
+                       "release. Withhold the result instead.")
     unhashed = [entry["file"] for entry in files if not entry.get("sha256")]
     if unhashed:
         # A release signs what it lets out. These were listed without a

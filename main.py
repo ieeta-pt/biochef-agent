@@ -460,10 +460,12 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
         # this way, and why /runs/{id}/outputs/... exists to stream instead.
         results = {}
         catalogue = {}
+        types = {}
         for node in workflow.nodes:
             if node.id not in results:
                 results[node.id] = {}
                 catalogue[node.id] = {}
+                types[node.id] = {}
 
             for output_name, output in node.outputs.items():
                 handle_name = output_name.split("-")[-1]
@@ -479,9 +481,10 @@ def perform_run(biochef_workflow: str, inputs, progress=None, on_start=None,
                 # What the streaming endpoint serves: the file inside the
                 # workspace, never a path the client supplies.
                 catalogue[node.id][handle_name] = output.file
+                types[node.id][handle_name] = output.types or []
 
         if on_outputs is not None:
-            on_outputs(catalogue)
+            on_outputs(catalogue, types)
 
         # After the outputs exist and before the workspace is released,
         # because it records the digest of every one of them (#18).
@@ -690,8 +693,9 @@ async def _execute(run_id: str, biochef_workflow: str, inputs, sources=None):
         # than per-step state. Two callbacks, two vocabularies.
         RUNS.record_progress(run_id, step_status)
 
-    def outputs(catalogue):
+    def outputs(catalogue, types):
         RUNS.record_outputs(run_id, catalogue)
+        RUNS.record_output_types(run_id, types)
 
     def manifest(document):
         RUNS.record_manifest(run_id, document)
@@ -700,7 +704,8 @@ async def _execute(run_id: str, biochef_workflow: str, inputs, sources=None):
         run = RUNS.get(run_id)
         kept = RETAINED.keep(run_id, ws, hold=run.request_id is not None)
         if kept and MIRROR is not None:
-            MIRROR.workspace_kept(run_id, ws, run.manifest, run.output_files)
+            MIRROR.workspace_kept(run_id, ws, run.manifest, run.output_files,
+                                  run.output_types)
         return kept
 
     def logs(exit_code, stdout, stderr, node_ids, node_logs):

@@ -970,6 +970,8 @@ def parse_biochef_workflow(biochef_workflow, resolve=None):
                 mode=IOMode(info.get("mode")),
                 hardcoded_file=info.get("filename"),
                 flag=info.get("flag"),
+                types=(list(info["types"]) if isinstance(info.get("types"), list)
+                       else None),
             )
 
         # Inputs, in the order the recipe declares them and keyed by which

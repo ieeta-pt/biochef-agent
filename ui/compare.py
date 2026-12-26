@@ -88,3 +88,16 @@ def step_diff(old_steps, new_steps):
     if not params_changed:
         lines.append(("same", "parameter values unchanged"))
     return lines
+
+
+def _leaves(row):
+    return f'leaves this node: {row["step"]}  {row["output"]}'
+
+
+def leaving_diff(old_rows, new_rows):
+    """Lines for an output that started or stopped leaving the node."""
+    before = {(row["step"], row["output"]): row for row in old_rows}
+    after = {(row["step"], row["output"]): row for row in new_rows}
+    lines = [("removed", _leaves(row)) for key, row in before.items() if key not in after]
+    lines += [("added", _leaves(row)) for key, row in after.items() if key not in before]
+    return lines
