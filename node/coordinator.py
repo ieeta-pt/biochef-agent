@@ -34,8 +34,9 @@ import urllib.parse
 import urllib.request
 
 import audit
-from node import decisions, federation, intake, requests, steps
+from node import decisions, federation, intake, requests
 from node.decisions import canonical
+from node import steps
 from store import db, repo
 from store.errors import Conflict, StaleList, StoreError
 from store.states import CANCELLABLE_RUN_STATES, SubjectType
@@ -193,14 +194,19 @@ def _lease_id(item):
     return lease_id
 
 
-def _step(session, task, state, which):
-    """{"step": …} for a running task, or for the step a run failed at; {} when the
-    node cannot tell. Numbers and a time only."""
-    if state != "running":
-        return {}
-    request = repo.get_request(session, task.request_id)
-    run = request and request.run_id and repo.get_run(session, request.run_id)
-    found = run and which(session, run)
+def _step_of(session, task, which):
+    """{"step": …} of a task's run, as `which` tells it, or {} when the node cannot tell.
+
+    A poll renews the lease of every task, and an event ends one, so they go out
+    without the step when it cannot be worked out.
+    """
+    try:
+        request = repo.get_request(session, task.request_id)
+        run = request and request.run_id and repo.get_run(session, request.run_id)
+        found = run and which(session, run)
+    except Exception:                                # noqa: BLE001
+        logger.exception("coordinator: the step of task %s is not known", task.task_id)
+        found = None
     return {"step": found} if found else {}
 
 
@@ -269,7 +275,7 @@ class Poller:
             held = repo.site_list_expired(session, now)
             active = [{"task_id": task.task_id, "attempt": task.attempt,
                        "lease_id": task.lease_id, "state": state}
-                      | _step(session, task, state, steps.current)
+                      | (_step_of(session, task, steps.current) if state == "running" else {})
                       for task, state in repo.held_tasks(session, held=held)]
         return {"api_version": API_VERSION, "agent": self.agent,
                 "site_list_version": latest.version if latest else 0,
@@ -498,8 +504,7 @@ class Poller:
         (`executor_error`, `system_error`) or `canceled`."""
         with db.reading(self.bind) as session:
             due = [(task.task_id, task.attempt, task.event_seq + 1, state, reason,
-                    _step(session, task, "running", steps.failed)
-                    if reason == "executor_error" else {})
+                    _step_of(session, task, steps.failed) if reason == "executor_error" else {})
                    for task, state, reason in repo.task_ends_to_report(session)]
         for task_id, attempt, seq, state, reason, step in due:
             event = {"seq": seq, "at": now.isoformat().replace("+00:00", "Z"),

@@ -15,7 +15,7 @@ The predicate is signed, so the node cannot leave the field out for an older coo
 
 ### What to do
 
-Update the coordinator first, to the version that lists a study's runs and the step each is on (`ieeta-pt/biochef-coordinator`, the change after #28). The `step` a poll lists is ignored by an older coordinator, so only the notice needs it.
+Update the coordinator first, to a version that has `ieeta-pt/biochef-coordinator#31`, which lists a study's runs and the step each is on. The `step` a poll lists is ignored by an older coordinator, so only the notice needs it.
 
 ## Network isolation is now required unless it is turned off
 

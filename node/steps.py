@@ -17,6 +17,10 @@ from store import repo
 
 STEP = "workflowNode"
 
+MOST_STEPS = 1000
+"""The most the coordinator takes. It refuses the whole poll that says more, and the
+poll is what renews every lease."""
+
 
 def order(workflow):
     """The ids of the workflow's steps, in the editor's order."""
@@ -40,7 +44,11 @@ def order(workflow):
 
 
 def workflow_of(session, run):
-    """The workflow a request's run ran, by its digest, or None."""
+    """The workflow a request's run ran, or None if the store does not have it.
+
+    By its digest, whatever its state now: an approval withdrawn, or a newer study
+    version, while the run goes changes nothing about what it runs.
+    """
     request = run.request_id and repo.get_request(session, run.request_id)
     if not request:
         return None
@@ -91,9 +99,11 @@ def failed(session, run):
 
 
 def _steps(session, run):
+    rows = {row.get("id"): row for row in run.steps or ()}
+    if not 0 < len(rows) <= MOST_STEPS:
+        return [], {}
     workflow = workflow_of(session, run)
     steps = order(workflow) if workflow else []
-    rows = {row.get("id"): row for row in run.steps or ()}
     if not steps or any(step not in rows for step in steps):
         return [], {}
     return steps, rows

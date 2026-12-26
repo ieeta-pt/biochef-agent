@@ -184,6 +184,26 @@ def test_a_run_whose_start_the_node_did_not_see_says_no_first_step(node):
     assert "step" not in heartbeat(stepper(engine, keys))[0]
 
 
+def test_a_workflow_of_more_steps_than_the_coordinator_takes_says_no_step(node):
+    """It would refuse the whole poll, and every task would lose its lease."""
+    engine, keys = node
+    ids = [f"tool-{number:04}" for number in range(steps.MOST_STEPS + 1)]
+    seed(engine, workflow(ids=ids), [row(step, "RUNNING", 0) for step in ids])
+    assert said(engine) is None
+
+
+def test_a_step_that_cannot_be_worked_out_does_not_stop_the_poll(node, monkeypatch):
+    engine, keys = node
+    seed(engine, LINE, [row("tool-3", "RUNNING", 0)])
+
+    def broken(session, run):
+        raise KeyError("id")
+
+    monkeypatch.setattr(steps, "current", broken)
+    assert heartbeat(stepper(engine, keys)) == [
+        {"task_id": "tk_1", "attempt": 1, "lease_id": "ls_1", "state": "running"}]
+
+
 def test_a_run_whose_workflow_is_not_stored_says_no_step(node):
     engine, keys = node
     seed(engine, LINE, [row("tool-3", "RUNNING", 0)], digest="sha256:other")
