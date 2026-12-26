@@ -2,7 +2,7 @@
 
 The Policy Engine is not part of this repository yet, so a protocol stands where
 it will go. Until it is connected the agent checks what it can itself: `types`
-and `max_bytes` need only a file's name and size. `min_count` and
+and `max_bytes` need only what a file can be and its size. `min_count` and
 `aggregates_only` need the contents read, which is the engine's job, so those
 are marked not verified on every file they apply to. A person releasing such a
 run confirms that explicitly, and an airlock receives the same marking.
@@ -44,15 +44,36 @@ class PolicyEngine(Protocol):
         """One FileVerdict for each file of `run.egress_files`."""
 
 
+def _type_not_allowed(entry, allowed):
+    """Why the study's `types` hold a file back, or None when they let it through.
+
+    A file passes when every type its recipe declares is allowed, whatever the
+    case: it can be any of them, and a SAM declared as TEXT too is still a SAM.
+    The file's last suffix still counts, as it did before outputs had types, for
+    the studies that name one. A recipe that declares no type leaves the suffix
+    alone to decide.
+    """
+    if entry["file"].rpartition(".")[2] in allowed:
+        return None
+    declared = entry.get("types") or []
+    if not declared:
+        return "type not allowed by the study"
+    lowered = {str(kind).lower() for kind in allowed}
+    refused = next((kind for kind in declared if str(kind).lower() not in lowered), None)
+    if refused is None:
+        return None
+    return f"it can be {refused}, which the study does not allow"
+
+
 def _type_and_size(entry, output_rules, unverified=()):
-    """What a name and a size can say: the type is the file's last suffix."""
+    """What a file's types and its size can say."""
     allowed = output_rules.get("types", [])
     limit = output_rules.get("max_bytes")
-    kind = entry["file"].rpartition(".")[2]
     if entry.get("size") is None:
         return FileVerdict(entry["file"], "held_back", "the file could not be read")
-    if kind not in allowed:
-        return FileVerdict(entry["file"], "held_back", "type not allowed by the study")
+    refused = _type_not_allowed(entry, allowed)
+    if refused is not None:
+        return FileVerdict(entry["file"], "held_back", refused)
     if limit is not None and entry["size"] > limit:
         return FileVerdict(entry["file"], "held_back", "larger than the study allows")
     return FileVerdict(entry["file"], "pass", "allowed type", tuple(unverified))
