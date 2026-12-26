@@ -105,6 +105,8 @@ class Run:
         """Which file in the workspace holds each output, once a run has made
         them. What the streaming endpoint serves, so that a client never names a
         path -- it names a node and a handle, and this says what that means."""
+        self.output_types = {}
+        """What each output's recipe declares it can be, {node: {handle: [type]}}."""
         self.step_status = {}
         self.node_logs = {}
         self.exit_code = None
@@ -381,6 +383,15 @@ class RunStore:
             if run is not None:
                 run.output_files = {node: dict(handles)
                                     for node, handles in catalogue.items()}
+
+    def record_output_types(self, run_id: str, types) -> None:
+        """What each output's recipe declares it can be, for the output rules."""
+        with self._lock:
+            run = self._runs.get(run_id)
+            if run is not None:
+                run.output_types = {node: {handle: list(declared)
+                                           for handle, declared in handles.items()}
+                                    for node, handles in types.items()}
 
     def record_progress(self, run_id: str, step_status) -> None:
         """Per-step status, replaced wholesale as it changes.

@@ -73,6 +73,13 @@ class IO(BaseModel):
     hardcoded_file: Optional[str] = None
     """Some tools always write to a fixed name; it is copied to `file` after."""
 
+    types: Optional[List[str]] = None
+    """What the recipe says this input or output can be, as it declares them.
+
+    The output rules of a study judge an output by these (node/policy.py). `None`
+    when the recipe declares none, and for a document written before this field.
+    """
+
     flag: Optional[str] = None
     """Some tools take the path behind a flag rather than positionally.
 

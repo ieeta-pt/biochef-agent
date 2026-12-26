@@ -43,6 +43,21 @@
             }
           ],
           "default": null
+        },
+        "types": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Types"
         }
       },
       "title": "IO",
@@ -123,6 +138,18 @@
           "title": "Name",
           "type": "string"
         },
+        "type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Type"
+        },
         "value": {
           "anyOf": [
             {
@@ -140,18 +167,6 @@
           ],
           "default": "",
           "title": "Value"
-        },
-        "type": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Type"
         }
       },
       "title": "Param",
