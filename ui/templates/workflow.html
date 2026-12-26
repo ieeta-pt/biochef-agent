@@ -17,6 +17,14 @@
   <h2 class="m-0 text-base font-medium">Steps</h2>
   {% include "partials/workflow_steps.html" %}
 </section>
+<section aria-label="Leaves this node" class="card flex flex-col gap-3 px-6 py-5">
+  <h2 class="m-0 text-base font-medium">Leaves this node</h2>
+  {% for row in detail.leaves %}
+  <p class="m-0 text-sm"><span class="mono">{{ row.step }}</span> · <span class="mono">{{ row.output }}</span>{% if row.also_read_by %}<span class="text-muted"> · also read by <span class="mono">{{ row.also_read_by | join(', ') }}</span></span>{% endif %}</p>
+  {% else %}
+  <p class="m-0 text-sm text-muted">Nothing leaves this node</p>
+  {% endfor %}
+</section>
 {% if detail.changes %}
 <section aria-label="Changes" class="card flex flex-col gap-3 px-6 py-5">
   <h2 class="m-0 text-base font-medium">What changed since {{ detail.base_version }}</h2>
