@@ -416,6 +416,11 @@ def _export(certificate, again):
     for dataset_id in untitled:
         print(f"{dataset_id} has no title in {bindings}, so it is left out",
               file=sys.stderr)
+    for dataset in listed:
+        if "data_type" not in dataset:
+            print(f"{dataset['id']} has no data_type in {bindings}: the site list warns of it, "
+                  f"and python -m node.datasets detect {dataset['id']} suggests one",
+                  file=sys.stderr)
     return document
 
 

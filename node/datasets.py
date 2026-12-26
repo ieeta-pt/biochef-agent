@@ -17,15 +17,18 @@ the dataset's own folder. Staying under the root would not be enough, because th
 root holds every other study's data too.
 """
 
+import argparse
 import hashlib
+import logging
 import os
 import re
+import sys
 from typing import NamedTuple, Optional
 
 import yaml
 
 from datasource import DataSourceError, resolve_under_root
-from node import decisions
+from node import data_types, decisions
 from store import repo
 from store.errors import Conflict
 from store.states import Action, BindingSource, SubjectType
@@ -40,6 +43,19 @@ DATASET_ID = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 VISA_VALUE_LIMIT = 2048
 TITLE_LIMIT = 200
 DESCRIPTION_LIMIT = 2000
+# What the site list takes. The hub checks the same when it builds the list.
+DATA_TYPE_LIMIT = 64
+REFERENCES = 8
+REFERENCE_LIMIT = 64
+CONDITIONS = 8
+LABEL_LIMIT = 300
+CODE_LIMIT = 64
+SIZE_UNITS = ("people", "samples", "records", "files")
+READ_LIMIT = 1 << 20
+"""How much of each file `detect` reads."""
+NOT_A_TYPE = (None, "LIST", "UNKNOWN")
+
+logger = logging.getLogger(__name__)
 
 
 class Entry(NamedTuple):
@@ -128,6 +144,7 @@ def load_file(path, root):
             else:
                 check_location(root, location)
             visa_value = check_visa_value(entry.get("visa_value"))
+            described(entry)
         except BindingError as refused:
             raise BindingError(f"{path}: {dataset_id}: {refused}") from None
         entries[dataset_id] = Entry(location.strip(), visa_value, kind)
@@ -143,8 +160,61 @@ def _public_text(value, name, limit):
     return value
 
 
+def _power_of_ten(number):
+    # bool is an int, and YAML reads 1e3 as text and 1000.0 as a float.
+    return type(number) is int and number > 0 and str(number) == "1" + "0" * (len(str(number)) - 1)
+
+
+def _size(size):
+    if not isinstance(size, dict) or set(size) != {"unit", "from", "to"}:
+        raise BindingError("the size has a unit, a from and a to, and nothing else")
+    if size["unit"] not in SIZE_UNITS:
+        raise BindingError(f"the size unit is one of {', '.join(SIZE_UNITS)}")
+    low, high = size["from"], size["to"]
+    if not (low == 0 and type(low) is int or _power_of_ten(low)) or not _power_of_ten(high):
+        raise BindingError("the size runs between powers of ten, as from 100 to 1000")
+    # From 0 to 1 says almost as much as an exact number.
+    if high < 10 or high <= low:
+        raise BindingError("the size to is at least 10, and larger than from")
+    return {"unit": size["unit"], "from": low, "to": high}
+
+
+def _condition(condition):
+    if not isinstance(condition, dict) or "label" not in condition or set(condition) - {
+            "label", "code"}:
+        raise BindingError("the use conditions each have a label, and may have a code")
+    kept = {"label": _public_text(condition["label"], "use condition label", LABEL_LIMIT)}
+    if condition.get("code") is not None:
+        kept["code"] = _public_text(condition["code"], "use condition code", CODE_LIMIT)
+    return kept
+
+
+def _listed(value, name, most):
+    if not isinstance(value, list) or len(value) > most:
+        raise BindingError(f"the {name} are a list of at most {most}")
+    return value
+
+
+def described(entry):
+    """The public data_type, references, use_conditions and size of an entry, as
+    the site list takes them, or a refusal that names the field."""
+    kept = {}
+    if entry.get("data_type") is not None:
+        kept["data_type"] = _public_text(entry["data_type"], "data_type", DATA_TYPE_LIMIT)
+    if entry.get("references") is not None:
+        kept["references"] = [_public_text(reference, "reference", REFERENCE_LIMIT)
+                              for reference in _listed(entry["references"], "references",
+                                                       REFERENCES)]
+    if entry.get("use_conditions") is not None:
+        kept["use_conditions"] = [_condition(condition) for condition in _listed(
+            entry["use_conditions"], "use_conditions", CONDITIONS)]
+    if entry.get("size") is not None:
+        kept["size"] = _size(entry["size"])
+    return kept
+
+
 def published(path, root):
-    """What a config file says in public: ([{id, title, description}], [other ids]).
+    """What a config file says in public: ([{id, title, ...}], [other ids]).
 
     Only a dataset with a `title` is listed, because an id alone can already say too
     much. The location and the visa value are never in it.
@@ -161,6 +231,7 @@ def published(path, root):
             if entry.get("description") is not None:
                 public["description"] = _public_text(entry["description"], "description",
                                                      DESCRIPTION_LIMIT)
+            public.update(described(entry))
         except BindingError as refused:
             raise BindingError(f"{path}: {dataset_id}: {refused}") from None
         listed.append(public)
@@ -322,3 +393,129 @@ def unbind(session, keys, *, node, dataset_id, user, now=None):
     repo.unbind_dataset(session, dataset_id)
     _signed(session, keys, node, Action.UNBIND, dataset_id, location, visa_value, kind,
             user, now)
+
+
+# What type a dataset's files are, as the hub would say
+
+
+def _text(data, cut):
+    for end in range(len(data), max(len(data) - 4, -1), -1) if cut else (len(data),):
+        try:
+            return data[:end].decode("utf-8")
+        except UnicodeDecodeError:
+            continue    # a cut through a character, at the read limit
+    return None
+
+
+def detect_file(path):
+    """The type of one file by its first READ_LIMIT bytes, or None. Reads nothing more."""
+    with open(path, "rb") as handle:
+        data = handle.read(READ_LIMIT + 1)
+    cut, data = len(data) > READ_LIMIT, data[:READ_LIMIT]
+    found = data_types.detect_binary_type(data)
+    if found:
+        return found
+    text = _text(data, cut)
+    if text is None:
+        return None
+    if not cut:
+        found = data_types.detect_data_type(text)
+        return None if found in NOT_A_TYPE else found
+    # A FASTQ cut at a record that is not its fourth line reads as LIST, and the
+    # same with the other formats whose records span lines.
+    lines = text[:text.rfind("\n") + 1].splitlines(keepends=True)
+    for dropped in range(4):
+        found = data_types.detect_data_type("".join(lines[:len(lines) - dropped]))
+        if found not in NOT_A_TYPE:
+            return found
+    return None
+
+
+def detect_folder(folder):
+    """[(file relative to the folder, its type or None)] of every file in it."""
+    found = []
+    for directory, folders, files in os.walk(folder):
+        folders.sort()
+        for name in sorted(files):
+            relative = os.path.relpath(os.path.join(directory, name), folder)
+            try:
+                path = resolve_under_root(folder, relative)
+            except DataSourceError:
+                continue    # a link out of the dataset is not its data
+            found.append((relative, detect_file(path) if os.path.isfile(path) else None))
+    return found
+
+
+def type_mismatches(path, root):
+    """[(dataset id, the data_type written, the types its files show)] where the
+    files show types and the one written is not among them. Changes nothing."""
+    document, mismatches = _document(path), []
+    for dataset_id, entry in load_file(path, root).items():
+        written = document[dataset_id].get("data_type")
+        if entry.type != LOCALPATH or written is None:
+            continue
+        seen = sorted({kind for _, kind in detect_folder(check_location(root, entry.location))
+                       if kind})
+        if seen and written.strip() not in seen:
+            mismatches.append((dataset_id, written.strip(), seen))
+    return mismatches
+
+
+def warn_of_mismatches(path, root):
+    """The mismatches, each also in the log, for the page to show."""
+    mismatches = type_mismatches(path, root)
+    for dataset_id, written, seen in mismatches:
+        logger.warning("%s has data_type %s in %s, and its files look like %s. "
+                       "Nothing was changed.", dataset_id, written, path, ", ".join(seen))
+    return mismatches
+
+
+def _detect(dataset_id, path, root, out):
+    entries = load_file(path, root)
+    if dataset_id not in entries:
+        raise BindingError(f"{dataset_id} is not in {path}")
+    entry = entries[dataset_id]
+    if entry.type == SDA:
+        print(f"{dataset_id} is in the archive, and the agent reads it only with a member's "
+              f"token. Choose its data_type from the BioChef list of types.", file=out)
+        return
+    found = detect_folder(check_location(root, entry.location))
+    if not found:
+        print(f"{dataset_id} has no files.", file=out)
+        return
+    for relative, kind in found:
+        print(f"{relative}: {kind or 'not recognized'}", file=out)
+    kinds = {kind for _, kind in found}
+    if len(kinds) == 1 and None not in kinds:
+        print(f"\nEvery file is {kinds.pop()}. If that is what {dataset_id} is, add to it in "
+              f"{path}:\n  data_type: {found[0][1]}", file=out)
+    elif kinds == {None}:
+        print(f"\nThe type of {dataset_id} was not recognized. Choose its data_type from the "
+              f"BioChef list of types.", file=out)
+    else:
+        print(f"\nThe files of {dataset_id} are not all of one type. Choose its data_type from "
+              f"the BioChef list of types.", file=out)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="python -m node.datasets")
+    commands = parser.add_subparsers(dest="command", required=True)
+    detect = commands.add_parser(
+        "detect", help="say what type the files of a dataset in the config file are")
+    detect.add_argument("dataset_id")
+    args = parser.parse_args(argv)
+    path = (os.getenv("BIOCHEF_DATASET_BINDINGS_FILE") or "").strip()
+    if not path:
+        print("BIOCHEF_DATASET_BINDINGS_FILE is not set, and it lists the datasets",
+              file=sys.stderr)
+        return 1
+    try:
+        _detect(args.dataset_id, path, os.getenv("BIOCHEF_LOCAL_ROOT"), sys.stdout)
+    except (BindingError, OSError) as refused:
+        print(refused, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

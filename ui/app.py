@@ -41,6 +41,7 @@ def create_app(settings, *, bind, keys, policy=None):
     app.state.keys = keys
     app.state.policy = policy
     app.state.binding_conflicts = []
+    app.state.type_mismatches = []
     app.state.keep_seconds = retention.KEEP_OUTPUTS_SECONDS
 
     for screen in (inbox, studies, workflows, decisions, requests, runs,
@@ -85,6 +86,8 @@ def configured_app():
             with db.writing(bind) as session:
                 app.state.binding_conflicts = datasets.sync(
                     session, keys, settings.node_name, entries)
+            app.state.type_mismatches = datasets.warn_of_mismatches(
+                settings.bindings_file, settings.local_root)
         except datasets.BindingError as refused:
             raise ui_settings.SettingsError(str(refused)) from None
     return app
