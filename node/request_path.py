@@ -30,10 +30,19 @@ In `own`, LS Login refusing the node's own client (lslogin.ClientRejected) is a
 configuration problem, not the member's: the request waits, and the Node screen
 says so until LS Login takes the client again.
 
-Inputs follow a provisional convention until the payload maps them (coordinator
-follow-up): each input node of the workflow takes the one dataset file named after
-it (`reads` takes `reads` or `reads.fastq`). Anything it cannot match is refused,
-never guessed. Folder bindings are read under BIOCHEF_LOCAL_ROOT and
+The payload says which dataset each input node of the workflow reads, in
+`inputs`: {"input-1766432000000": {"dataset": "silo-a-reads"}}, one entry for each
+input node with an edge and no other, each naming a dataset of the request. The
+input node takes that dataset's one file; from a dataset of several files, the one
+named after the node, by the rule below. Each dataset's files stay its own, so two
+datasets may hold files of the same name.
+
+A payload without `inputs`, or with `{}`, follows the earlier convention: each
+input node takes the one file, among all the datasets' files, named after it
+(`reads` takes `reads` or `reads.fastq`), and two datasets may not hold files of
+the same name. Anything else in `inputs`, or anything that does not give exactly
+one file, is refused as dataset_not_bound, never guessed. A folder's hidden files,
+those whose name starts with a dot, are never listed. Folder bindings are read under BIOCHEF_LOCAL_ROOT and
 `sda` bindings from the archive with the member's access token: in `request` the
 one from the request, held in memory for the run's staging; in `own` one the vault
 gives at each fetch, with at least STAGING_MARGIN seconds left. It is never in the
@@ -153,6 +162,11 @@ def _input_names(workflow):
             for edge in workflow.get("edges", []) if edge.get("source") in inputs}
 
 
+def _named_after(node_id, files):
+    return [spec for name, spec in files.items()
+            if name == node_id or name.split(".", 1)[0] == node_id]
+
+
 def match_inputs(workflow, files):
     """[(slot, spec)] for `files` ({name: spec}), by the convention above."""
     if not isinstance(workflow, dict):
@@ -160,8 +174,7 @@ def match_inputs(workflow, files):
     slots = _input_names(workflow)
     matched = []
     for slot, node_id in sorted(slots.items()):
-        found = [spec for name, spec in files.items()
-                 if name == node_id or name.split(".", 1)[0] == node_id]
+        found = _named_after(node_id, files)
         if len(found) != 1:
             raise DataSourceError(f"input {node_id!r}: {len(found)} dataset files are named "
                                   f"after it, and it needs exactly one")
@@ -169,26 +182,76 @@ def match_inputs(workflow, files):
     return matched
 
 
+def match_mapped(workflow, inputs, by_dataset):
+    """[(slot, spec)] for the payload's `inputs`, from each dataset's own files.
+
+    `by_dataset` is {dataset: {name: spec}}, for the datasets the request names.
+    """
+    if not isinstance(workflow, dict):
+        raise DataSourceError("the workflow is not an object")
+    slots = _input_names(workflow)
+    wanted = set(slots.values())
+    if set(inputs) != wanted:
+        raise DataSourceError(f"inputs names {sorted(map(str, inputs))}, and the workflow's "
+                              f"input nodes with edges are {sorted(wanted)}")
+    chosen = {}
+    for node_id, entry in inputs.items():
+        if not isinstance(entry, dict) or set(entry) != {"dataset"}:
+            raise DataSourceError(f"input {node_id!r}: an entry is {{\"dataset\": ...}} "
+                                  f"and nothing else")
+        dataset = entry["dataset"]
+        if not isinstance(dataset, str) or dataset not in by_dataset:
+            raise DataSourceError(f"input {node_id!r}: the request names no such dataset")
+        files = by_dataset[dataset]
+        found = list(files.values()) if len(files) == 1 else _named_after(node_id, files)
+        if len(found) != 1:
+            raise DataSourceError(f"input {node_id!r}: dataset {dataset!r} has {len(files)} "
+                                  f"files and {len(found)} named after it, and it needs "
+                                  f"exactly one")
+        chosen[node_id] = found[0]
+    return [(slot, chosen[node_id]) for slot, node_id in sorted(slots.items())]
+
+
+def _merged(by_dataset):
+    """Every dataset's files in one {name: spec}, as the earlier convention reads them."""
+    files = {}
+    for found in by_dataset.values():
+        clash = set(found) & set(files)
+        if clash:
+            raise DataSourceError(f"two datasets hold a file named {sorted(clash)[0]!r}")
+        files.update(found)
+    return files
+
+
 class Inputs:
     """The rest of check 11: the files of the request's datasets give every input.
 
-    The files are listed before the check, outside any transaction. A listing that
-    failed is a refusal too, with its reason kept for the log.
+    `files` is {dataset: {name: spec}}. The files are listed before the check,
+    outside any transaction. A listing that failed is a refusal too, with its
+    reason kept for the log.
     """
 
     def __init__(self, files, problem=None):
         self.files, self.problem, self.matched = files, problem, None
 
-    def match(self, workflow):
+    def match(self, payload):
+        """Whether the payload's workflow gets its inputs, by its `inputs` if any."""
         if self.files is None:
             self.problem = self.problem or "the datasets' files were not listed"
             return False
+        workflow = payload.get("workflow")
+        mapped = payload.get("inputs", {})
         try:
-            self.matched = [(RequestInputs.name, slot, spec)
-                            for slot, spec in match_inputs(workflow, self.files)]
+            if not isinstance(mapped, dict):
+                raise DataSourceError("inputs is not an object")
+            if mapped:
+                found = match_mapped(workflow, mapped, self.files)
+            else:
+                found = match_inputs(workflow, _merged(self.files))
         except DataSourceError as failure:
             self.problem = str(failure)
             return False
+        self.matched = [(RequestInputs.name, slot, spec) for slot, spec in found]
         return True
 
 
@@ -453,6 +516,7 @@ class RequestPath:
             return Inputs(None, problem=str(failure))
 
     def _files(self, bindings, token):
+        """{dataset: {name: spec}}: each dataset's own files."""
         files = {}
         for dataset_id, row in bindings.items():
             if row.type == datasets.SDA:
@@ -468,9 +532,7 @@ class RequestPath:
                 found = {name: (datasets.LOCALPATH,
                                 datasource.resolve_under_root(folder, name))
                          for name in sorted(os.listdir(folder))
-                         if os.path.isfile(os.path.join(folder, name))}
-            clash = set(found) & set(files)
-            if clash:
-                raise DataSourceError(f"two datasets hold a file named {sorted(clash)[0]!r}")
-            files.update(found)
+                         if not name.startswith(".")
+                         and os.path.isfile(os.path.join(folder, name))}
+            files[dataset_id] = found
         return files
