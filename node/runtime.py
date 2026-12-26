@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 import retention
 from node import egress
 from node import workspaces as node_workspaces
+from node.leaving import leaving
 from node.policy import LocalRules
 from store import db, repo
 from store.states import EGRESS_FINISHED, FAILED_RUN_STATES, EgressState
@@ -85,8 +86,11 @@ class RunMirror:
         with db.writing(self.bind) as session:
             repo.save_run(session, run.run_id, **fields)
 
-    def workspace_kept(self, run_id, ws, manifest, outputs):
-        """Record where a kept run lives, and make sure its manifest is there."""
+    def workspace_kept(self, run_id, ws, manifest, outputs, types=None):
+        """Record where a kept run lives, and make sure its manifest is there.
+
+        `types` is what each output's recipe declares, {step: {output: [type]}}.
+        """
         path = os.path.join(ws.path, MANIFEST_FILE)
         try:
             if not os.path.exists(path):
@@ -95,8 +99,8 @@ class RunMirror:
             logger.exception("could not write the manifest of %s", run_id)
             path = None
         try:
-            files = _listing(ws, outputs)
             with db.writing(self.bind) as session:
+                files = _listing(ws, outputs, _approved_workflow(session, run_id), types)
                 repo.save_run(session, run_id, state=repo.get_run(session, run_id).state,
                               workspace_path=ws.path, manifest_path=path,
                               egress_files=files)
@@ -108,16 +112,40 @@ def _json_bytes(document):
     return json.dumps(document, indent=2, sort_keys=True).encode()
 
 
-def _listing(ws, outputs):
+def _approved_workflow(session, run_id):
+    """The workflow a request's run was approved to run, or None for any other run."""
+    run = repo.get_run(session, run_id)
+    request = run and run.request_id and repo.get_request(session, run.request_id)
+    if not request:
+        return None
+    version = repo.study_version_named(session, request.study_id, request.study_version)
+    row = version and repo.approved_workflow(session, version.id, request.workflow_digest)
+    return json.loads(row.raw) if row else None
+
+
+def _listing(ws, outputs, workflow=None, types=None):
     """The output files of a run, with their sizes and sha256.
+
+    For a request's run, only what its approved workflow wires to an output block
+    (node/leaving.py), each with the types its recipe declares. The rest stays in
+    the workspace. A plain run lists every output, as before.
 
     Nothing has judged a readable file yet. One that cannot be read as a regular
     file is held back here, with the reason, and the others carry on: a tool
     decides what its outputs are, and one of them must not keep the rest from
     review.
     """
-    names = sorted({name for handles in outputs.values() for name in handles.values()})
-    return [_listed(ws, name) for name in names]
+    if workflow is None:
+        names = sorted({name for handles in outputs.values() for name in handles.values()})
+        return [_listed(ws, name) for name in names]
+    types = types or {}
+    listed = {}
+    for row in leaving(workflow):
+        step, output = row["step"], row["output"]
+        name = (outputs.get(step) or {}).get(output) or f"{step}-{output}"
+        declared = list((types.get(step) or {}).get(output) or [])
+        listed[name] = {**_listed(ws, name), "types": declared}
+    return [listed[name] for name in sorted(listed)]
 
 
 def _listed(ws, name):
