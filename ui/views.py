@@ -789,7 +789,8 @@ GIVEN_UP = {
 
 def _withheld_because(notice):
     """The code the signed notice gives the coordinator for why nothing left."""
-    return json.loads(notice.document)["statement"]["predicate"].get("withheld_because")
+    predicate = json.loads(notice.document).get("statement", {}).get("predicate", {})
+    return predicate.get("withheld_because")
 
 
 def _given_up(message):
