@@ -2,7 +2,8 @@
 <section aria-label="{{ detail.title }}" class="card flex flex-col">
   <div class="flex flex-wrap items-center justify-between gap-3 border-b border-line px-6 py-5">
     <div class="flex flex-col gap-1">
-      <h2 class="m-0 text-xl font-medium">{{ detail.title }}</h2>
+      <h2 class="wrap-anywhere m-0 text-xl font-medium">{{ detail.title }}</h2>
+      {% if detail.study_id not in detail.title %}<span class="text-[13px] text-muted">Study id <span class="mono break-all">{{ detail.study_id }}</span></span>{% endif %}
       {% if detail.compared %}
       <span class="text-[13px] text-muted">Compared with <a href="{{ detail.compared.href }}">v{{ detail.compared.version }}, approved {{ detail.compared.when }}</a></span>
       {% elif detail.pending %}

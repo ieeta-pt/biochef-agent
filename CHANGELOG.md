@@ -35,6 +35,8 @@ to do about them is in `UPGRADING.md`.
 - **A `singularity` runner** for SingularityCE, with the apptainer runner's flags and guarantees.
 - **A TES API,** `python -m tesapi`: a listener of its own for the TRE's workflow engines, with a token on every route, only listed images, two lists of directories (`BIOCHEF_TESAPI_READ_DIRS` and `BIOCHEF_TESAPI_WRITE_DIRS`, which may share none), only `file://`, and a queue and slots apart from the agent's. Tasks are kept in the database (migrations 0007 and 0008, run `python -m store migrate`), and one that a restart interrupted is read back as `SYSTEM_ERROR`. A second listener on the same database refuses to start, by a lease in the database, instead of ending the first one's tasks. A task goes through the same runner and guarantees as a federated step, never touches the datasets bound to studies, and is audited with `"source": "tes"`. See the README.
 
+- **A study is shown by its name.** When a study version carries a `name`, signed by whoever created the study, the page shows it with the first 8 characters of the study id, as in `Rare variants in heart disease · 2b9e41c0`, on the Inbox, Studies, a workflow and Requests. A name that is blank, longer than 200 characters or holds a control or format character is not shown, and the page names the study as before. No migration.
+
 ### Fixed
 
 - **`python -m store migrate` works on a node that has runs.** SQLite rebuilds a table to change it, and the foreign keys refused that while a run pointed at its request, or a message at its run, so migrations 0014 and 0016 stopped with `FOREIGN KEY constraint failed` and the node could not start. They are now checked as each migration ends, and one that would leave a row pointing at nothing is undone.

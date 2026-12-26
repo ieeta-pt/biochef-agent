@@ -8,7 +8,7 @@
   <section aria-label="Study list" class="flex w-full flex-col gap-2 wide:w-[320px] wide:shrink-0">
     {% for card in cards %}
     <div class="card flex flex-col gap-1.5 px-4 py-3.5 {{ 'card-selected' if card.selected }}">
-      <span class="flex justify-between gap-2"><a href="{{ card.href }}" class="text-[15px] font-medium text-text no-underline hover:underline" {% if card.selected %}aria-current="true"{% endif %}>{{ card.title }}</a><span class="shrink-0">{{ pill(card.pill, card.state) }}</span></span>
+      <span class="flex justify-between gap-2"><a href="{{ card.href }}" class="wrap-anywhere text-[15px] font-medium text-text no-underline hover:underline" {% if card.selected %}aria-current="true"{% endif %}>{{ card.title }}</a><span class="shrink-0">{{ pill(card.pill, card.state) }}</span></span>
       <span class="text-[13px] text-muted">{{ card.note }}</span>
       {% if card.waiting %}<a href="{{ card.waiting.href }}" class="pill pill-warn self-start no-underline">v{{ card.waiting.version }} in Inbox</a>{% endif %}
     </div>
@@ -21,7 +21,8 @@
     <div class="flex flex-col gap-4 px-6 pt-5">
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="flex flex-col gap-1">
-          <h2 class="m-0 text-[22px] font-medium">{{ detail.title }}</h2>
+          <h2 class="wrap-anywhere m-0 text-[22px] font-medium">{{ detail.title }}</h2>
+          {% if detail.study_id not in detail.title %}<span class="text-[13px] text-muted">Study id <span class="mono break-all">{{ detail.study_id }}</span></span>{% endif %}
           <span class="text-[13px] text-muted">{{ detail.subtitle }}</span>
         </div>
         {% if detail.can_withdraw %}

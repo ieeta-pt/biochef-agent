@@ -3,7 +3,7 @@
   {% for item in inbox_items %}
   <a href="{{ item.href }}"
      {% if item.study_id %}hx-get="/ui/_/inbox/study/{{ item.study_id }}" hx-target="#detail" hx-swap="innerHTML" hx-push-url="{{ item.href }}"{% endif %}
-     class="card flex flex-col gap-2 p-4 text-text no-underline {{ 'card-selected' if item.selected }}"
+     class="card wrap-anywhere flex flex-col gap-2 p-4 text-text no-underline {{ 'card-selected' if item.selected }}"
      {% if item.selected %}aria-current="true"{% endif %}>
     <span class="flex justify-between gap-2"><span class="lbl">{{ item.kind }}</span><span class="text-xs text-muted">{{ item.when }}</span></span>
     <span class="text-base font-medium">{{ item.title }}</span>

@@ -2,7 +2,7 @@
 {% from "partials/macros.html" import pill, status_line, diff %}
 {% block title %}{{ detail.title }}{% endblock %}
 {% block header %}
-<nav aria-label="Breadcrumb" class="flex flex-wrap gap-2 text-sm"><a href="{{ detail.study_href }}">{{ detail.study_title }}</a><span aria-hidden="true" class="text-muted">/</span><span>Workflows</span></nav>
+<nav aria-label="Breadcrumb" class="flex flex-wrap gap-2 text-sm"><a href="{{ detail.study_href }}" class="wrap-anywhere">{{ detail.study_title }}</a><span aria-hidden="true" class="text-muted">/</span><span>Workflows</span></nav>
 <header class="flex flex-wrap items-end justify-between gap-4">
   <div class="flex flex-col gap-1.5">
     <span class="lbl">{{ detail.kicker }}</span>

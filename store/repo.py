@@ -9,6 +9,7 @@ node/verify.py will take `now`: a rule about time should be testable without
 waiting for it.
 """
 
+import json
 import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,12 @@ SHORT_ID_LENGTH = 8
 
 MAX_NAME_LENGTH = 128
 """Longer than any real name. A longer claim is shown as no name at all."""
+
+MAX_STUDY_NAME_LENGTH = 200
+"""The longest name the registry takes for a study."""
+
+STUDY_ID_SHOWN = 8
+"""How much of a study id follows its name, without the `sha256:`."""
 
 _INVISIBLE = {"Cc", "Cf", "Zl", "Zp"}
 """Control and format characters, and line and paragraph separators: what can
@@ -138,12 +145,33 @@ def last_approved_version(session, study_id):
 
 
 def study_heading(session, version):
-    """How the page names a study until study versions carry a title."""
+    """How the page names a study: its title, else the name the version carries."""
     title = _get(session, Study, version.study_id).title
     if title:
         return title
+    name = _study_name(version.raw)
+    if name is not None:
+        # Two studies may share a name, so the start of the id tells them apart.
+        short = version.study_id.removeprefix("sha256:")[:STUDY_ID_SHOWN]
+        return f"{name} · {short}"
     lines = version.goal.strip().splitlines()
     return f"{version.study_id} · {lines[0]}" if lines else version.study_id
+
+
+def _study_name(raw):
+    """The signed name of a study version, if the page can show it as it is.
+
+    The registry refuses the others, but the node does not rely on that.
+    """
+    try:
+        name = json.loads(raw).get("name")
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        return None
+    if not isinstance(name, str) or not name.strip() or len(name) > MAX_STUDY_NAME_LENGTH:
+        return None
+    if any(unicodedata.category(character) in _INVISIBLE for character in name):
+        return None
+    return name
 
 
 def pending_study_versions(session):
