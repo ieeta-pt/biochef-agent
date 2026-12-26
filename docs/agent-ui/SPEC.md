@@ -371,7 +371,7 @@ That PR is the contract, and this document follows it. Where it has no field for
 
 | Mock shows | #6 has | Do this |
 |---|---|---|
-| Study name | `goal` | Show `study.title` if set, otherwise `study_id` and the first line of `goal` |
+| Study name | `goal`, and the `name` a version may carry | Show `study.title` if set; otherwise the version's `name` followed by the first 8 characters of `study_id` without `sha256:`, because two studies may share a name; otherwise `study_id` and the first line of `goal`. A name is used only when it has 1 to 200 characters, is not blank, and has no control, format or separator character (U+202E included), whatever the registry checked |
 | Member name | `member`, `ls_aai_id` | Show `display_name` if set, otherwise `ls_aai_id` shortened. Never `member` alone, which is an opaque id such as `m-02` |
 | Workflow name and version | Only on `LibraryWorkflow` | Show the short digest otherwise |
 | Visa required per dataset | Nothing | Show the node's `BIOCHEF_PASSPORT_REQUIRE_VISA` |
@@ -488,7 +488,7 @@ Each screen below lists its route, what it reads, what it can do, and its states
 
 ### 8.1 Inbox (`/ui/inbox`, mock 01)
 
-- Left: cards for every `pending` study version and workflow version, newest first. Card shows kind label, received time, name and version, one line summary of what changed, and a pill: "Re-approval needed" (new version of an approved study), "New" (new study), "New workflow version", or "Check failed · cannot be approved".
+- Left: cards for every `pending` study version and workflow version, newest first. Card shows kind label, received time, name (6.7) and version, one line summary of what changed, and a pill: "Re-approval needed" (new version of an approved study), "New" (new study), "New workflow version", or "Check failed · cannot be approved".
 - Clicking a study card loads its detail on the right (`hx-get="/ui/_/inbox/study/{id}"`, `hx-target="#detail"`, `hx-push-url`). A workflow card goes to the Workflow screen.
 - Study detail: compared with the approved version (link), "Proposed by <proposer>" pill (ticked once the signature is verified, 6.8), Members (name, role, "+" for new, identity status, "Show keys" toggle), Datasets on this node (binding status, required visa), Nodes (each on the signed site list, which holds its keys, 7.1), Result recipients, Output rules (diff against approved version in mono, red removed, green added, plus the Policy Engine verdict line with link), the REMS state of each member's application, or the DAC tick without REMS (6.2.4), optional comment, buttons **Approve and sign** and **Refuse and sign**, and the line "Approving v3 supersedes v2. Only one version of a study is valid at a time."
 - After a decision: the detail is replaced by a status line ("v3 approved and signed. v2 was superseded at the same time; its runs and logs stay in the study history.") with **Undo before the next poll**, which is allowed only while the decision has not started to leave (`posting_started_at` and `posted_to_coordinator_at` are null). The poster (part 8) sets `posting_started_at` with `repo.claim_for_posting` and commits before the POST (7.5, Ordering rule), so an undo either runs first and nothing is sent, or runs after and is refused. Undo deletes the unsent decision and writes an audit event.
@@ -499,14 +499,14 @@ Each screen below lists its route, what it reads, what it can do, and its states
 
 ### 8.2 Studies (`/ui/studies`, `/ui/studies/{study_id}`, mock 02)
 
-- Left list: approved studies, then superseded and withdrawn ones. Each card: name and version, state pill, the approved workflows and any that wait ("3 workflows approved · 1 waiting", nothing about waiting when none does, so the card agrees with the Workflows tab) and the requests, a "v3 in Inbox" pill when a newer version waits.
+- Left list: approved studies, then superseded and withdrawn ones. Each card: name (6.7) and version, state pill, the approved workflows and any that wait ("3 workflows approved · 1 waiting", nothing about waiting when none does, so the card agrees with the Workflows tab) and the requests, a "v3 in Inbox" pill when a newer version waits.
 - Right: header with version, "Approved <date> by <user>", **Withdraw approval** (confirmation step in the page, never a browser `confirm()`).
 - Tabs (htmx, `role="tablist"`): **Overview** (members with identity status, dataset and visa, recipients, output rules with Policy Engine link, versions table with state, date and who decided, including "automatic, when v3 was approved by <user>"), **Workflows** (table: workflow, parameter values, hash short, state, request count, action Review or Withdraw), **Requests** (every request of this study, newest first, 20 per page with "Show N older").
 - In **Overview**, when a newer version that counts no longer lists a member's keys (check 1, 6.3), that member shows "can no longer sign, taken out by v<n>", with a link to that version in the Inbox.
 
 ### 8.3 Workflow version (`/ui/workflows/{id}`, mock 03)
 
-- Breadcrumb back to the study. Header: name and version, "hash over tools and parameter values" with short hash, and the state. No signature pill: `ieeta-pt/biochef-coordinator#6` has no signer for a workflow.
+- Breadcrumb back to the study, named as in 6.7. Header: name and version, "hash over tools and parameter values" with short hash, and the state. No signature pill: `ieeta-pt/biochef-coordinator#6` has no signer for a workflow.
 - **Steps graph**: dataset node, one box per step, arrows, then an "Output rules, then egress" box. Boxes are buttons; selecting one shows the step description if the step carries one (#6 has no such field, so today only the fixtures do), `repo@digest`, signature status from the hub (`signing.py`), parameter values. Render the graph as plain HTML boxes in a horizontal scroll box; it does not need to be draggable. Colour step boxes by run step state when shown inside a run (8.5).
 - **What changed**: diff against the approved version of the same workflow (tool digests, parameter values).
 - Link "See recipe.json and the generated Snakefile" opens both read only: the workflow JSON as received, and the Snakefile from `convert.py`, without running anything. `convert.py` logs in on first use and `parse_biochef_workflow` takes a `resolve` function, so the page reads tools from the local cache and never reaches the registry. Nothing in the cache proves it is the bundle a step pins, so the page says so above the Snakefile.
@@ -516,7 +516,7 @@ Each screen below lists its route, what it reads, what it can do, and its states
 
 - Title "Latest requests". Last 24 hours across all studies; the full list per study is on the study page, and the sentence that says so links to Studies.
 - Filter tabs All / Accepted / Refused with counts.
-- Table: request id (button), study, workflow, member, received, verdict pill ("Refused · workflow not approved", "Accepted · run COMPLETE", "Accepted · result sent").
+- Table: request id (button), study (named as in 6.7), workflow, member, received, verdict pill ("Refused · workflow not approved", "Accepted · run COMPLETE", "Accepted · result sent").
 - Side panel: the eleven checks for the selected request with ✓, ✗ or "not reached", expiry, "Delivered again N times, last <time>" with what the repeats got (6.3), for `visa_missing` each named dataset whose binding has no visa value, link "Open the run" when accepted, and for refusals "The refusal is signed with the node key and sent to the coordinator, so the requester sees why."
 
 ### 8.5 Run (`/ui/runs/{run_id}`, mock 05)
@@ -677,7 +677,7 @@ Still open. Ask `jorgeMFS` before building anything that depends on these.
 3. The TRE airlock interface (6.5).
 4. The new ID token of 7.3.5: what the field is called, whether it goes with each request or only with the acceptance, and the refusal code when it fails (ieeta-pt/biochef-coordinator#11).
 5. `all_members` as a value of `result_recipients` in `ieeta-pt/biochef-coordinator#6` (6.5).
-6. A `title` field on `StudyVersion` in `ieeta-pt/biochef-coordinator#6`. Until then the page shows `study_id` and the first line of `goal`, and `study.title` stays empty (6.7).
+6. A `title` field on `StudyVersion` in `ieeta-pt/biochef-coordinator#6`. Until then the page shows the `name` a version carries, or else `study_id` and the first line of `goal`, and `study.title` stays empty (6.7).
 7. A signer for workflows in `ieeta-pt/biochef-coordinator#6`. The proposer's signature on a study version is verified at intake (6.8).
 8. Formats the coordinator's agent API has to settle, assumed until then and listed in `node/verify.py` and `node/federation.py`: what a member's signature covers, what `payload_digest` covers, the payload's shape, and the signature and shape of the site list.
 9. Telling the requester which rules were not verified, if the coordinator gets a field for it. Sending what waits in `outgoing_message` is done (6.5), and #7's `Statement` signs the decision.
