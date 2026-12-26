@@ -292,8 +292,8 @@ def verify(request, store, keys, now, *, node, visas, inputs=None):
     already here (repo.request_as_delivered), which check 7 tells apart.
 
     `inputs`, when given, is the rest of check 11: whether the bound datasets give
-    the payload's workflow its inputs (node/request_path.py). Anything it cannot
-    match is refused, never guessed.
+    the payload's workflow its inputs, by the payload's `inputs` when it has them
+    (node/request_path.py). Anything it cannot match is refused, never guessed.
 
     `visas` is check 10. When it does not allow the request, its `refusal`, if it
     has one, is the code; otherwise the code is visa_missing.
@@ -309,7 +309,7 @@ def verify(request, store, keys, now, *, node, visas, inputs=None):
     if any(repo.dataset_binding(session, dataset) is None
            for dataset in request.datasets):
         return _refused(RefusalCode.DATASET_NOT_BOUND)
-    if inputs is not None and not inputs.match(payload.get("workflow")):
+    if inputs is not None and not inputs.match(payload):
         return _refused(RefusalCode.DATASET_NOT_BOUND)
     return Result(Outcome.ACCEPTED, payload=payload)
 
