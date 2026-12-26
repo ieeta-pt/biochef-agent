@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from node import egress, membership, review
+from node.leaving import leaving
 from node.keys import short_fingerprint
 from store import repo
 from store.errors import NotFound
@@ -863,6 +864,7 @@ def run_page(session, run, tab, settings, log="run", events=()):
                    "pill": STEP_PILLS.get(row["state"], "mute"),
                    "time": _duration(row)} for row in run.steps],
         "files": [{"file": row["file"], "size": _size(row["size"]),
+                   "types": row.get("types") or [],
                    "pass": row.get("verdict") == "pass",
                    "judged": row.get("verdict") is not None,
                    "reason": row.get("reason"),
@@ -1398,9 +1400,18 @@ def _step_view(step, tag, index):
             "params": sorted((step.get("paramValues") or {}).items())}
 
 
+def leaves(workflow):
+    """What a stored workflow lets leave the node, as the run will list it."""
+    try:
+        return leaving(json.loads(workflow.raw))
+    except ValueError:
+        return []
+
+
 def workflow_page(session, workflow, step_index=None):
     version = repo.get_study_version(session, workflow.study_version_id)
     base = baseline(session, workflow)
+    leaving_now = leaves(workflow)
     tags = compare.step_tags(base.steps, workflow.steps) if base else {}
     steps = [_step_view(step, tags.get(step["id"]), index)
              for index, step in enumerate(workflow.steps)]
@@ -1428,7 +1439,9 @@ def workflow_page(session, workflow, step_index=None):
         "base_title": base_title, "base_version": base_version,
         "steps": steps, "selected": steps[step_index] if steps else None,
         "datasets": version.datasets,
-        "changes": compare.step_diff(base.steps, workflow.steps) if base else None,
+        "leaves": leaving_now,
+        "changes": (compare.step_diff(base.steps, workflow.steps)
+                    + compare.leaving_diff(leaves(base), leaving_now)) if base else None,
         "blocker": blocker, "approve_label": f"Approve {workflow.version or title} and sign",
         "approve_note": (
             f"{base_version} stays approved. Requests name the hash they want, so "

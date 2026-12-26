@@ -48,7 +48,7 @@
       <tbody>
         {% for row in detail.files %}
         <tr {% if row.judged and not row.pass %}class="bg-warn-soft"{% endif %}>
-          <td class="mono">{{ row.file }}</td>
+          <td class="mono">{{ row.file }}{% if row.types %}<span class="block text-muted">{{ row.types | join(', ') }}</span>{% endif %}</td>
           <td>{{ row.size }}</td>
           <td>{% if not row.judged %}<span class="text-muted">Not judged yet</span>{% elif row.pass %}<span class="text-ok">✓ {{ row.reason }}</span>{% if row.unverified %}<span class="block text-warn">{{ row.unverified | join(', ') }} not verified</span>{% endif %}{% else %}<span class="text-warn">held back · {{ row.reason }}</span>{% endif %}</td>
         </tr>
@@ -68,7 +68,7 @@
       <label class="flex min-h-11 items-center gap-2.5 text-sm"><input type="checkbox" name="confirm_unverified" class="size-5"> I have checked {{ detail.unverified | join(' and ') }} myself. The signed release will say they were not verified by the agent.</label>
     </div>
     {% endif %}
-    <button type="button" class="btn btn-primary" hx-post="/ui/_/runs/{{ detail.id }}/release"{% if detail.unverified %} hx-include="#release-fields"{% endif %} hx-target="#decision-error" hx-swap="innerHTML">Release {{ detail.good }} file{{ '' if detail.good == 1 else 's' }} and sign</button>
+    {% if detail.good %}<button type="button" class="btn btn-primary" hx-post="/ui/_/runs/{{ detail.id }}/release"{% if detail.unverified %} hx-include="#release-fields"{% endif %} hx-target="#decision-error" hx-swap="innerHTML">Release {{ detail.good }} file{{ '' if detail.good == 1 else 's' }} and sign</button>{% endif %}
     <button type="button" class="btn btn-danger" hx-post="/ui/_/runs/{{ detail.id }}/withhold" hx-target="#decision-error" hx-swap="innerHTML">Withhold and sign</button>
     <span class="text-[13px] text-muted">This node reviews egress in the agent, because the TRE has no airlock.</span>
   </section>

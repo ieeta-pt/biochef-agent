@@ -227,6 +227,11 @@ def release(session, keys, *, node, run_id, user, now=None, confirm_unverified=F
         raise Conflict(f"{' and '.join(open_rules)} have not been verified. Confirm "
                        f"that you checked them before releasing.")
     files = passing(run)
+    if not files and run.egress_state in (EgressState.AWAITING_REVIEW.value,
+                                          EgressState.AWAITING_AIRLOCK.value):
+        # A release of nothing would sign an empty bundle as released.
+        raise Conflict("No file passed the output rules, so there is nothing to "
+                       "release. Withhold the result instead.")
     unhashed = [entry["file"] for entry in files if not entry.get("sha256")]
     if unhashed:
         # A release signs what it lets out. These were listed without a
