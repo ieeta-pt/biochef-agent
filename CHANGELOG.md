@@ -7,6 +7,8 @@ to do about them is in `UPGRADING.md`.
 
 ### Changed
 
+- **A request can say which dataset each input reads.** The payload's `inputs`, `{"input-1766432000000": {"dataset": "silo-a-reads"}}`, gives each input node of the workflow the one file of that dataset, or from several the one named after the node, whatever the file names are on the node. It needs one entry for each input node with an edge, each naming a dataset of the request; anything else is refused at check 11 as `dataset_not_bound`. With `inputs`, two datasets may hold files of the same name. A request without `inputs`, or with `{}`, is matched by name as before. A folder's hidden files, whose names start with a dot, are no longer listed, with `inputs` or without.
+
 - **Network isolation is required unless it is turned off.** `BIOCHEF_REQUIRE_NETWORK_ISOLATION` is on when unset, and the agent and the page refuse to start with a runner that does not itself keep its steps off the network. That includes `subprocess`, the default runner, and `apptainer` with `--net --network none` removed from `BIOCHEF_APPTAINER_ARGS`. An agent installed before this change stops at start until its configuration chooses. Setting `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` is explicit, and is recorded in the audit trail at every start as `node.runner.isolation_not_required`. See `UPGRADING.md`.
 
 - **`apptainer` needs `BIOCHEF_APPTAINER_BINARY`,** the absolute path of the binary, with no default. Snakemake runs whichever `apptainer` or `singularity` it finds first, so the agent names it, checks what it says it is, and refuses to start without it. See `UPGRADING.md`.
