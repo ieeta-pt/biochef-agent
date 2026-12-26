@@ -56,6 +56,14 @@ PENDING = "pending"
 RELEASED = "released"
 WITHHELD = "withheld"
 
+OUTPUT_RULES = "output_rules"
+MANAGER = "manager"
+KEYS_NOT_LISTED = "keys_not_listed"
+UNREADABLE = "unreadable"
+WITHHELD_BECAUSE = (OUTPUT_RULES, MANAGER, AIRLOCK, KEYS_NOT_LISTED, UNREADABLE)
+"""Why a result was withheld, as the notice's `withheld_because` says it
+(biochef-coordinator WithheldBecause). A code, never what anyone wrote."""
+
 EVENT_NOTICE = "node.egress.notice"
 EVENT_SENT = "node.egress.sent"
 EVENT_NOT_SENT = "node.egress.not_sent"
@@ -160,7 +168,7 @@ def start(session, run_id, policy, airlock, *, mode, now=None, keep_seconds=None
                              "its notice needs the node's keys")
         repo.set_egress_state(session, run_id, EgressState.WITHHELD, now,
                               retain_seconds=keep_seconds)
-        keep_withheld_notice(session, keys, run_id, node=node, now=now)
+        keep_withheld_notice(session, keys, run_id, OUTPUT_RULES, node=node, now=now)
         return
     if mode == AIRLOCK:
         ticket = airlock.submit([entry["file"] for entry in passing(run)],
@@ -184,14 +192,15 @@ def _recipient_key(session, request):
                 if row.member == request.member).result_key
 
 
-def keep_withheld_notice(session, keys, run_id, *, node, now=None):
-    """The signed answer for a result that does not leave, kept until it is sent."""
+def keep_withheld_notice(session, keys, run_id, because, *, node, now=None):
+    """The signed answer for a result that does not leave, kept until it is sent.
+    `because` is one of WITHHELD_BECAUSE, and the signature covers it."""
     decisions.require_a_trail()
     now = now or repo.utcnow()
     run = repo.get_run(session, run_id)
     request = repo.get_request(session, run.request_id)
     document = partial(keys, request, _recipient_key(session, request), WITHHELD,
-                       node=node, task=_task(session, request))
+                       node=node, task=_task(session, request), because=because)
     row = repo.add_message(session, run_id, MessageKind.WITHHELD_RESULT,
                            decisions.canonical(document), now)
     audit.record(EVENT_NOTICE, run_id=run_id, request_id=request.request_id,
@@ -208,7 +217,7 @@ def poll_airlock(session, airlock, keys, *, node, keep_seconds, now=None):
         elif answer == WITHHELD:
             repo.set_egress_state(session, run.run_id, EgressState.WITHHELD, now,
                                   retain_seconds=keep_seconds)
-            keep_withheld_notice(session, keys, run.run_id, node=node, now=now)
+            keep_withheld_notice(session, keys, run.run_id, AIRLOCK, node=node, now=now)
 
 
 def _decide(session, keys, node, run_id, action, user, now, reason=None,
@@ -270,7 +279,7 @@ def withhold(session, keys, *, node, run_id, user, keep_seconds, now=None):
     repo.set_egress_state(session, run_id, EgressState.WITHHELD, now,
                           retain_seconds=keep_seconds)
     decision = _decide(session, keys, node, run_id, Action.WITHHOLD, user, now)
-    keep_withheld_notice(session, keys, run_id, node=node, now=now)
+    keep_withheld_notice(session, keys, run_id, MANAGER, node=node, now=now)
     return decision
 
 
@@ -310,7 +319,7 @@ def _bundle(names, read):
 
 
 def partial(keys, request, recipient_key, decision, *, node, names=(), read=None,
-            encrypt=None, task=None):
+            encrypt=None, task=None, because=None):
     """A `Partial` of biochef-coordinator#7, its `Statement` signed with the node key.
 
     The decision is inside the predicate, so the signature covers it. A released
@@ -336,7 +345,8 @@ def partial(keys, request, recipient_key, decision, *, node, names=(), read=None
             "ciphertext_digest": (None if ciphertext is None
                                   else "sha256:" + hashlib.sha256(ciphertext).hexdigest()),
             "ciphertext_size": None if ciphertext is None else len(ciphertext),
-            "recipient_keys": ["sha256:" + hashlib.sha256(recipient_key.encode()).hexdigest()]},
+            "recipient_keys": ["sha256:" + hashlib.sha256(recipient_key.encode()).hexdigest()]}
+        | ({"withheld_because": because} if decision == WITHHELD else {}),
     }
     _, signature = decisions.sign(statement, keys)
     return {"node": node, "attempt": attempt, "statement": statement, "signature": signature,
@@ -392,11 +402,11 @@ def _not_delivered(session, run, reason, now, keep_seconds):
                  kind=MessageKind.RELEASED_RESULT.value, reason=reason)
 
 
-def _withhold(session, keys, run, *, node, now, keep_seconds):
+def _withhold(session, keys, run, because, *, node, now, keep_seconds):
     """A released result that does not leave: withheld, with the notice kept."""
     repo.set_egress_state(session, run.run_id, EgressState.WITHHELD, now,
                           retain_seconds=keep_seconds)
-    keep_withheld_notice(session, keys, run.run_id, node=node, now=now)
+    keep_withheld_notice(session, keys, run.run_id, because, node=node, now=now)
 
 
 def _seal(session, keys, ws, run, *, node, now, keep_seconds):
@@ -404,7 +414,8 @@ def _seal(session, keys, ws, run, *, node, now, keep_seconds):
     # Nothing is sealed to a key the study no longer lists. Checked at every
     # sealing, so a result kept for the next attempt is checked again.
     if not membership.keys_still_listed(session, request):
-        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
+        _withhold(session, keys, run, KEYS_NOT_LISTED, node=node, now=now,
+                  keep_seconds=keep_seconds)
         audit.record(EVENT_NOT_SEALED, run_id=run.run_id, request_id=request.request_id,
                      reason="the member's keys are no longer in the study")
         return
@@ -427,7 +438,8 @@ def _seal(session, keys, ws, run, *, node, now, keep_seconds):
     if problem is not None:
         # What was released is not what is there. Nothing leaves, and the
         # requester is told the result was withheld.
-        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
+        _withhold(session, keys, run, UNREADABLE, node=node, now=now,
+                  keep_seconds=keep_seconds)
         audit.record(EVENT_NOT_SENT, run_id=run.run_id, request_id=request.request_id,
                      reason=problem)
         return
@@ -516,7 +528,8 @@ def _withheld_before_posting(bind, keys, message_id, run_id, *, node, now, keep_
             return False
         request_id = request.request_id
         repo.abandon_message(session, message_id, "keys_not_listed", now)
-        _withhold(session, keys, run, node=node, now=now, keep_seconds=keep_seconds)
+        _withhold(session, keys, run, KEYS_NOT_LISTED, node=node, now=now,
+                  keep_seconds=keep_seconds)
     logger.warning("the released_result of run %s is not posted: the member's keys "
                    "are no longer in the study", run_id)
     audit.record(EVENT_NOT_SEALED, run_id=run_id, request_id=request_id,
