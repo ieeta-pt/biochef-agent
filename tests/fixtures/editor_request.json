@@ -1,0 +1,25 @@
+{
+  "note": "From editor_v1/vectores/vectores.json: synthetic keys, for tests only.",
+  "node_encryption_identity": "AGE-SECRET-KEY-188GMY8FCKN8VHA0T6HS4DGLGLLVE9N4AGZNNT9PJNHAZQFXCFJXQS8L0GS",
+  "task": {
+    "job_request": {
+      "request_id": "run-0001",
+      "study_id": "sha256:cf60705b38cc6ff3b2be5edc530111985d72658472573986a8c8eba6fefa4e61",
+      "study_version": 1,
+      "study_digest": "sha256:5652c10aa78bcba7619895265a06b311408289265514eca0546ae62c0da3e087",
+      "workflow_digest": "sha256:45468ac7fad01f95d4d1e63d2caa33564d27fc125c0755fc7a75d6404d36cad9",
+      "member": "m-01",
+      "node": "node-a",
+      "datasets": [
+        "node-a-reads"
+      ],
+      "not_after": "2026-12-23T13:00:00Z",
+      "payload_digest": "sha256:7fd3a6aedf07698a75ef5866b76c2105eab50c05e5f6c1dde3256fb44fa9b73a",
+      "token_digest": "sha256:52eaae5b1735ea76986a62788271cd612f46428f04a36a3d22edf385bc39e83a"
+    },
+    "payload": {
+      "enc": "age-x25519",
+      "ciphertext": "YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBYTS9Yek5HbStHbm9vdW5qNU9xbW9Bb1lzbElTdFpIWnBhWVY4bnF2T1RVCll1ZldnbG54cUpzOWtRNU9ZTUhROWlVc3lVMUpSK1E4WkI3UWZjcjZSZmcKLT4gbjEnO0Y2LWdyZWFzZSAxRXdEOCkgQGBSNgpmb1pWRktJOGIxbnQxa3JBd2RyM2RkdmhhQVVCZWttVkQvTVpjSGRpMDl5QlFVS2kyY28yWW80TTRPa2ErY1h0CjVTcHphaWFibTZXSmZFOTlobzEyNE04bDFZandSL3Y1U0lGMWpUNWhOYXVFN3A1SXA4YVI5SVNjdTFyU1hTQU0KaVEKLS0tIHdoNFFvNlVIZHRWQkVaVnkxc0FOSVJ2c0hiSWFyV21uaG1seldteEVnaDgKGaYrbZDRwwaY/6fBN/znk4vkLsQawO+odo6ha7j7C+ouPUtqTlEwzjFc2+AcPGrfdhVjieyKLFFVUu5fRA7Q1lL1/GXKunVa+ww1xU5yt8oP2LpOtwvtkRNzOB72oZAhHQNCnBlyf42nPZYHc+S5OVQwsS5kP0Eiwm1xLW+y87qsYrhxq0iyau4/K/Ud2nj/v71JH61ncWG26ftPM/VOZmCzAsMSheAVy7nCWdQmoewLHaVzvjRVmhDQARD9uHdwn8Dr2K2/eICKlsKNEah2fU1xcDf7BCXkZWwHMyQ0Rb0FsMQcqlYW5JyQuHPnmXJoc0GrbCTT2rb5B9AWhaDoG4ETCYAs0rD5nbpJcx5HVSj2T3F6AYcmGF4potxHUjWbPCtr9o2+3meiOqk/G0EXkyk3qoEdo5IPXXbiXcIdNKNWyO80B0zWKz8eQ+rfmR0fFkb5kYPx1Bcvh+3TRzUW4btV7a5QUkU8AbzG+0q30UQ0SS2naymvheTMp2EI+/3Z/u+4ndLNolvi2K9ApIyhFudZAyb8iEhzdkk9nReBBF3KxVxQQ0ZyHJZVt5teOp28Jt/NiXtCcWufwR21NjFSTfT2eCMxXoBjCe7o7yWg0CiMHPf61prm6603hJwk9+0nMmQYuZgznejZkKfdAjn1iPO5nr512e2j5n6hgCU3zDr9b5rYhElp5d9qJ2fioa1HC7z9rJWgYw8hJkATM0jKnoGepdS9IIQ0U8ZQbafDQMht5UjMSJ5FWWVp1Kqh7BU9a9oGgcAOoWVTsm1f+RNNWiVeuZxl4Blj4bhRgBpVZVHwh6cu4+9yrm9rHLHIEDQw1gtiNyrLX03ang7j6MXaPMPe4xQdqLsCR9xHYo1dwoZMeNUreCg1hqlYpp2K2kdZXB8Q4O7hP+P2xk1w6cryO/yxjRqCZNK9oRE2ymxV"
+    }
+  }
+}
