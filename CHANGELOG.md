@@ -25,9 +25,9 @@ to do about them is in `UPGRADING.md`.
 
 - **Check 10 says why it refused.** A request refused over the member's access said `visa_missing` in every case. It now says `token_invalid` when the request's token could not be used, so the member sends the request again, and `access_revoked` when REMS shows access that was approved and then revoked. `visa_missing` stays for everything else (migration 0017, run `python -m store migrate`).
 
-### Added
-
 - **The coordinator is told the step a run is on, and why a result was withheld.** Each poll lists a running task with its step, as a number of the workflow's steps and the time the run came to it, and a run that failed in a step says which one. A withheld notice says why, as one code: `output_rules`, `manager`, `airlock`, `keys_not_listed` or `unreadable`, and the Run screen shows it. Only numbers, a time and the code leave, never a file name or a line of a log. The coordinator needs the change that knows these fields first. See `UPGRADING.md`.
+
+### Added
 
 - **The audit events of a request's run name the request,** and the coordinator's task and attempt when a task brought it: every `run.state` event of that run carries `request_id`, `task_id` and `attempt`, so a run can be found from the exported trail. Runs of the plain API record the same fields as before.
 
