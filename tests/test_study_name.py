@@ -1,4 +1,4 @@
-"""A study is named on the page by the name its version carries (spec 10c)."""
+"""A study is named on the page by the name its version carries (SPEC.md 6.7)."""
 
 import json
 
@@ -57,6 +57,16 @@ def test_a_named_study_shows_its_name_on_every_page(seeded):
     assert HEADING in page(bind, "/ui/requests")
 
 
+@pytest.mark.parametrize("path", ["/ui/inbox", f"/ui/studies/{mock.CARDIO}"])
+def test_the_whole_id_is_under_a_heading_that_has_only_its_start(seeded, path):
+    whole = f'Study id <span class="mono break-all">{mock.CARDIO}</span>'
+    assert whole in page(seeded({2, 3}, NAME), path)
+
+
+def test_a_heading_that_has_the_whole_id_does_not_repeat_it(seeded):
+    assert "Study id" not in page(seeded(set(), NAME), f"/ui/studies/{mock.CARDIO}")
+
+
 def test_each_version_has_its_own_heading(seeded):
     bind = seeded({2}, NAME)
     with db.reading(bind) as session:
@@ -112,6 +122,8 @@ def test_two_studies_with_the_same_name_are_told_apart(tmp_path):
     named(""), named("   "), named("x" * 201), named("two\nlines"),
     named("tab\there"), named("zero\u200bwidth"), named("line\u2028sep"),
     named(7), named(None), json.dumps({}).encode(), b"not json", b"[1]",
+    pytest.param(b'{"name": "deep", "more": ' + b"[" * 200_000 + b"]" * 200_000 + b"}",
+                 id="nested too deep to read"),
 ])
 def test_without_a_usable_name_the_heading_stays_as_it_was(tmp_path, raw):
     engine = fresh_database(tmp_path)[1]

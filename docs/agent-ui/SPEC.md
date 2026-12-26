@@ -371,7 +371,7 @@ That PR is the contract, and this document follows it. Where it has no field for
 
 | Mock shows | #6 has | Do this |
 |---|---|---|
-| Study name | `goal`, and the `name` a version may carry | Show `study.title` if set; otherwise the version's `name` followed by the first 8 characters of `study_id` without `sha256:`, because two studies may share a name; otherwise `study_id` and the first line of `goal`. A name is used only when it has 1 to 200 characters, is not blank, and has no control, format or separator character (U+202E included), whatever the registry checked |
+| Study name | `goal`, and the `name` a version may carry | Show `study.title` if set; otherwise the version's `name` followed by the first 8 characters of `study_id` without `sha256:`, because two studies may share a name, with the whole `study_id` under the heading of the Inbox detail and of the study's own page; otherwise `study_id` and the first line of `goal`. A name is used only when it has 1 to 200 characters, is not blank, and has no control, format or separator character (U+202E included), whatever the registry checked |
 | Member name | `member`, `ls_aai_id` | Show `display_name` if set, otherwise `ls_aai_id` shortened. Never `member` alone, which is an opaque id such as `m-02` |
 | Workflow name and version | Only on `LibraryWorkflow` | Show the short digest otherwise |
 | Visa required per dataset | Nothing | Show the node's `BIOCHEF_PASSPORT_REQUIRE_VISA` |

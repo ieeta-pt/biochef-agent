@@ -353,6 +353,7 @@ def study_detail(session, version, settings, policy):
                   if approved else "")
     return {
         "id": version.id, "version": version.version, "pending": pending,
+        "study_id": version.study_id,
         "state": version.state, "state_label": STATE_LABELS[version.state],
         "state_pill": STATE_PILLS[version.state],
         "title": version_title(session, version), "compared": compared,

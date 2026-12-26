@@ -13,7 +13,7 @@
           {% for row in data.rows %}
           <tr>
             <td><button type="button" class="btn-link mono text-brand-strong" hx-get="/ui/_/requests?filter={{ data.filter }}&amp;selected={{ row.id }}" hx-target="#requests" hx-swap="outerHTML" {% if row.id == data.selected %}aria-current="true"{% endif %}>{{ row.id }}</button></td>
-            <td>{{ row.study }}</td>
+            <td class="wrap-anywhere min-w-48">{{ row.study }}</td>
             <td>{{ row.workflow }}</td>
             <td>{{ row.member }}</td>
             <td class="whitespace-nowrap">{{ row.when }}</td>

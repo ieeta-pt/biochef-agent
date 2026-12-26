@@ -165,7 +165,7 @@ def _study_name(raw):
     """
     try:
         name = json.loads(raw).get("name")
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, RecursionError):
         return None
     if not isinstance(name, str) or not name.strip() or len(name) > MAX_STUDY_NAME_LENGTH:
         return None
