@@ -303,6 +303,32 @@ def test_a_type_the_files_show_is_not_warned_of(node):
     assert datasets.warn_of_mismatches(str(node / "datasets.yaml"), str(node / "data")) == []
 
 
+def test_the_start_reads_only_the_first_files_of_a_dataset(node, monkeypatch):
+    _bindings(node, DESCRIBED.replace("data_type: FASTQ", "data_type: VCF"))
+    for number in range(datasets.FILES_AT_START * 2):
+        (node / "data" / "reads" / f"s{number:03}.fastq").write_text(FASTQ)
+    read = []
+    detect_file = datasets.detect_file
+    monkeypatch.setattr(datasets, "detect_file",
+                        lambda path: read.append(path) or detect_file(path))
+    found = datasets.warn_of_mismatches(str(node / "datasets.yaml"), str(node / "data"))
+    assert found == [("EGAD1", "VCF", ["FASTQ"])]
+    assert len(read) == datasets.FILES_AT_START
+    assert len(datasets.detect_folder(str(node / "data" / "reads"))) > datasets.FILES_AT_START
+
+
+def test_a_file_that_cannot_be_read_does_not_stop_the_page(node, monkeypatch, tmp_path, caplog):
+    def refused(path):
+        raise PermissionError(13, "Permission denied", path)
+
+    _start_the_page(monkeypatch, tmp_path)
+    _bindings(node, DESCRIBED)
+    monkeypatch.setattr(datasets, "detect_file", refused)
+    with caplog.at_level(logging.WARNING, logger="node.datasets"):
+        assert ui_app.configured_app().state.type_mismatches == []
+    assert "EGAD1 could not be checked against its data_type" in caplog.text
+
+
 def test_files_no_one_recognizes_are_not_a_mismatch(node):
     for name in ("a.fastq", "b.fastq"):
         (node / "data" / "reads" / name).write_text("one\ntwo\n")

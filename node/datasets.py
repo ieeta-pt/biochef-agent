@@ -53,6 +53,8 @@ CODE_LIMIT = 64
 SIZE_UNITS = ("people", "samples", "records", "files")
 READ_LIMIT = 1 << 20
 """How much of each file `detect` reads."""
+FILES_AT_START = 20
+"""How many files of each dataset are read when the page starts, which waits for it."""
 NOT_A_TYPE = (None, "LIST", "UNKNOWN")
 
 logger = logging.getLogger(__name__)
@@ -431,12 +433,15 @@ def detect_file(path):
     return None
 
 
-def detect_folder(folder):
-    """[(file relative to the folder, its type or None)] of every file in it."""
+def detect_folder(folder, most=None):
+    """[(file relative to the folder, its type or None)] of every file in it, or of
+    the first `most`."""
     found = []
     for directory, folders, files in os.walk(folder):
         folders.sort()
         for name in sorted(files):
+            if len(found) == most:
+                return found
             relative = os.path.relpath(os.path.join(directory, name), folder)
             try:
                 path = resolve_under_root(folder, relative)
@@ -447,15 +452,20 @@ def detect_folder(folder):
 
 
 def type_mismatches(path, root):
-    """[(dataset id, the data_type written, the types its files show)] where the
+    """[(dataset id, the data_type written, the types its files show)] where the first
     files show types and the one written is not among them. Changes nothing."""
     document, mismatches = _document(path), []
     for dataset_id, entry in load_file(path, root).items():
         written = document[dataset_id].get("data_type")
         if entry.type != LOCALPATH or written is None:
             continue
-        seen = sorted({kind for _, kind in detect_folder(check_location(root, entry.location))
-                       if kind})
+        try:
+            found = detect_folder(check_location(root, entry.location), FILES_AT_START)
+        except OSError as unread:
+            # It is only a warning: the page starts without it.
+            logger.warning("%s could not be checked against its data_type: %s", dataset_id, unread)
+            continue
+        seen = sorted({kind for _, kind in found if kind})
         if seen and written.strip() not in seen:
             mismatches.append((dataset_id, written.strip(), seen))
     return mismatches

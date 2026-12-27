@@ -1052,7 +1052,7 @@ EGAD00001009912:
 python -m node.datasets detect EGAD00001009912
 ```
 
-suggests the `data_type`. It reads the first MiB of each of the dataset's files, on the node, says what type each looks like, and when they all agree prints the line to add. It never prints a line of a file. A dataset of type `sda` is read only with a member's token, so for one its manager chooses the type from the list. At start the page compares each `data_type` with what its local files look like, and when they differ says so in the log and on the Datasets page, and changes nothing.
+suggests the `data_type`. It reads the first MiB of each of the dataset's files, on the node, says what type each looks like, and when they all agree prints the line to add. It never prints a line of a file. A dataset of type `sda` is read only with a member's token, so for one its manager chooses the type from the list. At start the page compares each `data_type` with what the first 20 of its local files look like, and when they differ says so in the log and on the Datasets page, and changes nothing. A file it cannot read is only named in the log.
 
 `visa_value` is the exact value the data access committee issues in a visa for this dataset, usually a URL. A request is compared with it and with nothing else, so a dataset with no `visa_value` refuses every request as `visa_missing`, and the Datasets page says so.
 
