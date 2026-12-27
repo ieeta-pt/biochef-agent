@@ -971,11 +971,12 @@ def test_a_study_its_proposer_ended_early_says_so(client, engine):
     assert not re.search(r"Approved \d+ \w{3} by j\.silva", text)
 
 
-def test_an_early_end_still_to_come_leaves_the_header_as_it_was(client, engine):
+def test_an_early_end_still_to_come_is_said_beside_the_approval(client, engine):
     with db.writing(engine) as session:
         approved = repo.approved_version(session, mock.CARDIO)
         when = repo.utcnow() + timedelta(days=1)
         repo.put_study_end(session, study_id=mock.CARDIO, version=approved.version,
                            ends_at=when, at=when, raw=b"{}")
     text = client.get(f"/ui/studies/{mock.CARDIO}").text
-    assert re.search(r"Approved \d+ \w{3} by j\.silva", text)
+    assert re.search(r"Approved \d+ \w{3} by j\.silva\. "
+                     rf"Ends early on {when.day} {when:%b}, by who proposed it", text)

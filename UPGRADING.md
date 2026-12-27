@@ -132,7 +132,7 @@ At a study's end the node already gives back the member tokens it keeps. A reque
 
 ### What you will see
 
-A study whose proposer ended it early shows `Ended early by who proposed it, on` and the day, on the Studies screen. From that moment its requests are refused as `study_ended`, as at the date in the version, and a version of it still waiting in the Inbox can no longer be approved.
+A study whose proposer ended it early shows `Ended early by who proposed it, on` and the day, on the Studies screen. From that moment its requests are refused as `study_ended`, as at the date in the version, and a version of it still waiting in the Inbox can no longer be approved. Before that day the screen says, beside the approval, that the study ends early and when.
 
 ### Why
 

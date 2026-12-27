@@ -517,9 +517,11 @@ def study_page(session, study_id, settings, tab):
     elif main.state != VersionState.PENDING.value:
         subtitle = f"{subtitle} {fmt.day(main.state_changed_at)}"
     early = repo.early_end(session, study_id, main.version)
-    if (early is not None and early <= repo.utcnow()
-            and repo.study_ends_at(session, main) == early):
-        subtitle = f"Ended early by who proposed it, on {fmt.day(early)}"
+    if early is not None and repo.study_ends_at(session, main) == early:
+        if early <= repo.utcnow():
+            subtitle = f"Ended early by who proposed it, on {fmt.day(early)}"
+        else:
+            subtitle = f"{subtitle}. Ends early on {fmt.day(early)}, by who proposed it"
     listed = [entry["member"] for entry in main.members]
     verified = all(keys.get(member) is not None and keys[member].identity_verified
                    for member in listed)
