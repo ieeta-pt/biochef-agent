@@ -24,7 +24,8 @@ def screen(request: Request):
     with db.reading(bind_of(request)) as session:
         data = dataset_page(session)
     return page(request, "datasets.html", "Datasets", data=data,
-                conflicts=request.app.state.binding_conflicts)
+                conflicts=request.app.state.binding_conflicts,
+                mismatches=request.app.state.type_mismatches)
 
 
 @router.get("/ui/_/datasets/{dataset_id}/edit")

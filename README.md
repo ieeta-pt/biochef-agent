@@ -943,9 +943,9 @@ This prints the file a node sends to enter the site list (`biochef.node.v1`), fr
 | `signing_key`, `encryption_key`, `encryption_key_fingerprint` | the node's two public keys |
 | `certificate` | the SHA-256 of its certificate |
 | `member_token`, `member_token_scope` | its [member token](#member-tokens) mode, and outside `none` the scope the token needs. The editor seals a member's token to the node only where this asks for it |
-| `datasets` | each dataset of `BIOCHEF_DATASET_BINDINGS_FILE` that has a `title`: its `id`, `title` and `description` |
+| `datasets` | each dataset of `BIOCHEF_DATASET_BINDINGS_FILE` that has a `title`: its `id`, `title`, `description`, `data_type`, `references`, `use_conditions` and `size` |
 
-A dataset without a `title` is left out, with a line on stderr that says so. Its location and visa value are never in the file. Export again after a key or a title changes, and send the new file. While a next certificate waits, print the file with `renew` instead: the export has the current one.
+A dataset without a `title` is left out, with a line on stderr that says so. One without a `data_type` is in the file, with a line on stderr. Its location and visa value are never in the file. Export again after a key or a title changes, and send the new file. While a next certificate waits, print the file with `renew` instead: the export has the current one.
 
 #### Member tokens
 
@@ -1039,9 +1039,20 @@ EGAD00001009912:
   visa_value: https://dac.example.org/datasets/EGAD00001009912
   title: Cardiology cohort, 2019 to 2024
   description: Whole genomes of consenting patients, as FASTQ.
+  data_type: FASTQ
+  references: [GRCh38]
+  use_conditions:
+    - {label: Health or medical research, code: DUO:0000006}
+  size: {unit: people, from: 100, to: 1000}
 ```
 
-`title` and `description` are optional and public: they are what `python -m node.keys export` says about the dataset, see [Entering the site list](#entering-the-site-list). The page does not show them.
+`title`, `description`, `data_type`, `references`, `use_conditions` and `size` are optional and public: they are what `python -m node.keys export` says about the dataset, see [Entering the site list](#entering-the-site-list). The page does not show them. `data_type` is a type of the BioChef list, written as it is there (`VCF`, not `vcf`), and is named so because `type` already says where the files are. `references` are up to 8 names of up to 64 characters, and `use_conditions` up to 8, each a `label` of up to 300 characters and an optional `code` of up to 64. `size` is a range, never an exact number: its `unit` is `people`, `samples`, `records` or `files`, and `from` and `to` are powers of ten, `from` may be 0 and `to` is at least 10. A value outside these rules stops the page at start, naming the dataset and the field.
+
+```sh
+python -m node.datasets detect EGAD00001009912
+```
+
+suggests the `data_type`. It reads the first MiB of each of the dataset's files, on the node, says what type each looks like, and when they all agree prints the line to add. It never prints a line of a file. A dataset of type `sda` is read only with a member's token, so for one its manager chooses the type from the list. At start the page compares each `data_type` with what the first 20 of its local files look like, and when they differ says so in the log and on the Datasets page, and changes nothing. A file it cannot read is only named in the log.
 
 `visa_value` is the exact value the data access committee issues in a visa for this dataset, usually a URL. A request is compared with it and with nothing else, so a dataset with no `visa_value` refuses every request as `visa_missing`, and the Datasets page says so.
 

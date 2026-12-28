@@ -7,6 +7,9 @@
 {% for conflict in conflicts %}
 <div role="alert" class="rounded-control bg-warn-soft p-4 text-sm text-warn">{{ conflict.dataset_id }} was bound on this page to {{ conflict.page }} by {{ conflict.bound_by }}. The config file binds it to {{ conflict.config }}, and the config file wins.</div>
 {% endfor %}
+{% for dataset_id, written, seen in mismatches %}
+<div role="alert" class="rounded-control bg-warn-soft p-4 text-sm text-warn">{{ dataset_id }} has data_type {{ written }} in the config file, and its files look like {{ seen|join(", ") }}. Nothing was changed: check the data_type, and start the page again.</div>
+{% endfor %}
 <div id="decision-error"></div>
 <section aria-label="Bindings" class="card table-box">
   <table>

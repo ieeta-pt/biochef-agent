@@ -39,6 +39,8 @@ to do about them is in `UPGRADING.md`.
 
 - **`title` and `description` in `BIOCHEF_DATASET_BINDINGS_FILE`,** optional: what the export says in public about a dataset. One without a title is left out of the export.
 
+- **`data_type`, `references`, `use_conditions` and `size` in `BIOCHEF_DATASET_BINDINGS_FILE`,** optional, exported with the title. A value outside the site list's rules stops the start. `python -m node.datasets detect <id>` suggests the `data_type` from the first MiB of each file, and the Datasets page says when the one written is not what the local files look like. See the README.
+
 - **A `tes` runner:** `BIOCHEF_RUNNER=tes` sends each step to a GA4GH TES server that already exists, such as Funnel, through the `tes-step` script. The image is only ever given by digest, the task holds no environment and no secret, and the files that come back are checked by SHA-256 before they are placed. `tes-step-root`, called through one sudo rule, gives the files of a server running as root back to the agent. Its network and filesystem guarantees are `attested` from `BIOCHEF_TES_ISOLATION`, so `BIOCHEF_REQUIRE_NETWORK_ISOLATION=false` is needed to use it. See the README. `BIOCHEF_TES_AUTH` is `bearer`, `basic` (a user and a password file) or `none`. Tested in CI against a stand-in and against Funnel v0.12.2, with and without its basic authentication, built from its tag's commit; Funnel mounts inputs read-only, so the step runs in a copy of the workspace.
 
 - **What each runner guarantees:** for every step, network, filesystem and environment, each `enforced`, `attested` or `none`, shown on the Node screen.
