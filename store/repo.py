@@ -21,7 +21,7 @@ from store.errors import (AlreadyPosted, Conflict, IdentityNotVerified,
 from store.models import (DatasetBinding, Decision, FederationList, MemberKey,
                           NodeStatus, OutgoingMessage, Request, RunSummary, Study,
                           MemberToken, StudyVersion, TesListener, TesTask, WorkflowVersion,
-                          Acceptance, Task)
+                          Acceptance, StudyEnd, Task)
 from store.states import (BUSY_RUN_STATES, CANCELLABLE_RUN_STATES,
                           EGRESS_ALLOWED, EGRESS_FINISHED, FAILED_RUN_STATES,
                           STUDY_ALLOWED,
@@ -123,6 +123,40 @@ def approved_version(session, study_id):
     return session.exec(select(StudyVersion).where(
         StudyVersion.study_id == study_id,
         StudyVersion.state == VersionState.APPROVED.value)).first()
+
+
+def put_study_end(session, *, study_id, version, ends_at, at, raw, now=None):
+    """Keep an early end. None when the same one, or an earlier one, is held already."""
+    found = session.get(StudyEnd, (study_id, version))
+    if found is not None:
+        if found.ends_at <= ends_at:
+            return None
+        session.delete(found)
+        session.flush()
+    row = StudyEnd(study_id=study_id, version=version, ends_at=ends_at, at=at, raw=raw,
+                   received_at=now or utcnow())
+    session.add(row)
+    session.flush()
+    return row
+
+
+def early_end(session, study_id, version):
+    """The earliest signed end that reaches this version: one naming it or a newer one."""
+    return session.exec(select(func.min(StudyEnd.ends_at)).where(
+        StudyEnd.study_id == study_id, StudyEnd.version >= version)).one()
+
+
+def study_ends_at(session, version):
+    """When a study version ends here: its own `ends_at`, or an earlier signed end."""
+    early = early_end(session, version.study_id, version.version)
+    if early is None or (version.ends_at is not None and version.ends_at <= early):
+        return version.ends_at
+    return early
+
+
+def study_ended(session, version, now):
+    ends_at = study_ends_at(session, version)
+    return ends_at is not None and now >= ends_at
 
 
 def last_approved_version(session, study_id):
@@ -265,6 +299,10 @@ def approve_study_version(session, version_id, now=None):
     if VersionState.APPROVED not in STUDY_ALLOWED[current]:
         raise IllegalTransition(f"study_version {version.id}: {current.value} -> "
                                 f"{VersionState.APPROVED.value}")
+    early = early_end(session, version.study_id, version.version)
+    if early is not None and now >= early:
+        raise Conflict(f"This version cannot be approved: whoever proposed the study "
+                       f"ended it on {early:%Y-%m-%d %H:%M} UTC.")
     _require_verified_members(session, version)
     replaced = approved_version(session, version.study_id)
     if replaced is not None and replaced.version > version.version:

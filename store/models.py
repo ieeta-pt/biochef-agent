@@ -526,6 +526,23 @@ class Acceptance(SQLModel, table=True):
     received_at: datetime = _moment(nullable=False)
 
 
+class StudyEnd(SQLModel, table=True):
+    """An end signed by whoever proposed the study, earlier than its versions say.
+
+    It ends the version it names and every older one. For each version the earliest
+    end received is kept.
+    """
+
+    __tablename__ = "study_end"
+
+    study_id: str = Field(foreign_key="study.id", primary_key=True)
+    version: int = Field(primary_key=True)
+    ends_at: datetime = _moment(nullable=False)
+    at: datetime = _moment(nullable=False)
+    raw: bytes = _raw()
+    received_at: datetime = _moment(nullable=False)
+
+
 class Task(SQLModel, table=True):
     """A task the coordinator delivered: which request it carries, under which lease.
 

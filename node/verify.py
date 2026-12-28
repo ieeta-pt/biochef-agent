@@ -166,11 +166,12 @@ def _study_approved(request, session):
 def _study_not_ended(request, session, now):
     """Check 3, second half. An approved version whose `ends_at` has passed takes no
     more requests: from that moment the node refuses them, also one that arrived
-    before and was not checked yet. A version with no `ends_at` never ends.
+    before and was not checked yet. A version with no `ends_at` never ends, unless
+    whoever proposed the study signed an earlier end (node/intake.py).
     """
     version = repo.study_version_named(session, request.study_id,
                                        request.study_version)
-    return version.ends_at is None or now < version.ends_at
+    return not repo.study_ended(session, version, now)
 
 
 def _workflow_approved(request, session):

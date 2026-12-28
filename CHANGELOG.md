@@ -23,6 +23,8 @@ to do about them is in `UPGRADING.md`.
 
 - **A study's end stops its requests.** A request under an approved study version whose `ends_at` has passed is refused as `study_ended`, the second half of check 3, also one that arrived before the end and was still waiting. A run accepted before the end is not touched, and its result leaves when the node's manager releases it, except that in `own` a run still fetching files from the archive fails, because the member's token is given back at `ends_at` (migration 0019, run `python -m store migrate`). The coordinator has to take the code first. See `UPGRADING.md`.
 
+- **Whoever proposed a study can end it early.** The coordinator's poll can carry `study_ends`, each an end signed by whoever proposed the study, for the version it names and every older one. A node keeps an end whose signature verifies with the proposer key of the version it holds, and from that moment everything the end of a study does applies: requests under those versions are refused as `study_ended`, the member tokens the node keeps are given back, and a version still waiting can no longer be approved. A newer version brings its own date, and approving it opens the study again. The Studies screen says `Ended early by who proposed it`, and the audit trail records `node.study.ended_early` (migration 0020, run `python -m store migrate`).
+
 - **Check 10 says why it refused.** A request refused over the member's access said `visa_missing` in every case. It now says `token_invalid` when the request's token could not be used, so the member sends the request again, and `access_revoked` when REMS shows access that was approved and then revoked. `visa_missing` stays for everything else (migration 0017, run `python -m store migrate`).
 
 ### Added

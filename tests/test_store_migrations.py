@@ -279,3 +279,18 @@ def test_study_ended_comes_with_0019_and_turns_back_into_study_not_approved(tmp_
         connection.exec_driver_sql(
             "UPDATE request SET failed_check = 'study_ended' WHERE request_id = 'req_1'")
     assert migrate.is_current(engine)
+
+
+def test_0020_keeps_the_signed_ends_and_going_down_drops_them(tmp_path):
+    url, engine = fresh_database(tmp_path)
+    with db.writing(engine) as session:
+        add_version(session)
+        repo.put_study_end(session, study_id="st-01", version=1, ends_at=NOW, at=NOW,
+                           raw=b"{}")
+    migrate.downgrade(url, "0019")
+    with engine.connect() as connection:
+        tables = {row[0] for row in connection.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert "study_end" not in tables
+    migrate.upgrade(url)
+    assert migrate.is_current(engine)
