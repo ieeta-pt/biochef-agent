@@ -107,8 +107,9 @@ def _what_changed(replaced, version):
     What the keys and the rules are is on the version's own page.
     """
     said = []
-    if version.ends_at != replaced.ends_at:
-        said.append(f"Ends {_date(version.ends_at)} instead of {_date(replaced.ends_at)}.")
+    ends, ends_before = _ends(version, replaced)
+    if ends_before is not None:
+        said.append(f"Ends {ends} instead of {ends_before}.")
     if version.goal != replaced.goal:
         said.append("What it is for changed.")
     changes = []
@@ -126,6 +127,15 @@ def _what_changed(replaced, version):
     if changes:
         said.append(f'{", ".join(changes)}.')
     return said
+
+
+def _ends(version, approved):
+    """When a version ends, and when the approved one does if that is another moment."""
+    if approved is None or version.ends_at == approved.ends_at:
+        return _date(version.ends_at), None
+    if version.ends_at is None or approved.ends_at is None:
+        return _date(version.ends_at), _date(approved.ends_at)
+    return fmt.apart(version.ends_at, approved.ends_at)
 
 
 def _date(moment):
@@ -398,6 +408,7 @@ def study_detail(session, version, settings, policy):
                  for line in compare.rule_lines(version.output_rules).values()]
         rules_changed = False
 
+    ends, ends_before = _ends(version, approved)
     supersedes = (f"Approving v{version.version} supersedes v{approved.version}. "
                   if approved else "")
     return {
@@ -412,9 +423,7 @@ def study_detail(session, version, settings, policy):
         "goal": version.goal,
         "goal_before": (approved.goal if approved is not None
                         and approved.goal != version.goal else None),
-        "ends": _date(version.ends_at),
-        "ends_before": (_date(approved.ends_at) if approved is not None
-                        and approved.ends_at != version.ends_at else None),
+        "ends": ends, "ends_before": ends_before,
         "datasets": _datasets(session, version, approved),
         "datasets_removed": ([dataset for dataset in approved.datasets
                               if dataset not in version.datasets] if approved else []),

@@ -79,6 +79,17 @@ def test_a_later_end_is_said_on_the_card_and_on_the_page(engine):
                      r"<span[^>]*text-warn[^>]*>In v1: 30 Jun 2027</span>", page)
 
 
+@pytest.mark.parametrize(("ends_at", "now", "before"), [
+    (JUNE.replace(hour=18, minute=0, second=0), "30 Jun 2027 18:00", "30 Jun 2027 23:59"),
+    (JUNE.replace(second=0), "30 Jun 2027 23:59:00", "30 Jun 2027 23:59:59"),
+    (None, "no date", "30 Jun 2027")])
+def test_two_ends_on_the_same_day_are_told_apart(engine, ends_at, now, before):
+    card, page = second(engine, ends_at=ends_at)
+    assert card == f"Replaces approved v1. Ends {now} instead of {before}."
+    assert re.search(rf"Study ends · changed</h3>\s*<span[^>]*>{now}</span>\s*"
+                     rf"<span[^>]*text-warn[^>]*>In v1: {before}</span>", page)
+
+
 def test_data_and_nodes_added_and_removed_are_said(engine):
     card, page = second(engine, datasets=("genomes", "phenotypes"), nodes=[
         {"node": "silo-a", "datasets": ["genomes", "phenotypes"]},
