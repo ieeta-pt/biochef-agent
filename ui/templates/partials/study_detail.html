@@ -36,6 +36,19 @@
     </div>
     {% endif %}
 
+    <div class="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-5">
+      <div class="flex flex-col gap-2">
+        <h3 class="lbl">What it is for{% if detail.goal_before %} · changed{% endif %}</h3>
+        <span class="wrap-anywhere whitespace-pre-wrap text-sm">{{ detail.goal }}</span>
+        {% if detail.goal_before %}<span class="wrap-anywhere whitespace-pre-wrap text-[13px] text-warn">In v{{ detail.compared.version }}: {{ detail.goal_before }}</span>{% endif %}
+      </div>
+      <div class="flex flex-col gap-2">
+        <h3 class="lbl">Study ends{% if detail.ends_before %} · changed{% endif %}</h3>
+        <span class="text-sm">{{ detail.ends }}</span>
+        {% if detail.ends_before %}<span class="text-[13px] text-warn">In v{{ detail.compared.version }}: {{ detail.ends_before }}</span>{% endif %}
+      </div>
+    </div>
+
     <div class="flex flex-col gap-2.5">
       <input id="show-keys-{{ detail.id }}" type="checkbox" class="keys-toggle sr-only">
       <div class="flex min-h-8 items-center justify-between gap-3">
@@ -62,18 +75,23 @@
       <div class="flex flex-col gap-2">
         <h3 class="lbl">Datasets on this node</h3>
         {% for dataset in detail.datasets %}
-        <span class="text-sm">{{ dataset.id }}</span>
+        <span class="text-sm">{% if dataset.new %}<span class="mr-1.5 font-bold text-ok">+</span>{% endif %}{{ dataset.id }}{% if dataset.new %} · new{% endif %}</span>
         {% if dataset.bound %}
         <span class="text-[13px] text-ok">✓ bound to local data · <a href="/ui/datasets">Datasets</a></span>
         {% else %}
         <span class="text-[13px] text-warn">Not bound to local data yet · <a href="/ui/datasets">Bind it</a></span>
         {% endif %}
         {% endfor %}
+        {% for dataset in detail.datasets_removed %}
+        <span class="text-sm"><span class="mr-1.5 font-bold text-bad">−</span>{{ dataset }} · removed</span>
+        {% endfor %}
         <span class="text-[13px] text-label">{% if settings.required_visa %}Visa required · {{ settings.required_visa }}{% else %}No visa required by this node{% endif %}</span>
       </div>
       <div class="flex flex-col gap-2">
         <h3 class="lbl">Nodes</h3>
         <span class="text-sm">{{ detail.nodes.names }}</span>
+        {% if detail.nodes.added %}<span class="text-[13px]"><span class="mr-1.5 font-bold text-ok">+</span>{{ detail.nodes.added }} · new</span>{% endif %}
+        {% if detail.nodes.removed %}<span class="text-[13px]"><span class="mr-1.5 font-bold text-bad">−</span>{{ detail.nodes.removed }} · removed</span>{% endif %}
         <span class="text-[13px] text-{{ detail.nodes.check[0] }}">{% if detail.nodes.check[0] == 'ok' %}✓ {% endif %}{{ detail.nodes.check[1] }}</span>
       </div>
       <div class="flex flex-col gap-2">

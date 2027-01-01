@@ -8,6 +8,11 @@ def day(moment):
     return f"{moment.day} {MONTHS[moment.month - 1]}"
 
 
+def date(moment):
+    """With its year, for a day that can be far away."""
+    return f"{day(moment)} {moment.year}"
+
+
 def minute(moment):
     return f"{day(moment)} {moment:%H:%M}"
 

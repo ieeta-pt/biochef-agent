@@ -37,6 +37,8 @@ to do about them is in `UPGRADING.md`.
 
 - **A study is shown by its name.** When a study version carries a `name`, signed by whoever created the study, the page shows it with the first 8 characters of the study id, as in `Rare variants in heart disease · 2b9e41c0`, on the Inbox, Studies, a workflow and Requests. A name that is blank, longer than 200 characters or holds a control or format character is not shown, and the page names the study as before. No migration.
 
+- **A new version of a study says what it changes.** The Inbox says until when each study version goes on, and what a new version changes from the approved one: its end, what it is for, its members, its nodes, and the datasets of this node. A workflow with the hash of one this node approved in an earlier version says so.
+
 ### Fixed
 
 - **`python -m store migrate` works on a node that has runs.** SQLite rebuilds a table to change it, and the foreign keys refused that while a run pointed at its request, or a message at its run, so migrations 0014 and 0016 stopped with `FOREIGN KEY constraint failed` and the node could not start. They are now checked as each migration ends, and one that would leave a row pointing at nothing is undone.

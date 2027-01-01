@@ -96,6 +96,42 @@ def sidebar(session, now):
 # Inbox
 
 
+def _node_names(version):
+    return [entry.get("node", "") for entry in version.nodes]
+
+
+def _what_changed(replaced, version):
+    """What a pending version changes from the approved one, as short sentences.
+
+    The end comes first: until when the data is used is what the data manager answers for.
+    What the keys and the rules are is on the version's own page.
+    """
+    said = []
+    if version.ends_at != replaced.ends_at:
+        said.append(f"Ends {_date(version.ends_at)} instead of {_date(replaced.ends_at)}.")
+    if version.goal != replaced.goal:
+        said.append("What it is for changed.")
+    changes = []
+    for noun, where, before, now in (
+            ("member", "", [entry["member"] for entry in replaced.members],
+             [entry["member"] for entry in version.members]),
+            ("dataset", " here", replaced.datasets, version.datasets),
+            ("node", "", _node_names(replaced), _node_names(version))):
+        for names, what in zip(compare.listed_changes(before, now), ("added", "removed")):
+            if names:
+                changes.append(f"{compare.plural(len(names), noun)} {what}{where}")
+    rules = compare.count_rule_changes(replaced.output_rules, version.output_rules)
+    if rules:
+        changes.append(f'{compare.plural(rules, "output rule")} changed')
+    if changes:
+        said.append(f'{", ".join(changes)}.')
+    return said
+
+
+def _date(moment):
+    return fmt.date(moment) if moment is not None else "no date"
+
+
 def _study_item(session, version, selected):
     replaced = repo.approved_version(session, version.study_id)
     keys = repo.member_keys(session, version.id)
@@ -107,19 +143,12 @@ def _study_item(session, version, selected):
     if replaced is None:
         summary = (f'New study. {compare.plural(len(listed), "member")}, '
                    f'{compare.plural(len(version.nodes), "node")}.')
+        if version.ends_at is not None:
+            summary += f" Ends {fmt.date(version.ends_at)}."
         pill = ("info", "New")
     else:
-        before = {entry["member"] for entry in replaced.members}
-        changes = []
-        if listed - before:
-            changes.append(f'{compare.plural(len(listed - before), "member")} added')
-        if before - listed:
-            changes.append(f'{compare.plural(len(before - listed), "member")} removed')
-        rules = compare.count_rule_changes(replaced.output_rules, version.output_rules)
-        if rules:
-            changes.append(f'{compare.plural(rules, "output rule")} changed')
-        detail = f' {", ".join(changes)}.' if changes else ""
-        summary = f"Replaces approved v{replaced.version}.{detail}"
+        summary = " ".join([f"Replaces approved v{replaced.version}.",
+                            *_what_changed(replaced, version)])
         pill = ("warn", "Re-approval needed")
     if failed:
         pill = ("bad", "Check failed · cannot be approved")
@@ -131,9 +160,25 @@ def _study_item(session, version, selected):
             "href": f"/ui/inbox/study/{version.id}"}
 
 
+def _approved_before(session, workflow):
+    """Where this node approved the same workflow in an earlier version of the study, or None.
+
+    A new study version asks for every workflow again, and one with the same hash has the
+    same tools and parameter values, so the data manager is told they read it before.
+    """
+    found = repo.approved_in_an_earlier_version(session, workflow)
+    if found is None:
+        return None
+    version, decision = found
+    return f"v{version.version} on {fmt.day(decision.at)}"
+
+
 def _workflow_item(session, workflow):
     study_version = repo.get_study_version(session, workflow.study_version_id)
     summary = f"Under {version_title(session, study_version)}."
+    before = _approved_before(session, workflow)
+    if before is not None:
+        summary += f" The same workflow this node approved under {before}."
     base = baseline(session, workflow)
     if base is not None:
         tags = compare.step_tags(base.steps, workflow.steps)
@@ -190,8 +235,8 @@ def _members(session, version, approved):
     return rows, removed
 
 
-def _nodes(session, version, settings):
-    names = [entry.get("node", "") for entry in version.nodes]
+def _nodes(session, version, settings, approved=None):
+    names = _node_names(version)
     latest = repo.latest_federation_list(session)
     if latest is None:
         check = ("warn", "No signed site list yet")
@@ -205,12 +250,16 @@ def _nodes(session, version, settings):
             check = ("ok", f"all on the signed site list v{latest.version}")
     shown = [f"{name} (this node)" if name == settings.node_name else name
              for name in names]
-    return {"names": ", ".join(shown), "check": check}
+    added, removed = (compare.listed_changes(_node_names(approved), names)
+                      if approved is not None else ([], []))
+    return {"names": ", ".join(shown), "check": check,
+            "added": ", ".join(added), "removed": ", ".join(removed)}
 
 
-def _datasets(session, version):
+def _datasets(session, version, approved=None):
     return [{"id": dataset,
-             "bound": repo.dataset_binding(session, dataset) is not None}
+             "bound": repo.dataset_binding(session, dataset) is not None,
+             "new": approved is not None and dataset not in approved.datasets}
             for dataset in version.datasets]
 
 
@@ -360,8 +409,16 @@ def study_detail(session, version, settings, policy):
         "proposer": labels.get(version.proposer, UNKNOWN_MEMBER),
         "members": members, "removed": removed, "failed": failed,
         "keys_note": keys_note, "proposer_note": proposer_note,
-        "datasets": _datasets(session, version),
-        "nodes": _nodes(session, version, settings),
+        "goal": version.goal,
+        "goal_before": (approved.goal if approved is not None
+                        and approved.goal != version.goal else None),
+        "ends": _date(version.ends_at),
+        "ends_before": (_date(approved.ends_at) if approved is not None
+                        and approved.ends_at != version.ends_at else None),
+        "datasets": _datasets(session, version, approved),
+        "datasets_removed": ([dataset for dataset in approved.datasets
+                              if dataset not in version.datasets] if approved else []),
+        "nodes": _nodes(session, version, settings, approved),
         "recipients": RECIPIENT_LABELS[version.result_recipients],
         "recipients_note": f"Unchanged from v{approved.version}" if approved else None,
         "rule_lines": lines, "rules_changed": rules_changed,
@@ -1424,6 +1481,7 @@ def workflow_page(session, workflow, step_index=None):
         "kicker": ("Workflow version · waiting for this node" if pending
                    else f"Workflow version · {STATE_LABELS[workflow.state].lower()}"),
         "digest": fmt.short_digest(workflow.digest),
+        "approved_before": _approved_before(session, workflow),
         "study_title": version_title(session, version),
         "study_href": f"/ui/studies/{workflow.study_id}",
         "base_title": base_title, "base_version": base_version,

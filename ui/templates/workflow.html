@@ -20,13 +20,20 @@
 {% if detail.changes %}
 <section aria-label="Changes" class="card flex flex-col gap-3 px-6 py-5">
   <h2 class="m-0 text-base font-medium">What changed since {{ detail.base_version }}</h2>
+  {% if detail.approved_before %}
+  <p class="m-0 text-sm">This node approved the same workflow, with the same tools and parameter values, under {{ detail.approved_before }}.</p>
+  {% endif %}
   {{ diff(detail.changes) }}
   <a href="/ui/workflows/{{ detail.id }}/source" class="text-sm">See recipe.json and the generated Snakefile</a>
 </section>
 {% else %}
 <section aria-label="Changes" class="card flex flex-col gap-3 px-6 py-5">
   <h2 class="m-0 text-base font-medium">What changed</h2>
+  {% if detail.approved_before %}
+  <p class="m-0 text-sm">Nothing. This node approved the same workflow, with the same tools and parameter values, under {{ detail.approved_before }}.</p>
+  {% else %}
   <p class="m-0 text-sm text-muted">There is no approved version of this workflow to compare with.</p>
+  {% endif %}
   <a href="/ui/workflows/{{ detail.id }}/source" class="text-sm">See recipe.json and the generated Snakefile</a>
 </section>
 {% endif %}
