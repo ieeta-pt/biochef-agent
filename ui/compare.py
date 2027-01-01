@@ -39,6 +39,12 @@ def plural(count, noun):
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
+def listed_changes(old, new):
+    """(added, removed) between two lists of names, each in the order it is listed."""
+    return ([name for name in new if name not in old],
+            [name for name in old if name not in new])
+
+
 def _tool(step):
     return f'{step["repo"]}  {short_digest(step["digest"])}'
 

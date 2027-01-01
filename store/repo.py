@@ -420,6 +420,28 @@ def approved_workflow(session, study_version_id, digest):
         WorkflowVersion.state == VersionState.APPROVED.value)).first()
 
 
+def approved_in_an_earlier_version(session, workflow):
+    """(study version, decision) of this node's approval of the same workflow in an earlier
+    version of its study, or None. The newest version where it decided is the one that
+    counts, so one refused or withdrawn there is not said to be approved."""
+    current = get_study_version(session, workflow.study_version_id)
+    for version in study_versions(session, workflow.study_id):
+        if version.version >= current.version:
+            continue
+        for row in workflow_versions(session, version.id):
+            if row.digest != workflow.digest:
+                continue
+            approval = next((decision for decision in decisions_about(
+                session, SubjectType.WORKFLOW_VERSION, row.id)
+                if decision.action == Action.APPROVE.value), None)
+            if approval is not None and row.state in (VersionState.APPROVED.value,
+                                                      VersionState.SUPERSEDED.value):
+                return version, approval
+            if row.state in (VersionState.REFUSED.value, VersionState.WITHDRAWN.value):
+                return None
+    return None
+
+
 def _decide_workflow(session, workflow_id, state, now):
     workflow = get_workflow_version(session, workflow_id)
     _move(workflow, WORKFLOW_ALLOWED, state, now or utcnow())
