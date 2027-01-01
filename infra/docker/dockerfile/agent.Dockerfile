@@ -8,8 +8,15 @@
 #
 # Debian rather than alpine: snakemake shells out for every rule and the tools
 # it runs are ordinary glibc binaries pulled from the registry, so a musl base
-# would be a trap that only springs once a real tool is used.
-FROM python:3.13-slim-bookworm
+# would be a trap that only springs once a real tool is used. So would an older
+# Debian: the tools are built on Ubuntu 24.04, and a third of them ask for a
+# newer glibc or libstdc++ than Debian 12 has.
+FROM python:3.13-slim-trixie
+
+# samtools is linked with libcurl, which the image does not have.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libcurl4t64 \
+ && rm -rf /var/lib/apt/lists/*
 
 # Pinned requirements only, and in their own layer, so an edit to the source
 # does not reinstall ninety packages. The build should fail if a pin no longer

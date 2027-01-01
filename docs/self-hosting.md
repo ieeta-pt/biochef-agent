@@ -71,6 +71,8 @@ A node with real data leaves that setting on and runs steps with Podman or Appta
 
 It runs as an unprivileged user (uid 10001) that cannot change the code in `/app`. Everything it keeps goes under `/data`, so mount a volume there.
 
+With the `subprocess` runner the tools run in this image, so it has what they ask for. They are built on Ubuntu 24.04, and a third of them do not start on Debian 12, whose glibc is older, so the image is Debian 13. It also has libcurl, for samtools.
+
 ## Settings a node needs
 
 `.env.example` lists every setting. These are the ones a node in a silo cannot do without:
